@@ -1,7 +1,6 @@
 #+TITLE: OAK-D PoE Dual-Camera Network Bring-Up & Ingestion Runbook
 #+AUTHOR: Edgar Huamantla
 #+DATE: [2026-10-25 Sun]
-#+SETUPFILE: https://fniessen.github.io/org-html-themes/org/theme-readtheorg.setup
 #+PROPERTY: header-args :eval no
 
 Overview & Architecture
