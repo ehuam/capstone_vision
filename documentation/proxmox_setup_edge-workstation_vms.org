@@ -394,34 +394,38 @@ Rollback: qm rollback <ID> base-os
 
 * Build Log
 
-|------------+------+---------------------------------------------------------------------------------+--------------|
-|       Date |   VM | Step                                                                            | Result       |
-|------------+------+---------------------------------------------------------------------------------+--------------|
-| 2026-10-27 |  103 | qm create; MACs recorded                                                        | OK           |
-| 2026-10-27 |  103 | showcmd: Westmere,enforce,+sha-ni — no avx                                      | OK           |
-| 2026-10-27 |  103 | Installer: enp6s18 DHCP 192.168.86.101; mirror check passed                     | OK           |
-| 2026-10-27 |  103 | Install end: "failed unmounting /cdrom" — harmless                              | OK           |
-| 2026-10-27 |  103 | ISO ejected (ide2 none)                                                         | OK           |
-| 2026-10-27 |  103 | First boot: kernel 5.15.0-198-generic, avx=0                                    | OK           |
-| 2026-10-27 |  103 | Hostname capstoneedgesim → capstone-edgesim (+ /etc/hosts)                      | OK           |
-| 2026-10-27 |  103 | cloud-init network disabled; VLAN 85 via 60-vlan85.yaml (.30/24)                | OK           |
-| 2026-10-27 |  103 | full-upgrade; base packages + vim; qemu-guest-agent; qm agent ping              | OK           |
-| 2026-10-27 |  103 | Disabled unattended-upgrades, apt-daily timers, motd-news, multipathd           | OK           |
-| 2026-10-27 |  103 | packagekit mask                                                                 | CONFIRM      |
-| 2026-10-27 |  103 | SSH key id_ed25519_capstone_edgesim; ~/.ssh/config edgesim alias                | OK           |
-| 2026-10-27 |  103 | Mac ~/.ssh/config: removed global id_rsa from Host *                            | OK           |
-| 2026-10-27 |  103 | Password SSH disabled (10-no-password.conf); refusal verified                   | OK           |
-| 2026-10-27 |  103 | Cameras: .101 ~0.36–0.47 ms, .102 ~0.34–0.42 ms, 0% loss                        | OK           |
-| 2026-10-27 |  103 | Internet (curl) + isolation tests                                               | NOT RECORDED |
-| 2026-10-27 |  103 | Snapshot base-os                                                                | OK           |
-| 2026-10-27 | host | Clock fixed: chrony → SG-5100 192.168.70.1, synced                              | OK           |
-| 2026-10-27 | host | pvesm set proxmox-backup --disable 1 (NAS off; re-enable for backups)           | OK           |
-| 2026-10-27 |  103 | timesyncd offset +69.6 ms → −33.4 ms (converging)                               | recheck      |
-| 2026-10-27 |  103 | timesyncd ±30–70 ms → replaced with chrony to 192.168.86.1; +67 µs first sample | OK           |
-| 2026-10-27 |  103 | chrony synced: ^* 192.168.86.1, stratum 4, system time ~6 µs                    | OK           |
-| 2026-10-27 |  103 | Removed leftover timesyncd drop-in                                              | OK           |
-| 2026-10-27 |  103 | Snapshot base-os-ntp                                                            | —            |
-|------------+------+---------------------------------------------------------------------------------+--------------|
+|------------+------+------------------------------------------------------------------------------------------------+--------------|
+|       Date |   VM | Step                                                                                           | Result       |
+|------------+------+------------------------------------------------------------------------------------------------+--------------|
+| 2026-10-27 |  103 | qm create; MACs recorded                                                                       | OK           |
+| 2026-10-27 |  103 | showcmd: Westmere,enforce,+sha-ni — no avx                                                     | OK           |
+| 2026-10-27 |  103 | Installer: enp6s18 DHCP 192.168.86.101; mirror check passed                                    | OK           |
+| 2026-10-27 |  103 | Install end: "failed unmounting /cdrom" — harmless                                             | OK           |
+| 2026-10-27 |  103 | ISO ejected (ide2 none)                                                                        | OK           |
+| 2026-10-27 |  103 | First boot: kernel 5.15.0-198-generic, avx=0                                                   | OK           |
+| 2026-10-27 |  103 | Hostname capstoneedgesim → capstone-edgesim (+ /etc/hosts)                                     | OK           |
+| 2026-10-27 |  103 | cloud-init network disabled; VLAN 85 via 60-vlan85.yaml (.30/24)                               | OK           |
+| 2026-10-27 |  103 | full-upgrade; base packages + vim; qemu-guest-agent; qm agent ping                             | OK           |
+| 2026-10-27 |  103 | Disabled unattended-upgrades, apt-daily timers, motd-news, multipathd                          | OK           |
+| 2026-10-27 |  103 | packagekit mask                                                                                | CONFIRM      |
+| 2026-10-27 |  103 | SSH key id_ed25519_capstone_edgesim; ~/.ssh/config edgesim alias                               | OK           |
+| 2026-10-27 |  103 | Mac ~/.ssh/config: removed global id_rsa from Host *                                           | OK           |
+| 2026-10-27 |  103 | Password SSH disabled (10-no-password.conf); refusal verified                                  | OK           |
+| 2026-10-27 |  103 | Cameras: .101 ~0.36–0.47 ms, .102 ~0.34–0.42 ms, 0% loss                                       | OK           |
+| 2026-10-27 |  103 | Internet (curl) + isolation tests                                                              | NOT RECORDED |
+| 2026-10-27 |  103 | Snapshot base-os                                                                               | OK           |
+| 2026-10-27 | host | Clock fixed: chrony → SG-5100 192.168.70.1, synced                                             | OK           |
+| 2026-10-27 | host | pvesm set proxmox-backup --disable 1 (NAS off; re-enable for backups)                          | OK           |
+| 2026-10-27 |  103 | timesyncd offset +69.6 ms → −33.4 ms (converging)                                              | recheck      |
+| 2026-10-27 |  103 | timesyncd ±30–70 ms → replaced with chrony to 192.168.86.1; +67 µs first sample                | OK           |
+| 2026-10-27 |  103 | chrony synced: ^* 192.168.86.1, stratum 4, system time ~6 µs                                   | OK           |
+| 2026-10-27 |  103 | Removed leftover timesyncd drop-in                                                             | OK           |
+| 2026-10-27 |  103 | Snapshot base-os-ntp                                                                           | —            |
+| 2026-10-27 |  103 | PBS backup 2026-10-27T08:42:05Z (pre-Hailo, snapshot mode)                                     | OK           |
+| 2026-10-27 | host | Stage 2: qm start 103 with Hailo reset disabled, eGPU OFF — host stable, VM started            | OK           |
+| 2026-10-27 | host | Confound: eGPU also off. FLR is likely, not proven. Isolation test optional (risk: host reset) | NOTE         |
+|            |      |                                                                                                |              |
+|------------+------+------------------------------------------------------------------------------------------------+--------------|
 
 
 * Open Items
@@ -430,3 +434,5 @@ Rollback: qm rollback <ID> base-os
 - Capstone VM time when air-gapped: VMs lose NTP and drift independently. Option: SG-5100
   CAPSTONE_EGRESS pass UDP 123 → CAPSTONE_EGRESS address, ABOVE WEBUI_PROTECTION, so both VMs
   share one local clock during air-gapped runs.
+- PBS: works when TrueNAS is on (verified 2026-10-27, 17.4 TB total). Keep storage disabled
+  while NAS is off: pvesm set proxmox-backup --disable 1 / --disable 0 to re-enable.
