@@ -1,4 +1,4 @@
-#+TITLE: Capstone Lab — Proxmox Setup (prod-node1)
+#+TITLE: Capstone Lab — Proxmox Setup (prod-node1)A
 #+AUTHOR: Edgar Huamantla
 #+DATE: <2026-10-27 Tue>
 
@@ -66,10 +66,13 @@ cpu-model: edge-goldmont
   the VM has that the board lacks. Also: `grep -c avx /proc/cpuinfo` in VM 103 must be 0.
 
 * Accelerators
+
 ** Hailo-8 M.2 (→ VM 103)
+- Module: HM218B1C2LA — Hailo-8, NGFF M.2 Key B+M (fits M-key sockets), 2242/2260/2280
+  break-off lengths — keep at 2280. TDP 8.65 W, operating 0–70 °C.
 - 01:00.0 [1e60:2864], IOMMU group 14, no host driver bound
-- Full 2280 length — DO NOT break off. Fits MS-01 and UP Squared Pro.
-- Link: LnkCap Gen3 x4, LnkSta Gen3 x2 ("downgraded" = slot is x2)
+- Link: Gen3 x2 = module maximum (datasheet: PCIe Gen3 x2). LnkCap x4 is the chip, not the module.
+
 ** RTX 4070 Ti SUPER eGPU (→ VM 102)
 - TB4, currently off. TB root ports IOMMU groups 4/5; TB devices authorized; bolt not installed.
 - Re-verify PCI address + IOMMU group when powered on, before writing hostpci.
@@ -87,16 +90,42 @@ cpu-model: edge-goldmont
 | Guest OS       | Ubuntu 22.04 LTS            | Ubuntu 22.04 LTS                |
 
 * Fidelity Gaps (VM 103 vs. real board)
-| Dimension      | Status                         | Mitigation / validation                       |
-|----------------+--------------------------------+-----------------------------------------------|
-| ISA            | Closed (edge-goldmont)         | cpuinfo flag diff vs. board                   |
-| Core count     | Matched (4, no SMT)            | —                                             |
-| Clock / IPC    | Open — Gracemont ≠ Goldmont    | Calibrate cpulimit against board benchmark    |
-| RAM size       | Matched (8 GB)                 | —                                             |
-| RAM bandwidth  | Not reproducible (DDR5 vs LPDDR4) | Document only                              |
-| Storage        | Open — NVMe ≠ eMMC             | Calibrate I/O throttles against board fio     |
-| Host↔NPU PCIe  | Open — Gen3 x2 vs Gen2 (~2–4x) | hailortcli benchmark VM vs. board; setpci Gen2 cap only if FPS diverges |
-| Thermals       | Not reproducible               | Document only                                 |
+
+|---------------+-----------------------------------+-------------------------------------------------------------------------|
+| Dimension     | Status                            | Mitigation / validation                                                 |
+|---------------+-----------------------------------+-------------------------------------------------------------------------|
+| ISA           | Closed (edge-goldmont)            | cpuinfo flag diff vs. board                                             |
+| Core count    | Matched (4, no SMT)               | —                                                                       |
+| Clock / IPC   | Open — Gracemont ≠ Goldmont       | Calibrate cpulimit against board benchmark                              |
+| RAM size      | Matched (8 GB)                    | —                                                                       |
+| RAM bandwidth | Not reproducible (DDR5 vs LPDDR4) | Document only                                                           |
+| Storage       | Open — NVMe ≠ eMMC                | Calibrate I/O throttles against board fio                               |
+| Host↔NPU PCIe | Open — Gen3 x2 vs Gen2 x2 (~2x)   | hailortcli benchmark VM vs. board; setpci Gen2 cap only if FPS diverges |
+| Thermals      | Not reproducible                  | Document only                                                           |
+|---------------+-----------------------------------+-------------------------------------------------------------------------|
+
+Add a thermals note: “Hailo-8 TDP 8.65 W — check UP Squared Pro M.2 cooling; throttling is board-only.”
+
+* Pinned Software Versions
+Rule: DFC, HailoRT and Model Zoo come from ONE release set. A .hef compiled with DFC X
+expects the HailoRT version that DFC X lists. Same set on VM 102, VM 103, and the board.
+
+|-------------------------+---------------+------------------------+-----------------------------------------------------------------|
+| Component               |       Version | Host                   | Notes                                                           |
+|-------------------------+---------------+------------------------+-----------------------------------------------------------------|
+| Dataflow Compiler (DFC) |        3.34.0 | VM 102                 | Only Hailo-8 option in Developer Zone; Hailo-8 stays on DFC 3.x |
+| HailoRT                 |        4.24.0 | VM 103, UP Squared Pro | Paired with DFC 3.34.0 per changelog                            |
+| hailort-pcie-driver     |        4.24.0 | VM 103, UP Squared Pro | DKMS module → Secure Boot off                                   |
+| Hailo Model Zoo         |           TBD | VM 102                 | Pick release listing DFC 3.34 / HailoRT 4.24                    |
+| Ubuntu                  |         22.04 | all                    | Python 3.10 default matches DFC wheel                           |
+| Python                  |          3.10 | all                    |                                                                 |
+| NVIDIA driver           |          555+ | VM 102 (eGPU)          | Changelog 3.32.0 raised from 525+                               |
+| CUDA / cuDNN            | 12.5.1 / 9.10 | VM 102 (eGPU)          | Exact versions required by DFC's TF 2.18                        |
+|-------------------------+---------------+------------------------+-----------------------------------------------------------------|
+
+
+DFC minimums: 16 GB RAM (32+ recommended) → VM 102 32 GB.
+DFC does not need the Hailo device — compile on VM 102, run on VM 103.
 
 * Remaining Steps
 - [X] Host baseline inventory
