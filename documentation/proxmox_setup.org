@@ -1,0 +1,124 @@
+#+TITLE: Capstone Lab — Proxmox Setup (prod-node1)
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-10-27 Tue>
+
+Scope: capstone experiment only. Network facts (VLANs, ports, firewall rules) live in
+[[file:topology.org]], [[file:inventory.org]], [[file:firewall.org]] — linked, not repeated.
+Camera bring-up: [[file:oak-poe-dual_setup.org]].
+
+* Purpose & Design
+Two VMs on prod-node1, split to avoid dependency conflicts:
+- VM 102 Capstone-Workstation — unthrottled. DFC compile, camera capture, eGPU.
+- VM 103 Capstone-EdgeSim — constrained to mimic the UP Squared Pro. Hailo-8.
+VMs are defined by qm commands in this file so they can be rebuilt and replicated.
+
+Constraints:
+- VM 101 (ATX-Production, tax) stays OFF during capstone work and stays on VLAN 70.
+- Capstone VMs never get a VLAN 70 NIC.
+
+* Edge Target
+AAEON UP Squared Pro, P/N UPN-APLP4F-A10-0864 (unboxed: no)
+- Pentium N4200 (Goldmont / Apollo Lake): 4C/4T, 1.1–2.5 GHz, 6 W TDP
+- ISA: SSE4.2, AES-NI, PCLMULQDQ, SHA-NI — NO AVX/AVX2
+- 8 GB LPDDR4, 64 GB eMMC
+- M.2 2280 M-key (PCIe Gen2), 2x GbE
+
+* Host Baseline (capstone-relevant)
+- i9-13900H, 20 threads
+  - P-cores: CPU 0–11 (2 threads/core, 5.2–5.4 GHz) → VM 102
+  - E-cores: CPU 12–19 (1 thread/core, 4.1 GHz) → 12–15 host/ZFS, 16–19 VM 103
+- 62 GiB RAM, no swap, no hugepages
+- PVE 9.1.1, kernel 6.17.2-1-pve
+- IOMMU active by default
+
+* Network Attachment
+Both VMs attach to vmbr1 (enp90s0 → cisco-1st-floor gi14, VLANs 85/86 only).
+- VLAN 85 CAPSTONE_VISION: cameras, pure L2, no gateway → static IPs in guests
+- VLAN 86 CAPSTONE_EGRESS: DHCP, internet only, air-gap toggle on SG-5100
+Details: topology.org (VLAN 85/86, gi14), firewall.org (VLAN 86 rules + toggle).
+
+VLAN 85 address plan:
+
+|----------------+---------------------------------------------------|
+|             IP | Host                                              |
+|----------------+---------------------------------------------------|
+|   192.168.85.1 | RESERVED — cameras' flashed gateway; never assign |
+|  192.168.85.10 | Mac Studio                                        |
+|  192.168.85.20 | VM 102                                            |
+|  192.168.85.30 | VM 103                                            |
+| 192.168.85.101 | OAK-D S1                                          |
+| 192.168.85.102 | OAK-D S2                                          |
+|----------------+---------------------------------------------------|
+
+* CPU Model: edge-goldmont (VM 103)
+File: /etc/pve/virtual-guest/cpu-models.conf
+#+BEGIN_SRC conf
+cpu-model: edge-goldmont
+    reported-model Westmere
+    flags +sha-ni
+#+END_SRC
+- Used as: cpu: custom-edge-goldmont
+- Westmere = SSE4.2, POPCNT, AES-NI, PCLMULQDQ, no AVX → Goldmont ISA ceiling; +sha-ni matches N4200.
+- Rule: VM may be stricter than the board, never looser (looser = works in VM, crashes on board).
+- Rejected: Denverton (Goldmont) — exists in QEMU, not a Proxmox-supported type.
+  x86-64-v2-AES — not accepted as reported-model.
+- Validation: diff `grep -m1 flags /proc/cpuinfo` on real board vs. VM 103; disable anything
+  the VM has that the board lacks. Also: `grep -c avx /proc/cpuinfo` in VM 103 must be 0.
+
+* Accelerators
+** Hailo-8 M.2 (→ VM 103)
+- 01:00.0 [1e60:2864], IOMMU group 14, no host driver bound
+- Full 2280 length — DO NOT break off. Fits MS-01 and UP Squared Pro.
+- Link: LnkCap Gen3 x4, LnkSta Gen3 x2 ("downgraded" = slot is x2)
+** RTX 4070 Ti SUPER eGPU (→ VM 102)
+- TB4, currently off. TB root ports IOMMU groups 4/5; TB devices authorized; bolt not installed.
+- Re-verify PCI address + IOMMU group when powered on, before writing hostpci.
+
+* VM Specs
+|                | VM 102 Capstone-Workstation | VM 103 Capstone-EdgeSim         |
+|----------------+-----------------------------+---------------------------------|
+| vCPU           | 12, affinity 0–11           | 4, affinity 16–19, cpulimit TBD |
+| CPU type       | host                        | custom-edge-goldmont            |
+| RAM            | 32 GB fixed, balloon 0      | 8 GB fixed, balloon 0           |
+| Disk           | TBD, no limits              | 64 GB, eMMC-class throttle TBD  |
+| Passthrough    | eGPU                        | Hailo-8 01:00.0                 |
+| Network        | vmbr1 tag 85 + tag 86       | vmbr1 tag 85 + tag 86           |
+| Machine / BIOS | q35 / OVMF                  | q35 / OVMF                      |
+| Guest OS       | Ubuntu 22.04 LTS            | Ubuntu 22.04 LTS                |
+
+* Fidelity Gaps (VM 103 vs. real board)
+| Dimension      | Status                         | Mitigation / validation                       |
+|----------------+--------------------------------+-----------------------------------------------|
+| ISA            | Closed (edge-goldmont)         | cpuinfo flag diff vs. board                   |
+| Core count     | Matched (4, no SMT)            | —                                             |
+| Clock / IPC    | Open — Gracemont ≠ Goldmont    | Calibrate cpulimit against board benchmark    |
+| RAM size       | Matched (8 GB)                 | —                                             |
+| RAM bandwidth  | Not reproducible (DDR5 vs LPDDR4) | Document only                              |
+| Storage        | Open — NVMe ≠ eMMC             | Calibrate I/O throttles against board fio     |
+| Host↔NPU PCIe  | Open — Gen3 x2 vs Gen2 (~2–4x) | hailortcli benchmark VM vs. board; setpci Gen2 cap only if FPS diverges |
+| Thermals       | Not reproducible               | Document only                                 |
+
+* Remaining Steps
+- [X] Host baseline inventory
+- [X] Network attachment (vmbr1, VLAN 85/86) — see topology.org change log 2026-10-26/27
+- [X] Edge CPU model defined and parsing
+- [X] Hailo link check
+- [ ] Create VM 103 (qm create — record command here)
+- [ ] Create VM 102 (qm create — record command here)
+- [ ] Install Ubuntu; first apt run = VLAN 86 egress test
+- [ ] VM 103: HailoRT + PCIe driver; verify device visible, avx count = 0
+- [ ] VM 102: Hailo DFC; camera reachability on VLAN 85
+- [ ] eGPU: power on, re-verify IOMMU, add hostpci to VM 102
+- [ ] SG-5100: static DHCP mappings for VM NICs on VLAN 86 (.2–.99)
+- [ ] Unbox UP Squared Pro: lspci link, cpuinfo diff, CPU + fio + hailortcli benchmarks
+- [ ] Calibrate VM 103 cpulimit + disk throttles from board numbers
+- [ ] Decide on 2nd Hailo-8 (same chip, not 8L — .hef is chip-specific)
+
+* Open Items
+- PBS backups failing (192.168.60.10:8007 timeout) → new VMs have no backup until fixed.
+  Tracked in topology.org.
+
+* Change Log
+- 2026-10-26: Two-VM design decided; UP Squared Pro (N4200) chosen as edge target.
+- 2026-10-27: Custom CPU model edge-goldmont created (Westmere + sha-ni).
+- 2026-10-27: Hailo-8 link measured: Gen3 x2.

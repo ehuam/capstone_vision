@@ -3,116 +3,91 @@
 #+DATE: [2026-10-25 Sun]
 #+PROPERTY: header-args :eval no
 
-Overview & Architecture
+Network facts (VLAN 85, switch ports): [[file:topology.org]]. VM consumers: [[file:proxmox_setup.org]].
 
-This document serves as the operational guide and technical post-mortem for deploying two Luxonis OAK-D PoE cameras on
-an isolated, deterministic Layer-2/Layer-3 network fabric. It documents the resolution of DHCP handshake dynamics,
-EEPROM static IP flashing, physical Cisco Catalyst link behavior, and current Python pipeline integration challenges
-within modern =depthai= (v2.28+ / v3 preview).
+* Overview & Architecture
+Operational guide and post-mortem for two Luxonis OAK-D PoE cameras on an isolated
+Layer-2 network (VLAN 85 CAPSTONE_VISION — no gateway, no routing). Covers DHCP handshake
+dynamics, EEPROM static IP flashing, Catalyst link behavior, and depthai (v2.28+ / v3 preview)
+pipeline integration.
 
- System Architecture Diagram
+** System Architecture
 #+begin_example
-+-------------------------+          +-------------------------+
-|  OAK-D S1 (Front)       |          |  OAK-D S2 (Side)        |
-|  IP: 192.168.85.101     |          |  IP: 192.168.85.102     |
-|  MAC: 44:a9:2c:3e:35:1c |          |  MAC: 44:a9:2c:3f:30:8f |
-+------------+------------+          +------------+------------+
-| (M12-to-RJ45)                      | (M12-to-RJ45)
-|                                    |
-Port gi15 (PoE)                      Port gi16 (PoE)
-+------------+------------------------------------+------------+
-|              Cisco Catalyst Switch (VLAN 85)                 |
-+-------------------------------+------------------------------+
-| 802.1Q Trunk / Access
-v
-+-------------------------------+
-| Apple Mac Studio (M1 Ultra)   |
-| Interface: vlan0 (85)         |
-| Host IP: 192.168.85.10/24     |
-| Runtime: depthai v2.28+       |
-+-------------------------------+
+ OAK-D S1 (Front)                    OAK-D S2 (Side)
+ 192.168.85.101                      192.168.85.102
+ 44:a9:2c:3e:35:1c                   44:a9:2c:3f:30:8f
+       | M12-to-RJ45                       | M12-to-RJ45
+   gi15 (PoE, access 85)             gi16 (PoE, access 85)
+ +-----+-----------------------------------+-----+
+ |        cisco-1st-floor (Catalyst C1300)       |
+ +-----+------------------------------+----------+
+       | gi14 trunk 85/86             | gi1 trunk (MoCA)
+       v                              v
+ Proxmox vmbr1                  Core-livingroom-01 gi3 → gi10
+   VM 102 .85.20 (planned)        → core-main-br-01 gi1 → gi4
+   VM 103 .85.30 (planned)        → Switch-Desk gi1 → gi2
+                                        |
+                              Mac Studio (M1 Ultra)
+                              vlan0 (85) on en0, 192.168.85.10/24
+                              Runtime: depthai v2.28+
 #+end_example
+Camera ↔ VM traffic stays local on cisco-1st-floor. Mac Studio traffic crosses MoCA.
 
-Hardware & Network Inventory
+* Hardware & Network Inventory
+| Entity           | Port / Iface         | MAC                 | IPv4           | Notes                                   |
+|------------------+----------------------+---------------------+----------------+-----------------------------------------|
+| VLAN 85          | —                    | —                   | —              | Pure L2: no gateway, no SVI anywhere    |
+| (reserved)       | —                    | —                   | 192.168.85.1   | Cameras' flashed gateway; nothing answers. Never assign |
+| OAK-D S1 (Front) | cisco gi15 (PoE)     | =44:a9:2c:3e:35:1c= | 192.168.85.101 | Bootloader v0.0.19 (static cfg)         |
+| OAK-D S2 (Side)  | cisco gi16 (PoE)     | =44:a9:2c:3f:30:8f= | 192.168.85.102 | Bootloader v0.0.28 (static cfg)         |
+| Mac Studio       | =vlan0= (en0 parent) | (host NIC)          | 192.168.85.10  | venv: capstone-vision                   |
+| VM 102           | vmbr1 tag 85         | TBD                 | 192.168.85.20  | Planned                                 |
+| VM 103           | vmbr1 tag 85         | TBD                 | 192.168.85.30  | Planned                                 |
+All masks 255.255.255.0.
 
-| Entity / Node       | Physical Port / Iface | MAC Address         | Assigned IPv4  | Subnet Mask   | Notes                           |
-|---------------------+-----------------------+---------------------+----------------+---------------+---------------------------------|
-| Cisco Catalyst      | Switch Chassis        | --                  | 192.168.85.1   | 255.255.255.0 | Gateway / SVI (VLAN 85)         |
-| OAK-D S1 (Front)    | =gi15= (PoE Auto)     | =44:a9:2c:3e:35:1c= | 192.168.85.101 | 255.255.255.0 | Bootloader v0.0.19 (Static CFG) |
-| OAK-D S2 (Side)     | =gi16= (PoE Auto)     | =44:a9:2c:3f:30:8f= | 192.168.85.102 | 255.255.255.0 | Bootloader v0.0.28 (Static CFG) |
-| Mac Studio Host     | =vlan0= (en0 parent)  | (Host NIC)          | 192.168.85.10  | 255.255.255.0 | Virtual Environment: capstone   |
+* Accomplished Milestones
+** RFC 2131 4-Way DHCP Handshake Resolution
+Symptom: cameras looped emitting DHCP Discover without accepting leases.
 
-Accomplished Milestones
+Root cause 1: the Python raw-socket DHCP server put the address in BOOTP offset =12:16=
+(=ciaddr=, must be 0.0.0.0 during discovery) instead of =16:20= (=yiaddr=).
 
- RFC 2131 4-Way DHCP Handshake Resolution
+Root cause 2: broadcasts to =255.255.255.255= on macOS left via =en0= instead of =vlan0=
+without Darwin socket option =IP_BOUND_IF= (25).
 
-Symptom: Cameras looped endlessly emitting DHCP Discover packets without transitioning to assigned static leases.
+Fix: corrected =yiaddr= offset; bound socket to the =vlan0= interface index.
 
-Root Cause 1: The Python raw socket DHCP server placed the target address into BOOTP offset =12:16= (=ciaddr=, which
-must be 0.0.0.0 during initial discovery) rather than =16:20= (=yiaddr= - "Your IP").
-
-Root Cause 2: Outbound broadcast frames (=255.255.255.255=) on macOS routed through default physical interface =en0=
-rather than =vlan0= without setting Darwin socket option =IP_BOUND_IF= (option 25).
-
-Fix: Re-aligned =yiaddr= byte offsets and bound socket strictly to the =vlan0= interface index.
-
- Non-Volatile EEPROM Static IP Persistence
-
-Both cameras were flashed over DepthAI using:
+** Non-Volatile EEPROM Static IP Persistence
 #+begin_src python
 conf = dai.DeviceBootloader.Config()
 conf.setStaticIPv4(target_ip, "255.255.255.0", "192.168.85.1")
 bl.flashConfig(conf)
 #+end_src
+- =setStaticIPv4()= requires three positional strings =(ip, netmask, gateway)=; no keyword args.
+- Gateway 192.168.85.1 is a placeholder — VLAN 85 has no router. Keep .1 unassigned.
+- Cold reboot test: PoE bounced on gi15/gi16; both units kept their IPs with no DHCP server.
 
-Fixed binding signature: DepthAI's underlying C++ bindings for =setStaticIPv4()= strictly require three positional
-string arguments: =(ip, netmask, gateway)= without keyword args.
+** Physical & Layer-2 Stability Verified
+- CAM table: =44:a9:2c:3e:35:1c= on gi15, =44:a9:2c:3f:30:8f= on gi16, both VLAN 85.
+- ICMP from Mac Studio: .101 0% loss ~4.3 ms; .102 0% loss ~4.4 ms. ARP cached on =vlan0=.
 
-Cold Reboot Test: Verified survival across a PoE hard shutdown/restart (=gi15= and =gi16= bounced on switch). Both units hold their IPs without a running DHCP server.
+* Known Failure Modes & Diagnostic Findings
+** Issue 1: Port link flap during DepthAI pipeline boot
+Observation: gi16 goes down/up when a pipeline initializes.
+Cause: bootloader mode (~2.2 W) → application mode (~5–7 W) resets the Myriad X lwIP stack and PHY.
+Impact: 3–5 s renegotiation; immediate connects fail with =X_LINK_DEVICE_NOT_FOUND=.
 
- Physical & Layer-2 Stability Verified
-
-Confirmed Cisco CAM table contains both dynamic MACs on VLAN 85:
-
-=44:a9:2c:3e:35:1c= on =gi15=
-
-=44:a9:2c:3f:30:8f= on =gi16=
-
-Verified bidirectional ICMP reachability from Mac Studio:
-
-=192.168.85.101=: 0.0% packet loss, ~4.3ms RTT
-
-=192.168.85.102=: 0.0% packet loss, ~4.4ms RTT
-
-Dynamic ARP resolved and cached on =vlan0=.
-
-Known Failure Modes & Diagnostic Findings
-
- Issue 1: Catalyst Port Link Flap during DepthAI Pipeline Boot
-
-Observation: Switch console logs report =gi16= down then up when initializing a Python pipeline.
-
-Cause: When an OAK-D PoE transitions from low-power Bootloader mode (~2.2W) to Application mode (~5-7W), its onboard Myriad X VPU resets its lwIP stack and Ethernet PHY.
-
-Impact: The switch port re-negotiates the link. Any script attempting an immediate socket handshake during those 3-5 seconds will trigger =X_LINK_DEVICE_NOT_FOUND=.
-
- Issue 2: DepthAI API Version Shift (v2.28+ / v3 Preview)
-
-Observation:
+** Issue 2: DepthAI API shift (v2.28+ / v3 preview)
 #+begin_example
 DeprecationWarning: ColorCamera node is deprecated. Use Camera node instead.
 AttributeError: module 'depthai.node' has no attribute 'XLinkOut'
 #+end_example
+- =ColorCamera= deprecated in favor of unified =Camera=; =XLinkOut= no longer exposed in =dai.node=.
+- =dai.DeviceBootloader.getAllAvailableDevices()= misses cameras in application state;
+  use =dai.Device.getAllAvailableDevices()= for active devices.
 
-Cause: Modern DepthAI builds deprecate =ColorCamera= in favor of the unified =Camera= node and have altered the direct exposure of =XLinkOut= in =dai.node=.
-
-Observation: =dai.DeviceBootloader.getAllAvailableDevices()= fails to discover cameras once they boot into an
-application state. =dai.Device.getAllAvailableDevices()= must be used for active devices.
-
-Runbook: Step-by-Step Procedure to Reproduce / Verify
-
- Phase 1: Verify Layer-1 & Layer-2 Link Status
-From the Cisco Catalyst console:
+* Runbook: Reproduce / Verify
+** Phase 1: Layer-1 & Layer-2 (cisco-1st-floor)
 #+begin_src cisco
 show power inline gi15
 show power inline gi16
@@ -121,62 +96,44 @@ show interfaces status gi16
 show mac address-table interface gi15
 show mac address-table interface gi16
 #+end_src
-Pass Criteria: Both ports =Oper: On= (~2.2W to 7W), Link =Up=, and MACs registered on VLAN 85.
+Pass: both ports Oper On (~2.2–7 W), link Up, MACs on VLAN 85.
 
- Phase 2: Verify Layer-3 Reachability on Host
-From the Mac Studio terminal:
+** Phase 2: Reachability (Mac Studio)
 #+begin_src bash
-
-Clear any stale ARP entries
-
+# Clear stale ARP entries
 sudo arp -d 192.168.85.101 2>/dev/null
 sudo arp -d 192.168.85.102 2>/dev/null
 
-Test ICMP echo
-
+# ICMP
 ping -c 3 192.168.85.101
 ping -c 3 192.168.85.102
 
-Inspect ARP table on vlan0
-
+# ARP table on vlan0
 arp -an -i vlan0
 #+end_src
-Pass Criteria: 0.0% packet loss, RTT < 10ms, dynamic entries populated in ARP table.
+Pass: 0% loss, RTT < 10 ms, dynamic ARP entries present.
 
- Phase 3: Hardware Discovery Inspection via DepthAI
-Run this script within the =(capstone-vision)= virtual environment:
+** Phase 3: DepthAI discovery (capstone-vision venv)
 #+begin_src python
 import depthai as dai
 
 print("--- Scanning via DeviceBootloader ---")
 for d in dai.DeviceBootloader.getAllAvailableDevices():
-print(f"[BL] Name: {d.name} | ID: {d.deviceId} | State: {d.state}")
+    print(f"[BL] Name: {d.name} | ID: {d.deviceId} | State: {d.state}")
 
 print("\n--- Scanning via Device ---")
 for d in dai.Device.getAllAvailableDevices():
-print(f"[DEV] Name: {d.name} | ID: {d.deviceId} | State: {d.state}")
+    print(f"[DEV] Name: {d.name} | ID: {d.deviceId} | State: {d.state}")
 #+end_src
 
-Action Plan: Pending Items to Complete Ingestion
+** Phase 4: VM consumers (pending — after VM 102/103 exist)
+Repeat Phase 2/3 from each VM on its VLAN 85 address.
 
-[ ] Task 1: Resolve Output Routing Pattern for Installed DepthAI
-
-Inspect methods on =dai.node.Camera= for frame export (e.g., =cam.requestOutput()= vs. linked =HostNode= vs. queue creation).
-
-Determine if =XLinkOut= exists under a different submodule or if modern DepthAI connects directly to output queues via =device.getOutputQueue()=.
-
-[ ] Task 2: Handle Camera Mode-Switch Timeout Gracefully
-
-Add connection retry logic (3 attempts, 5-second backoff) in the Python pipeline wrapper to allow the Cisco switch port
-to complete PHY re-negotiation when transitioning from Bootloader to Application mode.
-
-[ ] Task 3: Implement Synchronized Dual-Stream Capture
-
-Build a clean Python class =OAKPoECamera= that manages each camera connection in an isolated thread or non-blocking loop.
-
-Implement simultaneous acquisition of 1080p RGB and synchronized stereo depth arrays.
-
-[ ] Task 4: Optional Bootloader Firmware Alignment
-
-S1 is on bootloader =0.0.19=, while S2 is on =0.0.28=. Align both to the latest stable network bootloader (=0.0.29=)
-using =depthai-core/utilities/flash_network_bootloader.py= to ensure uniform network discovery behavior.
+* Action Plan
+- [ ] Task 1: Resolve output routing for installed depthai
+  (=cam.requestOutput()= vs. host node vs. =device.getOutputQueue()=; locate =XLinkOut=).
+- [ ] Task 2: Connection retry logic (3 attempts, 5 s backoff) to ride out PHY renegotiation.
+- [ ] Task 3: =OAKPoECamera= class — per-camera thread / non-blocking loop; synchronized
+  1080p RGB + stereo depth.
+- [ ] Task 4 (optional): Align bootloaders (S1 0.0.19, S2 0.0.28) to latest network bootloader
+  via =depthai-core/utilities/flash_network_bootloader.py=.
