@@ -127,6 +127,7 @@ expects the HailoRT version that DFC X lists. Same set on VM 102, VM 103, and th
 DFC minimums: 16 GB RAM (32+ recommended) → VM 102 32 GB.
 DFC does not need the Hailo device — compile on VM 102, run on VM 103.
 
+
 * Remaining Steps
 - [X] Host baseline inventory
 - [X] Network attachment (vmbr1, VLAN 85/86) — see topology.org change log 2026-10-26/27
