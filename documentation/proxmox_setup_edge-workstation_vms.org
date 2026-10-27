@@ -424,8 +424,24 @@ Rollback: qm rollback <ID> base-os
 | 2026-10-27 |  103 | PBS backup 2026-10-27T08:42:05Z (pre-Hailo, snapshot mode)                                     | OK           |
 | 2026-10-27 | host | Stage 2: qm start 103 with Hailo reset disabled, eGPU OFF — host stable, VM started            | OK           |
 | 2026-10-27 | host | Confound: eGPU also off. FLR is likely, not proven. Isolation test optional (risk: host reset) | NOTE         |
-|            |      |                                                                                                |              |
+| 2026-10-27 |  103 | Snapshot hailo-passthrough                                                                     | —            |
+| 2026-10-27 |  103 | build-essential, dkms, linux-headers-5.15.0-198-generic                                        | —            |
+| 2026-10-27 |  103 | Kernel held (apt-mark hold) for Hailo DKMS + benchmark stability                               | —            |
+| 2026-10-27 |  103 | dkms 2.8.7 + build-essential + linux-headers-5.15.0-198-generic                                | OK           |
+| 2026-10-27 |  103 | Kernel held: linux-image/headers-5.15.0-198-generic + generic metapackages                     | OK           |
+| 2026-10-27 |  103 | hailort 4.24.0 + hailort-pcie-driver 4.24.0 installed (ii), dpkg --audit clean                 | OK           |
+| 2026-10-27 |  103 | Deps pulled: gstreamer1.0-plugins-base, libgstreamer-plugins-base1.0-0                         | OK           |
+| 2026-10-27 |  103 | hailort.service disabled                                                                       | OK           |
+| 2026-10-27 |  103 | packagekit + packagekit-tools + software-properties-common purged                              | OK           |
+| 2026-10-27 |  103 | Snapshot hailort-4.24                                                                          | —            |
+| 2026-10-27 |  103 | dkms status: hailo_pci/4.24.0 installed for 5.15.0-198-generic                                 | OK           |
+| 2026-10-27 |  103 | /dev/hailo0 present; FW hailo8_fw.bin loaded in 106 ms                                         | OK           |
+| 2026-10-27 |  103 | hailortcli identify: FW 4.24.0, HAILO8, HM218B1C2LA, SN HLLWMB0214600100                       | OK           |
+| 2026-10-27 |  103 | hailort.service disabled; packagekit purged                                                    | —            |
+| 2026-10-27 |  103 | Snapshot hailort-4                                                                             | —            |
 |------------+------+------------------------------------------------------------------------------------------------+--------------|
+
+* Test Models
 
 
 * Open Items
