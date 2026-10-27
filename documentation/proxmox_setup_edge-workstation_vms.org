@@ -1,25 +1,55 @@
-#+Title: Proxmox VE Infrastructure, eGPU Passthrough, and Isolated Vision Network Architecture
+#+Title: Proxmox VE — Capstone VM Build Runbook (VM 102 / VM 103)
 #+Author: Edgar Huamantla
 #+Date: <2026-10-27 Tue>
 #+Property: header-args :eval no
 
-Proxmox Host Environment (prod-node1)
-
- Hardware & Kernel Metadata
-
-Hostname: =prod-node1=
-
-Platform: Minisforum MS-01 Workstation (Intel Core i9-13900H / Raptor Lake)
-
-Hypervisor OS: Proxmox VE (Debian GNU/Linux based)
-
-Kernel Version: =6.17.2-1-pve #1 SMP PREEMPT_DYNAMIC PMX=
-
 Scope: building VM 102 (Capstone-Workstation) and VM 103 (Capstone-EdgeSim) from scratch.
 Design rationale: [[file:proxmox_setup.org]]. Network: [[file:topology.org]], [[file:firewall.org]].
 
-* Parameters
+* Proxmox Host (prod-node1)
+- Platform: Minisforum MS-01 (Intel Core i9-13900H / Raptor Lake)
+- Hypervisor: Proxmox VE 9.1.1 (Debian 13)
+- Kernel: 6.17.2-1-pve
 
+** Host Network Configuration (/etc/network/interfaces) — current as of 2026-10-27
+#+begin_src conf
+auto lo
+iface lo inet loopback
+
+iface enp87s0 inet manual
+
+auto vmbr0
+iface vmbr0 inet manual
+        bridge-ports enp87s0
+        bridge-stp off
+        bridge-fd 0
+        bridge-vlan-aware yes
+        bridge-vids 70
+
+auto vmbr0.70
+iface vmbr0.70 inet dhcp
+
+auto vmbr1
+iface vmbr1 inet manual
+        bridge-ports enp90s0
+        bridge-stp off
+        bridge-fd 0
+        bridge-vlan-aware yes
+        bridge-vids 85 86
+# Capstone Bridge: VLAN 85 vision (L2) + 86 egress. Uplink cisco-1st-floor gi14
+
+iface enp90s0 inet manual
+
+iface enp2s0f0np0 inet manual
+
+iface enp2s0f1np1 inet manual
+
+source /etc/network/interfaces.d/*
+#+end_src
+- vmbr0 (enp87s0, I226-V → cisco gi3): VLAN 70 only — host mgmt + VM 101 (vault)
+- vmbr1 (enp90s0, I226-LM → cisco gi14): VLAN 85/86 only — capstone VMs, no host IP
+
+* Parameters
 |-----------------+------------------------------------+-----------------------------------------------|
 | Parameter       | VM 102                             | VM 103                                        |
 |-----------------+------------------------------------+-----------------------------------------------|
@@ -32,6 +62,8 @@ Design rationale: [[file:proxmox_setup.org]]. Network: [[file:topology.org]], [[
 | net1 (VLAN 85)  | 192.168.85.20/24, no gateway       | 192.168.85.30/24, no gateway                  |
 | Passthrough     | eGPU (after install)               | Hailo-8 01:00.0 (after install)               |
 | Username        | max                                | max                                           |
+| SSH key (Mac)   | id_ed25519_capstone_ws             | id_ed25519_capstone_edgesim                   |
+| SSH alias       | ws                                 | edgesim                                       |
 |-----------------+------------------------------------+-----------------------------------------------|
 
 * Prerequisites
@@ -39,53 +71,19 @@ Design rationale: [[file:proxmox_setup.org]]. Network: [[file:topology.org]], [[
 - [ ] VLAN 85/86 path up: cisco gi14, vmbr1 (bridge vlan show dev enp90s0 → 85, 86).
 - [ ] CPU model exists (VM 103 only):
 #+begin_src bash
-  pvesh get /nodes/prod-node1/capabilities/qemu/cpu --output-format text | grep -i edge
+pvesh get /nodes/prod-node1/capabilities/qemu/cpu --output-format text | grep -i edge
 #+end_src
 - [ ] ISO on host. Download on Mac Studio, verify, copy:
-  #+begin_src bash
-  # Mac Studio
-  shasum -a 256 ubuntu-22.04.5-live-server-amd64.iso
-  grep live-server SHA256SUMS
-  scp ubuntu-22.04.5-live-server-amd64.iso root@192.168.70.10:/var/lib/vz/template/iso/
+#+begin_src bash
+# Mac Studio
+shasum -a 256 ubuntu-22.04.5-live-server-amd64.iso
+grep live-server SHA256SUMS
+scp ubuntu-22.04.5-live-server-amd64.iso root@192.168.70.10:/var/lib/vz/template/iso/
 #+end_src
 
-*  Host Network Configuration (/etc/network/interfaces)
-The host network integrates standard bridge interfaces with VLAN-aware switching for high-speed local data movement:
+* Step 1 — Create the VM (Proxmox host)
+** VM 103 Capstone-EdgeSim (created 2026-10-27)
 #+begin_src bash
-auto lo
-iface lo inet loopback
-
-iface enp87s0 inet manual
-auto vmbr0
-iface vmbr0 inet manual
-bridge-ports enp87s0
-bridge-stp off
-bridge-fd 0
-bridge-vlan-aware yes
-bridge-vids 2-4094
-
-auto vmbr0.70
-iface vmbr0.70 inet dhcp
-
-auto vmbr1
-iface vmbr1 inet manual
-bridge-ports enp90s0
-bridge-stp off
-bridge-fd 0
-
-iface enp90s0 inet manual
-iface enp2s0f0np0 inet manual
-iface enp2s0f1np1 inet manual
-
-source /etc/network
-#+END_SRC
-
-* STEP 1 - CREATE VMS
-
-** CREATE EDGE DEVICE
-
-*** QM CREATE EDGE DEVICE 
-
 qm create 103 \
   --name Capstone-EdgeSim \
   --description "Capstone edge simulator (UP Squared Pro proxy). See proxmox_setup.org" \
@@ -106,47 +104,47 @@ qm create 103 \
   --boot 'order=scsi0;ide2' \
   --agent enabled=1 \
   --onboot 0
-#+END_SRC
-Recorded MACs: net0 BC:24:11:26:4A:FC (VLAN 86), net1 BC:24:11:41:29:8D (VLAN 85).
+#+end_src
+Recorded MACs: net0 BC:24:11:26:4A:FC (VLAN 86, enp6s18), net1 BC:24:11:41:29:8D (VLAN 85, enp6s19).
 
-*** QM CONFIG EDGE DEVICE 103
-#+BEGIN_SRC bash
-  qm config 103
-  affinity: 16-19
-  agent: enabled=1
-  balloon: 0
-  bios: ovmf
-  boot: order=scsi0;ide2
-  cores: 4
-  cpu: custom-edge-goldmont
-  description: Capstone edge simulator (UP Squared Pro proxy). See proxmox_setup.org
-  efidisk0: local-zfs:vm-103-disk-0,efitype=4m,pre-enrolled-keys=0,size=1M
-  ide2: local:iso/ubuntu-22.04.5-live-server-amd64.iso,media=cdrom,size=2086842K
-  machine: q35
-  memory: 8192
-  meta: creation-qemu=10.1.2,ctime=1793055966
-  name: Capstone-EdgeSim
-  net0: virtio=BC:24:11:26:4A:FC,bridge=vmbr1,tag=86
-  net1: virtio=BC:24:11:41:29:8D,bridge=vmbr1,tag=85
-  onboot: 0
-  ostype: l26
-  scsi0: local-zfs:vm-103-disk-1,discard=on,iothread=1,size=64G,ssd=1
-  scsihw: virtio-scsi-single
-  smbios1: uuid=63147d79-4008-43ee-93a3-b18f00873456
-  sockets: 1
-  tags: capstone
-  vmgenid: 0700ec94-4d51-4ed1-a4ed-1750f9ef8842
-#+END_SRC
-*** QM showcmd EDGE_DEVICE
-#+BEGIN_SRC bash
+*** qm config 103 (at creation)
+#+begin_src conf
+affinity: 16-19
+agent: enabled=1
+balloon: 0
+bios: ovmf
+boot: order=scsi0;ide2
+cores: 4
+cpu: custom-edge-goldmont
+description: Capstone edge simulator (UP Squared Pro proxy). See proxmox_setup.org
+efidisk0: local-zfs:vm-103-disk-0,efitype=4m,pre-enrolled-keys=0,size=1M
+ide2: local:iso/ubuntu-22.04.5-live-server-amd64.iso,media=cdrom,size=2086842K
+machine: q35
+memory: 8192
+meta: creation-qemu=10.1.2,ctime=1793055966
+name: Capstone-EdgeSim
+net0: virtio=BC:24:11:26:4A:FC,bridge=vmbr1,tag=86
+net1: virtio=BC:24:11:41:29:8D,bridge=vmbr1,tag=85
+onboot: 0
+ostype: l26
+scsi0: local-zfs:vm-103-disk-1,discard=on,iothread=1,size=64G,ssd=1
+scsihw: virtio-scsi-single
+smbios1: uuid=63147d79-4008-43ee-93a3-b18f00873456
+sockets: 1
+tags: capstone
+vmgenid: 0700ec94-4d51-4ed1-a4ed-1750f9ef8842
+#+end_src
+Post-install: ide2 ejected → ide2: none,media=cdrom
+
+*** qm showcmd 103 (CPU line)
+#+begin_src bash
 qm showcmd 103 --pretty | grep -- '-cpu'
-  --cpu-list \
   -cpu 'Westmere,enforce,+kvm_pv_eoi,+kvm_pv_unhalt,+sha-ni,vendor=GenuineIntel' \
-#+END_SRC
+#+end_src
+Westmere base + sha-ni, no avx → matches Goldmont ISA ceiling. "enforce" = VM refuses to
+start if host can't provide a requested flag.
 
-** CREATE WORK STATION
-
-*** QM CREATE CAPSTONE-WORKSTATION
+** VM 102 Capstone-Workstation (PLANNED — not yet run)
 #+begin_src bash
 qm create 102 \
   --name Capstone-Workstation \
@@ -170,106 +168,265 @@ qm create 102 \
   --onboot 0
 #+end_src
 
-*** Why these options
-| Option                   | Reason                                                              |
-|--------------------------+---------------------------------------------------------------------|
+** Why these options
+| Option                   | Reason                                                               |
+|--------------------------+----------------------------------------------------------------------|
 | pre-enrolled-keys=0      | Secure Boot off — Hailo PCIe driver + NVIDIA driver are DKMS modules |
-| net0 = 86, net1 = 85     | Installer finds DHCP + internet on first NIC                        |
+| net0 = 86, net1 = 85     | Installer finds DHCP + internet on first NIC                         |
 | balloon 0                | Host never reclaims RAM mid-run                                      |
 | affinity                 | 102 on P-cores 0-11; 103 on E-cores 16-19; 12-15 left for host/ZFS   |
 | No passthrough at create | Isolate install problems from passthrough problems                   |
 | No cpulimit/throttle     | 103 throttles calibrated later against real board                    |
 | onboot 0                 | Lab VMs don't autostart; VM 101 stays independent                    |
 
-*** Verify before first boot
+** Verify before first boot
 #+begin_src bash
 qm config <ID>
 qm showcmd <ID> --pretty | grep -- '-cpu'   # VM 103: Westmere base, +sha-ni, no avx
 qm start <ID>
 #+end_src
-Install via GUI console (VM → Console). Everything after install is SSH.
+Install via GUI console (VM → Console).
 
 * Step 2 — Installer Screens
-| Screen               | VM 102                          | VM 103                          |
-|----------------------+---------------------------------+---------------------------------|
-| Base                 | Ubuntu Server                   | Ubuntu Server (minimized)       |
-| Network enp6s18      | DHCPv4 → 192.168.86.1xx (expected) | same                         |
-| Network enp6s19      | Edit IPv4 → Manual: subnet 192.168.85.0/24, address .20, gateway BLANK, DNS BLANK | same, address .30 |
-| Bonds                | none                            | none                            |
-| Proxy                | blank                           | blank                           |
-| Mirror               | default — check must PASS       | same                            |
-| Storage              | Use entire disk, LVM UNCHECKED, no encryption | same              |
-| Storage summary      | /boot/efi ~1 GB + / ext4 rest → Done → Continue | same            |
-| Profile              | Edgar Huamantla / capstone-ws / max | Edgar Huamantla / capstone-edgesim / max |
-| Ubuntu Pro           | Skip                            | Skip                            |
-| SSH                  | Install OpenSSH; no import; password auth ON (temporary) | same     |
-| Snaps                | none                            | none                            |
+| Screen          | VM 102                                                     | VM 103                                      |
+|-----------------+------------------------------------------------------------+---------------------------------------------|
+| Base            | Ubuntu Server                                              | Ubuntu Server (minimized)                   |
+| Network enp6s18 | DHCPv4 → 192.168.86.1xx (expected)                         | same                                        |
+| Network enp6s19 | Edit IPv4 → Manual .20/24, gateway BLANK, DNS BLANK        | same, .30 — NOTE: may not persist, see Step 4 |
+| Bonds           | none                                                       | none                                        |
+| Proxy           | blank                                                      | blank                                       |
+| Mirror          | default — check must PASS                                  | same                                        |
+| Storage         | Use entire disk, LVM UNCHECKED, no encryption              | same                                        |
+| Storage summary | /boot/efi ~1 GB + / ext4 rest → Done → Continue            | same                                        |
+| Profile         | Edgar Huamantla / capstone-ws / max                        | Edgar Huamantla / capstone-edgesim / max    |
+| Ubuntu Pro      | Skip                                                       | Skip                                        |
+| SSH             | Install OpenSSH; no import; password auth ON (temporary)   | same                                        |
+| Snaps           | none                                                       | none                                        |
 
 Built-in tests during install:
 - enp6s18 gets 192.168.86.x → SG-5100 DHCP + trunk path + vmbr1 tag 86 OK
 - enp6s19 "autoconfiguration failed" before manual config → EXPECTED (no DHCP on VLAN 85)
 - Mirror check passes → SG-5100 NAT to 99.2 + DNS via SG-6100 OK
 
+Why no LVM: plain ext4 matches eMMC edge target; avoids 22.04 guided-LVM half-disk root;
+ZFS snapshots on host replace LVM snapshots.
 Why gateway/DNS blank on VLAN 85: exactly one default route (via 192.168.86.1).
-VLAN 85 is local L2 only.
+Hostname: type with hyphen and verify on the summary — VM 103 came out as "capstoneedgesim".
 
-* Step 3 — Eject ISO (Proxmox host, after install, before reboot completes)
+* Step 3 — Eject ISO (Proxmox host)
+End of install may show "FAILED failed unmounting /cdrom" — harmless.
 #+begin_src bash
 qm set <ID> --ide2 none,media=cdrom
 #+end_src
+Then press Enter in console, or qm reset <ID> if stuck.
 
-* Step 4 — First Boot Checks (inside VM, console or SSH via 86 address is not reachable — use console)
+* Step 4 — First Boot (GUI console)
+** Checks
 #+begin_src bash
-ip -br addr                  # enp6s18 192.168.86.1xx, enp6s19 192.168.85.x
+ip -br addr                  # enp6s18 192.168.86.1xx; enp6s19 may be DOWN (see below)
 ip route                     # ONE default route: via 192.168.86.1 dev enp6s18
-resolvectl status | grep -A2 'DNS Servers'   # 192.168.99.1
 uname -r                     # must end in -generic (not -kvm)
+grep -c avx /proc/cpuinfo    # VM 103: 0
 #+end_src
-If uname ends in -kvm (minimized): sudo apt install linux-generic && reboot.
+If uname ends in -kvm: sudo apt install linux-generic && sudo reboot.
 
-* Step 5 — Base Packages
+** Hostname fix (if installer dropped the hyphen)
 #+begin_src bash
-  sudo apt update
-  sudo apt full-upgrade -y
-  sudo apt install -y qemu-guest-agent iputils-ping curl nano vim
-  sudo systemctl enable --now qemu-guest-agent
+sudo hostnamectl set-hostname capstone-edgesim
+sudo sed -i 's/capstone_edgesim\|capstoneedgesim/capstone-edgesim/' /etc/hosts
+hostname; grep -n edgesim /etc/hosts
 #+end_src
-Verify agent from Proxmox host:
+Prompt updates on next login.
+
+** Netplan: take network away from cloud-init, add VLAN 85
+Installer config is /etc/netplan/50-cloud-init.yaml (enp6s18 DHCP only, cloud-init managed —
+manual VLAN 85 setting from installer did NOT persist on VM 103).
+Minimized has no editor yet — use tee.
+#+begin_src bash
+echo 'network: {config: disabled}' | sudo tee /etc/cloud/cloud.cfg.d/99-disable-network-config.cfg
+
+sudo tee /etc/netplan/60-vlan85.yaml >/dev/null <<'EOF'
+network:
+  version: 2
+  ethernets:
+    enp6s19:
+      dhcp4: false
+      addresses: [192.168.85.30/24]
+EOF
+sudo chmod 600 /etc/netplan/60-vlan85.yaml
+sudo netplan try        # Enter to accept; "ovsdb-server not running" warning is harmless
+#+end_src
+Verify: enp6s19 UP 192.168.85.30/24; still ONE default route.
+
+* Step 5 — Base Packages & Service Trim
+#+begin_src bash
+sudo apt update
+sudo apt full-upgrade -y          # needrestart prompt: choose "none", reboot at end of step
+sudo apt install -y qemu-guest-agent iputils-ping curl nano vim
+sudo systemctl start qemu-guest-agent
+systemctl is-active qemu-guest-agent   # active
+#+end_src
+Verify from Proxmox host (agent takes ~30 s after boot — "not running" right after qm start is normal):
 #+begin_src bash
 qm agent <ID> ping && echo agent OK
 #+end_src
 
-*  VM 103 only — disable automatic upgrades (benchmark stability + pinned versions):
+** VM 103 only — remove background activity (benchmark noise + pinned versions)
 #+begin_src bash
-systemctl list-unit-files | grep -q unattended-upgrades && \
-  sudo systemctl disable --now unattended-upgrades
+sudo systemctl disable --now unattended-upgrades
+sudo systemctl disable --now apt-daily.timer apt-daily-upgrade.timer motd-news.timer
+sudo systemctl disable --now multipathd.service multipathd.socket
+sudo systemctl mask packagekit.service      # static/D-Bus unit: disable has no effect
+sudo reboot
 #+end_src
+- Check services with systemctl is-enabled, not list-timers (services ≠ timers).
+- Keep fstrim.timer — returns space to ZFS; runs weekly Mon ~00:54 UTC, avoid benchmarking then.
+- Keep dpkg-db-backup, systemd-tmpfiles-clean, e2scrub_all (no-op without LVM).
 
-VM 103 only — remove background package activity (benchmark noise + pinned versions):
-  dpkg -l unattended-upgrades | grep ^ii && sudo systemctl disable --now unattended-upgrades
-  sudo systemctl disable --now apt-daily.timer apt-daily-upgrade.timer
-
-Minimized 22.04 may not ship unattended-upgrades at all.
-
-VM 103: also disable motd-news.timer (outbound fetch). Keep fstrim.timer (returns space to ZFS;
-runs weekly Mon ~00:54 UTC — avoid benchmarking then).
-Check services with systemctl is-enabled, not list-timers.
-
-
-
-* Step 6 — SSH Keys (from Mac Studio over VLAN 85)
+** Time sync — chrony to SG-5100 only (both VMs)
 #+begin_src bash
-# Mac Studio
-ssh-copy-id max@192.168.85.30     # VM 103   (.20 for VM 102)
-ssh max@192.168.85.30             # must log in without password prompt
+sudo apt install -y chrony                       # replaces systemd-timesyncd
+echo 'server 192.168.86.1 iburst' | sudo tee /etc/chrony/sources.d/sg5100.sources
+sudo sed -i 's/^pool /#pool /' /etc/chrony/chrony.conf
+sudo systemctl restart chrony
+chronyc sources        # ^* _gateway (= 192.168.86.1)
+chronyc tracking       # System time in µs, Leap status Normal
 #+end_src
-Then inside the VM:
+Why chrony over timesyncd: timesyncd (SNTP) hovered at ±30–70 ms; chrony reached ~67 µs on
+first samples. chronyc tracking gives a measurable sync accuracy for the methodology section.
+Same tool as prod-node1. No pool → single shared clock source, air-gapped or not.
+
+* Step 6 — SSH Keys (Mac Studio, VLAN 85)
+Convention: ~/.ssh/id_<algorithm>_<target-hostname>
+** Generate + copy
 #+begin_src bash
-sudo sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config
+ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519_capstone_edgesim -C "max@macstudio -> capstone-edgesim 2026-10-27"
+ssh-copy-id -i ~/.ssh/id_ed25519_capstone_edgesim.pub \
+  -o PubkeyAuthentication=no -o PreferredAuthentications=password \
+  max@192.168.85.30
+#+end_src
+(-o flags needed: without them the agent offers every key → "Too many authentication failures".)
+
+** ~/.ssh/config (place ABOVE any "Host *"; Host patterns match the name TYPED)
+#+begin_src conf
+# --- Capstone lab (VLAN 85 only; VMs have no route to VLAN 20) ---
+Host capstone-* edgesim ws
+    User max
+    IdentitiesOnly yes
+    AddKeysToAgent yes
+    UseKeychain yes
+
+Host capstone-edgesim edgesim
+    HostName 192.168.85.30
+    IdentityFile ~/.ssh/id_ed25519_capstone_edgesim
+
+Host capstone-ws ws
+    HostName 192.168.85.20
+    IdentityFile ~/.ssh/id_ed25519_capstone_ws
+#+end_src
+Verify without connecting:
+#+begin_src bash
+ssh -G edgesim | grep -E '^(user|hostname|identityfile|identitiesonly) '
+#+end_src
+Expect user max, hostname .30, identitiesonly yes, ONLY the capstone identityfile.
+(2026-10-27: removed global "IdentityFile ~/.ssh/id_rsa" from "Host *" — it was offered to every host.)
+
+** Disable password SSH (drop-in, NOT main sshd_config)
+#+begin_src bash
+echo 'PasswordAuthentication no' | sudo tee /etc/ssh/sshd_config.d/10-no-password.conf
 sudo systemctl restart ssh
+sudo sshd -T | grep -i '^passwordauthentication'    # must be: no
 #+end_src
-Note: VMs have no route to
+Why: installer's /etc/ssh/sshd_config.d/50-cloud-init.conf sets "yes"; sshd keeps the FIRST
+value, the .d/ dir is read first, and 10- sorts before 50-.
+Test from a SECOND terminal before closing the first:
+#+begin_src bash
+ssh edgesim                                   # logs in, no prompt
+ssh -o PubkeyAuthentication=no edgesim        # Permission denied (publickey)
+#+end_src
+
+* Step 7 — Verification
+#+begin_src bash
+grep -c avx /proc/cpuinfo                          # VM 103: 0   (VM 102: >0)
+ping -c3 192.168.85.101                            # OAK-D S1
+ping -c3 192.168.85.102                            # OAK-D S2
+curl -sI https://archive.ubuntu.com | head -1      # internet via 86
+ping -c1 -W2 192.168.20.1  || echo "isolation OK"  # must FAIL
+ping -c1 -W2 192.168.70.10 || echo "isolation OK"  # Proxmox host — must FAIL
+#+end_src
+- [X] avx count correct (VM 103: 0)
+- [X] Both cameras reachable (VM 103: ~0.35–0.47 ms steady; Mac Studio ~4.3 ms via MoCA)
+- [ ] Internet with toggle ON — not recorded yet
+- [ ] Private networks unreachable — not recorded yet
+- [X] SSH key login; password refused
+- [X] qm agent ping OK
+
+* Step 8 — Baseline Snapshot (Proxmox host)
+#+begin_src bash
+qm snapshot <ID> base-os --description "Ubuntu 22.04 minimized, updated, SSH keys, VLAN 85/86 netplan, services trimmed. Pre-Hailo."
+qm listsnapshot <ID>
+#+end_src
+Rollback: qm rollback <ID> base-os
+
+* Step 9 — Passthrough (next)
+- VM 103: qm set 103 --hostpci0 0000:01:00.0,pcie=1 → HailoRT 4.24.0 + hailort-pcie-driver 4.24.0
+- VM 102: eGPU — power on, re-verify IOMMU, then hostpci; NVIDIA 555+, CUDA 12.5.1, cuDNN 9.10
+- Versions: Pinned Software Versions in proxmox_setup.org
 
 * Troubleshooting
+| Symptom                                          | Check / Fix                                                                     |
+|--------------------------------------------------+---------------------------------------------------------------------------------|
+| No DHCP on enp6s18                               | SG-5100 DHCP on CAPSTONE_EGRESS; Core gi8/gi3 + cisco gi1/gi14 carry 86; net0 tag=86 |
+| DHCP OK, mirror check fails                      | SG-5100 rules 2 + 4 enabled (air-gap toggle); tonatsubnets has 192.168.86.0/24  |
+| Mirror OK by IP, names fail                      | Rule 2 (DNS to 99.1) enabled; SG-6100 Unbound ACL 99.0/24                       |
+| enp6s19 DOWN after install                       | Installer didn't keep manual IPv4 → Step 4 netplan (60-vlan85.yaml)             |
+| Cameras unreachable                              | enp6s19 address; cisco gi14 carries 85; cameras on gi15/16                      |
+| Two default routes                               | Gateway set on VLAN 85 by mistake — remove from netplan, netplan apply          |
+| "FAILED failed unmounting /cdrom"                | Harmless — eject ISO, Enter or qm reset                                         |
+| netplan "ovsdb-server.service is not running"    | Harmless — OVS probe. If netplan try exits, use netplan apply                   |
+| ping / nano not found (minimized)                | Step 5 apt install line not run                                                 |
+| qm agent: "QEMU guest agent is not running"      | Right after boot: wait ~30 s. Persistent: qemu-guest-agent not installed/started |
+| ssh-copy-id: "Too many authentication failures"  | -o PubkeyAuthentication=no -o PreferredAuthentications=password, or IdentitiesOnly |
+| ssh alias ignores User/IdentitiesOnly            | Host pattern must list the alias typed (Host capstone-* edgesim ws)             |
+| Password SSH still accepted after sshd_config edit | 50-cloud-init.conf wins — use sshd_config.d/10-no-password.conf               |
+| VM won't start (VM 103)                          | CPU model: cat /etc/pve/virtual-guest/cpu-models.conf (reported-model Westmere) |
+| Hailo/NVIDIA module won't load later             | Secure Boot: efidisk0 must show pre-enrolled-keys=0                             |
 
-| netplan: "ovsdb-server.service is not running" | Harmless — netplan probes for Open vSwitch, which isn't installed. If netplan try exits, use netplan apply |
+* Build Log
+
+|------------+------+---------------------------------------------------------------------------------+--------------|
+|       Date |   VM | Step                                                                            | Result       |
+|------------+------+---------------------------------------------------------------------------------+--------------|
+| 2026-10-27 |  103 | qm create; MACs recorded                                                        | OK           |
+| 2026-10-27 |  103 | showcmd: Westmere,enforce,+sha-ni — no avx                                      | OK           |
+| 2026-10-27 |  103 | Installer: enp6s18 DHCP 192.168.86.101; mirror check passed                     | OK           |
+| 2026-10-27 |  103 | Install end: "failed unmounting /cdrom" — harmless                              | OK           |
+| 2026-10-27 |  103 | ISO ejected (ide2 none)                                                         | OK           |
+| 2026-10-27 |  103 | First boot: kernel 5.15.0-198-generic, avx=0                                    | OK           |
+| 2026-10-27 |  103 | Hostname capstoneedgesim → capstone-edgesim (+ /etc/hosts)                      | OK           |
+| 2026-10-27 |  103 | cloud-init network disabled; VLAN 85 via 60-vlan85.yaml (.30/24)                | OK           |
+| 2026-10-27 |  103 | full-upgrade; base packages + vim; qemu-guest-agent; qm agent ping              | OK           |
+| 2026-10-27 |  103 | Disabled unattended-upgrades, apt-daily timers, motd-news, multipathd           | OK           |
+| 2026-10-27 |  103 | packagekit mask                                                                 | CONFIRM      |
+| 2026-10-27 |  103 | SSH key id_ed25519_capstone_edgesim; ~/.ssh/config edgesim alias                | OK           |
+| 2026-10-27 |  103 | Mac ~/.ssh/config: removed global id_rsa from Host *                            | OK           |
+| 2026-10-27 |  103 | Password SSH disabled (10-no-password.conf); refusal verified                   | OK           |
+| 2026-10-27 |  103 | Cameras: .101 ~0.36–0.47 ms, .102 ~0.34–0.42 ms, 0% loss                        | OK           |
+| 2026-10-27 |  103 | Internet (curl) + isolation tests                                               | NOT RECORDED |
+| 2026-10-27 |  103 | Snapshot base-os                                                                | OK           |
+| 2026-10-27 | host | Clock fixed: chrony → SG-5100 192.168.70.1, synced                              | OK           |
+| 2026-10-27 | host | pvesm set proxmox-backup --disable 1 (NAS off; re-enable for backups)           | OK           |
+| 2026-10-27 |  103 | timesyncd offset +69.6 ms → −33.4 ms (converging)                               | recheck      |
+| 2026-10-27 |  103 | timesyncd ±30–70 ms → replaced with chrony to 192.168.86.1; +67 µs first sample | OK           |
+| 2026-10-27 |  103 | chrony synced: ^* 192.168.86.1, stratum 4, system time ~6 µs                    | OK           |
+| 2026-10-27 |  103 | Removed leftover timesyncd drop-in                                              | OK           |
+| 2026-10-27 |  103 | Snapshot base-os-ntp                                                            | —            |
+|------------+------+---------------------------------------------------------------------------------+--------------|
+
+
+* Open Items
+- prod-node1 has no DNS/internet (VLAN 70 by design) → cannot apt update / patch Proxmox.
+  Decide: scoped update path (temporary rule) or scheduled patch window.
+- Capstone VM time when air-gapped: VMs lose NTP and drift independently. Option: SG-5100
+  CAPSTONE_EGRESS pass UDP 123 → CAPSTONE_EGRESS address, ABOVE WEBUI_PROTECTION, so both VMs
+  share one local clock during air-gapped runs.
