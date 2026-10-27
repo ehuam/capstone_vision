@@ -72,6 +72,11 @@ cpu-model: edge-goldmont
   break-off lengths — keep at 2280. TDP 8.65 W, operating 0–70 °C.
 - 01:00.0 [1e60:2864], IOMMU group 14, no host driver bound
 - Link: Gen3 x2 = module maximum (datasheet: PCIe Gen3 x2). LnkCap x4 is the chip, not the module.
+- Serial: HLLWMB0214600100, P/N HM218B1C2LA ("HAILO-8 AI ACCELERATOR M.2 B+M KEY MODULE")
+- VM 103: hailort 4.24.0, hailort-pcie-driver 4.24.0 (DKMS hailo_pci for 5.15.0-198-generic)
+- FW 4.24.0 loaded by guest driver on every module load (~106 ms) → host reset not required.
+- /dev/hailo0 is 0666 by default (driver udev rule). Fine for lab; restrict on the real board.
+- hailort.service disabled (multi-process sharing not needed on edge sim).  
 
 ** RTX 4070 Ti SUPER eGPU (→ VM 102)
 - TB4, currently off. TB root ports IOMMU groups 4/5; TB devices authorized; bolt not installed.
