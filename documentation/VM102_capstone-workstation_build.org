@@ -1,0 +1,252 @@
+```org
+#+TITLE: VM 102 Capstone-Workstation Build + eGPU Passthrough Investigation
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-10-29 Thu>
+#+Property: header-args :eval no
+
+Scope: VM 102 build on prod-node1 and RTX 4070 Ti SUPER eGPU passthrough troubleshooting.
+Related: [[file:proxmox_setup.org]], [[file:proxmox_setup_edge-workstation_vms.org]]
+Times: host local unless marked UTC. Guest clock is UTC = host + 4h.
+
+* Executive Summary
+- VM 102 is BUILT and HEALTHY without the GPU: Ubuntu 22.04.5, 16 vCPU, 48 GB, 200 GB,
+  VLAN 86 egress + VLAN 85 cameras, SSH key-only, chrony, isolation verified.
+- eGPU passthrough PLUMBING works: TB auth, vfio-pci binding, IOMMU, BARs, hostpci, guest
+  sees the card, driver 580.178.04 builds and loads.
+- eGPU is NOT USABLE: driver initialization succeeded 1 of 6 attempts. Failures are the GPU
+  dropping off / hanging at the moment it is first worked (firmware ROM, driver probe, or
+  GSP boot). Thunderbolt tunnel never dropped.
+- Strongest evidence: AER registers after a failure — RxErr+ at the enclosure slot port
+  (2e:00.0) and CmpltTO+ on the GPU (2f:00.0) → signal integrity / physical problem on the
+  enclosure-to-GPU link, or power delivery at ramp-up.
+- Software mitigations tested and exhausted for now. Gen3 cap via bandwidth controller made
+  it WORSE (card dead before Linux / at first probe).
+- NEXT: physical checks (reseat, 16-pin power, cable, other USB4 port), then one Gen4 /
+  default-rombar baseline. Meanwhile proceed with DFC CPU-only on VM 102.
+
+* Environment
+** Host prod-node1
+- Minisforum MS-01, i9-13900H (P 0-11, E 12-19), 62 GiB, PVE 9.1.1, kernel 6.17.2-1-pve
+- ZFS rpool 1.71 TB free, ARC max 6.3 GiB
+- Secure Boot ENABLED → kernel lockdown [integrity] → raw setpci writes blocked
+- AER firmware-first (from 2026-10-27): fatal PCIe errors can silently reset host
+** eGPU
+- Enclosure: Razer Core X V2 (TB device 1-1, root port 00:07.2, TB security "user", no bolt)
+- Card: ZOTAC RTX 4070 Ti SUPER 16 GB, AD103 [10de:2705], audio [10de:22bb], 285 W cap
+- Host path: 00:07.2 → 2d:00.0 (enclosure upstream) → 2e:00.0 (slot downstream) → 2f:00.0/.1
+  Enclosure USB: 2e:01.0 → 30:00.0 (separate IOMMU group)
+- IOMMU: GPU + audio alone (group 27 first boot, 23 after replug)
+- BAR1 256 MB (ReBAR capable 16 GB, not enabled); internal link 16GT/s x4
+- Root port "2.5 GT/s x4 / 8 Gb/s available" message = TB placeholder, not real throughput
+
+* VM 102 Final Configuration
+| Item        | Value                                                          |
+|-------------+----------------------------------------------------------------|
+| Name        | Capstone-Workstation / capstone-ws                             |
+| CPU         | host, 16 cores, no affinity (one VM at a time)                 |
+| RAM         | 49152 MB, balloon 0                                            |
+| Disk        | 200 GB local-zfs, ext4, no LVM                                 |
+| Firmware    | q35 / OVMF, pre-enrolled-keys=0 (Secure Boot off in guest)     |
+| net0        | VLAN 86, BC:24:11:6A:C5:CF, enp6s18, DHCP 192.168.86.102       |
+| net1        | VLAN 85, BC:24:11:3E:E7:54, enp6s19, static 192.168.85.20/24   |
+| Kernel      | 5.15.0-202-generic (HELD)                                      |
+| hostpci0    | 0000:2f:00,pcie=1,rombar=0 — or removed if parked              |
+| SSH         | key id_ed25519_capstone_ws, alias ws, password auth off        |
+| Time        | chrony → 192.168.86.1 only                                     |
+
+Snapshots: post-install → base-os → pre-egpu → egpu-attached
+(egpu-attached = hostpci on, build tools, kernel held, NO NVIDIA driver)
+
+* Changes Made — Persistent
+** Host
+| File                                   | Content / purpose                                          |
+|----------------------------------------+------------------------------------------------------------|
+| /etc/modprobe.d/vfio-egpu.conf         | vfio-pci ids=10de:2705,10de:22bb; softdep nouveau, nvidiafb, snd_hda_intel |
+| /etc/modprobe.d/blacklist-egpu.conf    | blacklist nouveau, nvidiafb                                |
+| /etc/modules-load.d/vfio.conf          | vfio, vfio_iommu_type1, vfio_pci                           |
+| initramfs                              | rebuilt, synced to both ESPs (E3C3-0DC9, E3C3-9E88)        |
+| /etc/udev/rules.d/90-hailo8-noreset.rules | pre-existing (10-27); verified firing after reboot      |
+** VM 102 guest
+| File / action                                                | Purpose                                  |
+|--------------------------------------------------------------+------------------------------------------|
+| /etc/cloud/cloud.cfg.d/99-disable-network-config.cfg         | cloud-init stops managing network        |
+| /etc/netplan/60-vlan85.yaml                                  | enp6s19 192.168.85.20/24, no gateway     |
+| /etc/ssh/sshd_config.d/10-no-password.conf                   | PasswordAuthentication no                |
+| chrony + /etc/chrony/sources.d/sg5100.sources, pool disabled | single clock source 86.1                 |
+| apt-mark hold (image/headers 202 + generic metapackages)     | stable DKMS target                       |
+| build-essential, dkms, linux-headers-5.15.0-202-generic      | driver build                             |
+| nvidia-headless-580-server-open, nvidia-utils-580-server     | driver 580.178.04 (DKMS)                 |
+| /etc/modprobe.d/nvidia-no-rtd3.conf                          | NVreg_DynamicPowerManagement=0x00        |
+| /etc/udev/rules.d/80-nvidia-no-runtime-pm.rules              | power/control=on for 10de devices        |
+| /etc/systemd/system/nvidia-persistenced.service.d/10-persistence-on.conf | removes --no-persistence-mode |
+| authorized_keys                                              | stray "Proxmox i9 Production Server" key removed |
+
+* Changes Made — Runtime Only (lost on host reboot or enclosure replug)
+| Setting                                                            | Value | Notes                        |
+|--------------------------------------------------------------------+-------+------------------------------|
+| /sys/bus/thunderbolt/devices/1-1/authorized                        | 1     | every boot/replug            |
+| power/control 00:07.2 2d:00.0 2e:00.0 2f:00.0 2f:00.1              | on    | every replug                 |
+| 2f:00.0 reset_method                                               | flr   | default "flr bus"            |
+| /sys/module/vfio_pci/parameters/disable_idle_d3                    | Y     | every host boot              |
+| cooling_device32 (PCIe_Port_Link_Speed_0000:2e:00.0) Gen3 cap      | —     | ABANDONED — made it worse    |
+Not yet persisted on purpose: no udev rule until the card initializes reliably.
+
+* Verification Results (VM 102, no GPU dependency)
+- avx count 16 (cpu host)
+- curl https://archive.ubuntu.com → HTTP 200 (VLAN 86 egress)
+- 100% loss: 192.168.20.1, 192.168.70.1, 192.168.70.10, 192.168.60.10*, 192.168.10.6
+  (*NAS was off — retest with NAS on)
+- Cameras 192.168.85.101/.102 reachable, ~0.6 ms avg
+- chrony ^* 192.168.86.1, first offset ~0.3 µs
+- qm agent ping OK (needs ~60 s after boot)
+
+* eGPU Investigation
+** Attempt scorecard
+| # | Host start | Config at time                                        | Who init'd     | Result                                     |
+|---+------------+-------------------------------------------------------+----------------+--------------------------------------------|
+| 1 | 04:13      | Gen4, defaults, guest RTD3 on                         | driver at boot | FAIL — GSP "lost from bus", "WPR2 already up" |
+| 2 | 04:33      | power-cycled card, Gen4, RTD3 on                      | user @102 s    | FAIL — Xid 79                              |
+| 3 | ~04:57     | + RTD3 off, guest power/control on                    | user           | OK — smi showed card, P0, 39 W             |
+|   | 05:13      | (same boot, persistence OFF) re-init after ~5 min idle | user           | FAIL — Xid 79, BAR restore                |
+| 4 | 05:42      | + persistence ON                                      | persistenced @24 s | FAIL — BAR restore at init             |
+| 5 | 06:00      | + Gen3 cap (bwctrl)                                   | (none)         | FAIL — hung in OVMF, never reached Linux   |
+| 6 | ~07:23     | + Gen3 cap + rombar=0                                 | driver @1.5 s  | FAIL — "fallen off the bus" at first probe |
+First-init success rate: 1/6.
+
+** Evidence collected
+- Guest NVRM (attempt 1): kgspWaitForRmInitDone → NV_ERR_GPU_IS_LOST; then
+  "_kgspBootGspRm: unexpected WPR2 already up" → FLR cannot clear GSP state.
+- Guest NVRM (2, 3-idle): Xid 79 "GPU has fallen off the bus".
+- Guest params before fix: DynamicPowerManagement=3, power/control=auto.
+- Host at every Linux-stage failure: "vfio_bar_restore: reset recovery - restoring BARs"
+  with NO thunderbolt disconnect and NO pciehp link-down → TB tunnel stayed up.
+- Host AER after attempt 4:
+  | Device  | Register | Flags set                                 |
+  |---------+----------+-------------------------------------------|
+  | 2e:00.0 | LnkSta   | BWMgmt+ (retrain/speed change), DLActive+ |
+  | 2e:00.0 | CESta    | RxErr+ (physical-layer receive errors)    |
+  | 2f:00.0 | DevSta   | CorrErr+ UnsupReq+                        |
+  | 2f:00.0 | UESta    | CmpltTO+ (GPU requests never completed)   |
+  | 2f:00.0 | CESta    | AdvNonFatalErr+                           |
+- ASPM disabled on GPU link (not a factor).
+- setpci → "Operation not permitted"; dmesg "Lockdown: setpci: direct PCI access is restricted".
+- bwctrl cooling device: write returns EAGAIN, cur_state reads 3, but LnkCtl2 target 8GT/s
+  and LnkSta 8GT/s (once seen transiently at 2.5GT/s during retrain).
+- Attempt 5: no journal entry for that boot, 0 rx packets on tap102i0/i1, VM at ~91% CPU,
+  blank console → hung in OVMF (GPU option ROM execution).
+- Attempt 6: host config space readable (Mem+, IDs OK, no BAR restore), but guest BAR0 MMIO
+  unresponsive; HDMI audio 01:00.1 also "no codecs initialized" → whole GPU chip hung.
+
+** Reasoning
+1. Plumbing is proven: one attempt fully initialized (smi showed 16 GB, P0, 39 W).
+   So binding, IOMMU, BARs, hostpci, driver build are not the cause.
+2. Failures coincide with the card being WORKED (ROM run, probe, GSP firmware DMA, ramp to
+   P0), not with idle time. The "idle" failure in attempt 3 was a RE-INIT after teardown
+   (persistence off), i.e. another init event.
+3. TB tunnel never dropped; only the GPU lost state → fault is inside the enclosure
+   (slot link or card), not cable/tunnel. Enclosure USB on the sibling port stayed up.
+4. RxErr+ at the slot port = corrupted symbols from the GPU side; CmpltTO+ = DMA in flight
+   lost. That pattern = marginal signal integrity (seating, slot, Gen4 margin) or a card
+   browning out at ramp-up (power connector / PSU).
+5. Gen3 cap should have added margin, but the forced retrain on a freshly powered, idle
+   card (followed by VM-start FLRs) left the GPU core hung before Linux — worse outcome.
+   Reverted.
+6. rombar=0 removed the OVMF hang but exposed that the card was already hung → the hang
+   precedes any guest driver activity in the Gen3 runs.
+7. Guest RTD3/runtime-PM and persistence were real issues and are fixed, but were not the
+   root cause.
+
+** Conclusions
+- Ruled out: TB cable/tunnel, BAR space, IOMMU grouping, driver build/version, host PCI
+  runtime PM, guest runtime PM, BIOS/ASPM.
+- Not a fix: Gen3 cap via bwctrl (counterproductive), rombar=0 (only moves the symptom).
+- Most likely: physical — GPU seating in Razer slot and/or 16-pin power delivery.
+- Secondary: enclosure/card combination marginal at Gen4 over TB; GSP firmware boot path.
+- FLR cannot recover the card after a failure; only an enclosure power cycle can.
+
+* Current State
+- VM 102 boots and works fully WITHOUT GPU.
+- hostpci0 = 0000:2f:00,pcie=1,rombar=0 — remove (park) until physical checks done.
+- Guest NVIDIA config remains installed; harmless without GPU.
+- Host vfio binding persistent; runtime guards must be reapplied each session.
+
+* Next Steps
+1. Park eGPU: qm shutdown 102 && qm wait 102; qm set 102 --delete hostpci0
+2. Physical (enclosure unplugged):
+   - [ ] reseat GPU fully, bracket screwed, inspect slot/contacts
+   - [ ] 16-pin (12V-2x6) fully clicked, flush, no sharp bend at plug; adapters checked
+   - [ ] swap TB cable (certified TB4/TB5)
+   - [ ] try MS-01's other USB4 port
+   - [ ] record anything found loose/wrong
+3. Baseline retest — Gen4, default rombar, ONE variable changed (physical):
+   - power-cycle Razer → authorize 1-1 → guards (power/control on, flr) → NO bwctrl
+   - qm set 102 --hostpci0 0000:2f:00,pcie=1 → qm start 102
+   - check smi + Xid + host AER (RxErr/CmpltTO) + 10 min idle
+   - pass = 3 consecutive power-cycle runs clean
+4. If baseline passes → persist host guards in one udev rule; CUDA 12.5.1 + cuDNN 9.10.
+5. If baseline fails → proprietary module nvidia-headless-580-server +
+   NVreg_EnableGpuFirmware=0 (skips GSP boot; Ada supports it).
+6. If still failing → enclosure/card combination suspect (test card in another system or
+   another enclosure).
+7. In parallel: install Hailo DFC 3.34.0 on VM 102 CPU-only so the capstone isn't blocked.
+
+* Open Items
+- eGPU unresolved (above).
+- Host runtime guards not persistent (intentional until stable).
+- Re-run 192.168.60.10 isolation test with NAS ON.
+- VM 102 has no PBS backup (NAS off; storage disabled); ZFS snapshots only.
+- VM 103 Step 7 internet/isolation still unrecorded.
+- Home-network doc drift: topology.org (VLAN 86, cisco gi14, VLAN 85 via gi14),
+  firewall.org (stale Venus i9-12900H section), inventory.org (VM 102 entry).
+
+* Activity Log
+|------------+-------+------+-------------------------------------------------------------------------------------------------+---------|
+| Date       | Time  | Who  | Action / Observation                                                                            | Result  |
+|------------+-------+------+-------------------------------------------------------------------------------------------------+---------|
+| 2026-10-29 | —     | host | Pre-flight: rpool 1.71T free, 60 GiB free RAM, ARC 6.3 GiB, ISO present, vmbr1 85/86            | OK      |
+| 2026-10-29 | —     | host | PBS storage erroring (NAS off) → pvesm set proxmox-backup --disable 1 advised                   | NOTE    |
+| 2026-10-29 | —     | host | qm create 102 (12c pinned 0-11, 48 GB, 200 GB); MACs recorded                                   | OK      |
+| 2026-10-29 | —     | host | qm set 102 --cores 16 --delete affinity (one VM at a time)                                      | OK      |
+| 2026-10-29 | —     | 102  | Installer: enp6s18 DHCP .86.102; enp6s19 manual .20 (did not persist); hostname capstone-ws     | OK      |
+| 2026-10-29 | —     | 102  | First boot: kernel 5.15.0-202-generic, one default route via 86.1                               | OK      |
+| 2026-10-29 | —     | 102  | cloud-init network disabled; 60-vlan85.yaml; cameras reachable                                  | OK      |
+| 2026-10-29 | —     | mac  | ssh-copy-id w/o -i installed "Proxmox i9 Production Server" key from agent                      | FIXED   |
+| 2026-10-29 | —     | 102  | ws key via -i; stray key removed; password SSH disabled (10-no-password.conf)                   | OK      |
+| 2026-10-29 | 03:18 | host | Snapshot post-install                                                                           | OK      |
+| 2026-10-29 | —     | 102  | full-upgrade; qemu-guest-agent, curl, vim; chrony → 86.1                                        | OK      |
+| 2026-10-29 | 03:29 | host | Snapshot base-os                                                                                | OK      |
+| 2026-10-29 | —     | 102  | agent ping needed ~60 s; avx 16; internet 200; isolation (after -W typo fix) all 100% loss      | OK      |
+| 2026-10-29 | —     | host | Hailo udev rule confirmed (reset methods disabled at ~1 s)                                      | OK      |
+| 2026-10-29 | —     | host | Baseline: no NVIDIA on bus; no vfio/nouveau modules                                             | OK      |
+| 2026-10-29 | 03:39 | host | TB 1-1 Razer Core X V2 auth=0 → authorized; 2f:00.0/.1 appear; nouveau gsp ctor failed         | OK      |
+| 2026-10-29 | —     | host | IOMMU group 27 (GPU+audio only); BAR1 256M; reset_method "flr bus"                              | OK      |
+| 2026-10-29 | 03:53 | host | vfio-egpu.conf, blacklist-egpu.conf, modules-load vfio; initramfs; reboot                       | OK      |
+| 2026-10-29 | —     | host | Post-reboot: both functions vfio-pci; power/control auto → on; reset flr; disable_idle_d3 Y    | OK      |
+| 2026-10-29 | 03:59 | host | Snapshot pre-egpu; qm set hostpci0 0000:2f:00,pcie=1                                            | OK      |
+| 2026-10-29 | 04:02 | host | First start with GPU: FLRs clean, host stable; guest sees 01:00.0/.1                           | OK      |
+| 2026-10-29 | —     | 102  | build-essential/dkms/headers; kernel held (5 packages)                                          | OK      |
+| 2026-10-29 | 04:12 | host | Snapshot egpu-attached                                                                          | OK      |
+| 2026-10-29 | —     | 102  | Driver candidates 580/595/615; chose 580-server-open 580.178.04 (DKMS)                          | OK      |
+| 2026-10-29 | 04:16 | both | Attempt 1: GSP lost from bus → WPR2 already up; host BAR restore 04:16:29                       | FAIL    |
+| 2026-10-29 | 04:31 | host | Detach, power-cycle Razer, re-auth, guards                                                      | OK      |
+| 2026-10-29 | 04:35 | both | Attempt 2: Xid 79 at first open (~102 s); host BAR restore 04:35:22                             | FAIL    |
+| 2026-10-29 | —     | 102  | Found DynamicPowerManagement=3, power/control=auto                                              | FINDING |
+| 2026-10-29 | —     | 102  | nvidia-no-rtd3.conf + 80-nvidia-no-runtime-pm.rules + initramfs                                 | OK      |
+| 2026-10-29 | —     | 102  | nvidia-persistenced is static (udev-started) — enable not needed                                | NOTE    |
+| 2026-10-29 | 04:55 | host | Power cycle + re-auth + guards; GPU enum clean (IOMMU group 23 now)                             | OK      |
+| 2026-10-29 | ~04:59| 102  | Attempt 3: nvidia-smi OK — 4070 Ti SUPER, 16376 MiB, P0, 39 W; RTD3=0, control=on               | OK      |
+| 2026-10-29 | 05:13 | both | Re-init after ~5 min idle (persistence off): Xid 79; host BAR restore; no TB disconnect         | FAIL    |
+| 2026-10-29 | —     | 102  | persistenced override 10-persistence-on.conf (drop --no-persistence-mode)                       | OK      |
+| 2026-10-29 | 05:42 | both | Attempt 4: persistenced init at boot → BAR restore 05:42:38                                     | FAIL    |
+| 2026-10-29 | —     | host | AER read: 2e:00.0 RxErr+ BWMgmt+; 2f:00.0 CmpltTO+ UnsupReq+ CorrErr+ AdvNonFatal+              | FINDING |
+| 2026-10-29 | 05:55 | host | Power cycle + re-auth + guards                                                                  | OK      |
+| 2026-10-29 | 05:56 | host | setpci Gen3 cap → blocked by lockdown (Secure Boot on)                                          | BLOCKED |
+| 2026-10-29 | —     | host | bwctrl cooling_device32 cur_state=1 → EAGAIN but LnkCtl2/LnkSta 8GT/s                           | OK      |
+| 2026-10-29 | 06:00 | both | Attempt 5: hang in OVMF — 0 tap rx, 91% CPU, blank console, no journal entry                    | FAIL    |
+| 2026-10-29 | ~06:10| host | qm stop; hostpci0 removed; VM boots normally (netplan names unchanged)                          | OK      |
+| 2026-10-29 | —     | host | hostpci0 re-added with rombar=0                                                                 | OK      |
+| 2026-10-29 | 07:21 | host | Power cycle + re-auth + guards + Gen3 cap (2.5 → 8GT/s, DLActive+)                              | OK      |
+| 2026-10-29 | ~07:23| both | Attempt 6: probe at 1.5 s "fallen off the bus"; HDA no codecs; host config OK, no BAR restore   | FAIL    |
+| 2026-10-29 | —     | —    | Conclusion: physical checks next; Gen3/bwctrl abandoned; DFC CPU-only in parallel               | DECIDED |
+|------------+-------+------+-------------------------------------------------------------------------------------------------+---------|
+```
