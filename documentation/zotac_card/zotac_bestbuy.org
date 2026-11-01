@@ -1,0 +1,20 @@
+Subject: Defective ZOTAC RTX 4070 Ti SUPER — Order [order #] — request for exchange or warranty help
+
+Hello,
+
+I purchased a ZOTAC GeForce RTX 4070 Ti SUPER 16GB [exact model name from box] on [purchase date], order [order #]. I understand it is past the return window, but the card has a hardware fault and I'm asking whether you can offer an exchange or help me process a warranty claim.
+
+The problem: the card fails almost every time it starts. It disconnects from the system shortly after the driver loads (NVIDIA error Xid 79, "GPU has fallen off the bus"). It started successfully only once in seven attempts.
+
+Troubleshooting I've done:
+- Reseated the card, cleaned the slot and contacts, and checked every power connector
+- Tested on two different ports and connection paths, same result
+- Installed a different graphics card in the exact same setup (same enclosure, power supply, cable, and port). That card starts reliably every time and runs at its full 300 W rated power for extended periods with no errors.
+
+Since a different card works in the identical setup, the fault appears to be with this specific ZOTAC card.
+
+I have timestamped logs and can share them. Could you let me know what options are available?
+
+Thank you,
+Edgar Huamantla
+[phone / email]

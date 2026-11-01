@@ -1,0 +1,27 @@
+Subject: RMA request — RTX 4070 Ti SUPER — Serial [serial #]
+
+Hello,
+
+I'd like to open a warranty (RMA) claim.
+
+Product: ZOTAC GAMING GeForce RTX 4070 Ti SUPER 16GB [exact model / part number from box]
+Serial number: [serial #]
+Purchased: [date] from Best Buy, order [order #] (receipt attached)
+
+Issue: the card fails during startup. Shortly after the NVIDIA driver initializes it, the card drops off the PCIe bus (Xid 79, "GPU has fallen off the bus") and stops responding; only a full power cycle recovers it. At the moment of failure the system logs PCIe errors (receiver errors, bad packets, and completion timeouts). It started successfully only 1 of 7 times.
+
+Setup: the card is used in a Razer Core X V2 Thunderbolt eGPU enclosure with a Corsair RM750e (ATX 3.1) power supply on the native 12V-2x6 cable, Linux, NVIDIA driver 580.178.04.
+
+Troubleshooting completed:
+- Card reseated; slot and gold contacts cleaned with isopropyl alcohol
+- All power connectors checked and fully seated (native 12V-2x6 cable, no adapter)
+- Tested on two different Thunderbolt ports and connection paths, same failure
+- A different GPU installed in the identical setup (same enclosure, PSU, cable, port, and system) starts reliably and runs at its full 300 W for extended periods without errors
+
+I have timestamped logs and error-register readings and can provide them on request.
+
+Please let me know the next steps and shipping instructions.
+
+Thank you,
+Edgar Huamantla
+[phone / email / shipping address]
