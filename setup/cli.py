@@ -228,7 +228,62 @@ def cmd_set_arp(args):
         " is executed with sudo."
     )
 
+def cmd_stream(args):
+  """Concurrent live-pipeline test: fps, dropped frames, link bandwidth."""
+  from capstone_tools.config import CAMERAS
+  from capstone_tools.stream_test import run_concurrent
 
+  keys = list(CAMERAS) if args.cam == "both" else [args.cam]
+  w, h = (int(x) for x in args.rgb.lower().split("x"))
+  depth = not args.no_depth
+
+  print(
+      f"\n{badge('STREAM', Style.CYAN)} Live pipeline test on"
+      f" {Style.BOLD}{', '.join(keys)}{Style.RESET}"
+  )
+  print(
+      f"{Style.DIM}RGB {w}x{h} @ {args.fps} fps | Depth:"
+      f" {'aligned, ' + str(w // 2) + 'x' + str(h // 2) if depth else 'off'}"
+      f" | Window: {args.seconds}s (raw frames, uncompressed){Style.RESET}\n"
+  )
+
+  results = run_concurrent(keys, args.seconds, (w, h), args.fps, depth)
+
+  header = (
+      f"{'Device Name':<22} | {'Target IP':<15} | {'FPS':<6} | {'Dropped':<7} |"
+      f" {'Mbps':<7} | {'RGB':<10} | {'Depth':<10}"
+  )
+  print(Style.BOLD + header + Style.RESET)
+  print("-" * len(header))
+
+  all_ok = True
+  total_mbps = 0.0
+  for r in results:
+    if r.error:
+      all_ok = False
+      print(f"{r.name:<22} | {r.ip:<15} | {Style.RED}ERROR: {r.error}{Style.RESET}")
+      continue
+    ok = r.fps >= 0.95 * args.fps and r.dropped == 0
+    all_ok &= ok
+    total_mbps += r.mbps
+    fps_col = Style.GREEN if ok else Style.YELLOW
+    rgb = f"{r.rgb_shape[0]}x{r.rgb_shape[1]}" if r.rgb_shape else "---"
+    dep = f"{r.depth_shape[0]}x{r.depth_shape[1]}" if r.depth_shape else "---"
+    print(
+        f"{r.name:<22} | {r.ip:<15} | {fps_col}{r.fps:<6.1f}{Style.RESET} |"
+        f" {r.dropped:<7} | {r.mbps:<7.0f} | {rgb:<10} | {dep:<10}"
+    )
+
+  print("-" * len(header))
+  print(f"Aggregate link load: {Style.BOLD}{total_mbps:.0f} Mbps{Style.RESET}")
+  if all_ok:
+    print(f"\n{badge('PASS', Style.GREEN)} All cameras held target fps with zero drops.")
+  else:
+    print(
+        f"\n{badge('DEGRADED', Style.YELLOW)} Below 95% target fps, dropped"
+        " frames, or errors. Try lower --rgb, --no-depth, or a single --cam."
+    )
+    
 def main():
   banner()
   parser = argparse.ArgumentParser(
@@ -292,6 +347,17 @@ def main():
       help="Target MAC address (e.g. 44:a9:2c:3f:30:8f).",
   )
 
+  p_stream = subparsers.add_parser(
+      "stream", help="Concurrent live-pipeline test: fps, drops, bandwidth."
+  )
+  p_stream.add_argument("--cam", choices=["front", "side", "both"], default="both")
+  p_stream.add_argument("--seconds", type=int, default=10)
+  p_stream.add_argument("--rgb", type=str, default="1280x720",
+                        help="RGB resolution WxH (default: 1280x720).")
+  p_stream.add_argument("--fps", type=int, default=30)
+  p_stream.add_argument("--no-depth", action="store_true",
+                        help="RGB only; skip stereo depth.")
+
   if len(sys.argv) == 1:
     parser.print_help(sys.stderr)
     sys.exit(1)
@@ -303,6 +369,7 @@ def main():
       "flash": cmd_flash,
       "bootstrap": cmd_bootstrap,
       "set-arp": cmd_set_arp,
+      "stream": cmd_stream,
   }
 
   if args.subcommand in dispatch:
