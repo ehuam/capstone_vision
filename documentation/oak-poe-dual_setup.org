@@ -4,12 +4,13 @@
 #+PROPERTY: header-args :eval no
 
 Network facts (VLAN 85, switch ports): [[file:topology.org]]. VM consumers: [[file:proxmox_setup.org]].
+Last updated: [2026-11-01 Sun] — depthai 3.11.0 validation, throughput limits, capture-host decision.
 
 * Overview & Architecture
 Operational guide and post-mortem for two Luxonis OAK-D PoE cameras on an isolated
 Layer-2 network (VLAN 85 CAPSTONE_VISION — no gateway, no routing). Covers DHCP handshake
-dynamics, EEPROM static IP flashing, Catalyst link behavior, and depthai (v2.28+ / v3 preview)
-pipeline integration.
+dynamics, EEPROM static IP flashing, Catalyst link behavior, depthai v3 pipeline
+integration, and measured dual-camera throughput per capture host.
 
 ** System Architecture
 #+begin_example
@@ -21,28 +22,29 @@ pipeline integration.
  +-----+-----------------------------------+-----+
  |        cisco-1st-floor (Catalyst C1300)       |
  +-----+------------------------------+----------+
-       | gi14 trunk 85/86             | gi1 trunk (MoCA)
+       | gi14 trunk 85/86 (1 GbE)     | gi1 trunk (MoCA, shared w/ Verizon coax)
        v                              v
- Proxmox vmbr1                  Core-livingroom-01 gi3 → gi10
-   VM 102 .85.20 (planned)        → core-main-br-01 gi1 → gi4
-   VM 103 .85.30 (planned)        → Switch-Desk gi1 → gi2
-                                        |
+ Proxmox vmbr1 (enp90s0)        Core-livingroom-01 gi3 → gi10
+   VM 102 .85.20  ~0.6 ms         → core-main-br-01 gi1 → gi4
+   VM 103 .85.30  ~0.4 ms         → Switch-Desk gi1 → gi2
+   (CAPTURE HOST)                       |
                               Mac Studio (M1 Ultra)
-                              vlan0 (85) on en0, 192.168.85.10/24
-                              Runtime: depthai v2.28+
+                              vlan0 (85) on en0, 192.168.85.10/24, 1000baseT
+                              depthai 3.11.0 (venv capstone-vision, Py 3.11)
+                              ~4–9 ms RTT; ~390 Mbps aggregate ceiling (measured)
 #+end_example
 Camera ↔ VM traffic stays local on cisco-1st-floor. Mac Studio traffic crosses MoCA.
 
 * Hardware & Network Inventory
-| Entity           | Port / Iface         | MAC                 | IPv4           | Notes                                   |
-|------------------+----------------------+---------------------+----------------+-----------------------------------------|
-| VLAN 85          | —                    | —                   | —              | Pure L2: no gateway, no SVI anywhere    |
+| Entity           | Port / Iface         | MAC                 | IPv4           | Notes                                                  |
+|------------------+----------------------+---------------------+----------------+--------------------------------------------------------|
+| VLAN 85          | —                    | —                   | —              | Pure L2: no gateway, no SVI anywhere                   |
 | (reserved)       | —                    | —                   | 192.168.85.1   | Cameras' flashed gateway; nothing answers. Never assign |
-| OAK-D S1 (Front) | cisco gi15 (PoE)     | =44:a9:2c:3e:35:1c= | 192.168.85.101 | Bootloader v0.0.19 (static cfg)         |
-| OAK-D S2 (Side)  | cisco gi16 (PoE)     | =44:a9:2c:3f:30:8f= | 192.168.85.102 | Bootloader v0.0.28 (static cfg)         |
-| Mac Studio       | =vlan0= (en0 parent) | (host NIC)          | 192.168.85.10  | venv: capstone-vision                   |
-| VM 102           | vmbr1 tag 85         | TBD                 | 192.168.85.20  | Planned                                 |
-| VM 103           | vmbr1 tag 85         | TBD                 | 192.168.85.30  | Planned                                 |
+| OAK-D S1 (Front) | cisco gi15 (PoE)     | =44:a9:2c:3e:35:1c= | 192.168.85.101 | MxId 1944301031E1211300; factory bootloader 0.0.19 (see Issue 3) |
+| OAK-D S2 (Side)  | cisco gi16 (PoE)     | =44:a9:2c:3f:30:8f= | 192.168.85.102 | MxId 19443010F1A7EF8B00; bootloader 0.0.28             |
+| Mac Studio       | =vlan0= (en0 parent) | (masked by macOS)   | 192.168.85.10  | Analysis + live preview. venv capstone-vision          |
+| VM 102           | vmbr1 tag 85         | BC:24:11:3E:E7:54   | 192.168.85.20  | Active. enp6s19. Designated capture host               |
+| VM 103           | vmbr1 tag 85         | BC:24:11:41:29:8D   | 192.168.85.30  | Active. enp6s19                                        |
 All masks 255.255.255.0.
 
 * Accomplished Milestones
@@ -71,20 +73,92 @@ bl.flashConfig(conf)
 - CAM table: =44:a9:2c:3e:35:1c= on gi15, =44:a9:2c:3f:30:8f= on gi16, both VLAN 85.
 - ICMP from Mac Studio: .101 0% loss ~4.3 ms; .102 0% loss ~4.4 ms. ARP cached on =vlan0=.
 
+** Mac Studio End-to-End Validation (2026-11-01)
+| Layer          | Check                                        | Result                                            |
+|----------------+----------------------------------------------+---------------------------------------------------|
+| VLAN sub-iface | =networksetup -listVLANs=, =ifconfig vlan0=  | Capstone85, tag 85, parent en0, .10/24, active    |
+| L3 path        | =route -n get 192.168.85.10x=                | Resolves via vlan0 (IFSCOPE), not VLAN 20 default |
+| L2             | =sudo arp -an -i vlan0=                      | Both MACs correct on vlan0                        |
+| ICMP           | =ping -c 3=                                  | 0% loss, 4.4–8.8 ms (MoCA hop)                    |
+| XLink TCP      | =nc -vz <ip> 11490=                          | Open on both                                      |
+| Discovery      | =dai.Device.getAllAvailableDevices()=        | Both found (X_LINK_BOOTLOADER, TCP_IP) over vlan0 |
+| Frames         | 640x400 RGB, single camera, 60 frames        | S1 29.1 fps, S2 29.2 fps                          |
+Note: non-root =arp -an= hides scoped entries and macOS masks MACs as 02:00:00:00:00:00 — use sudo.
+
+** Throughput Characterization — =oak stream= (2026-11-01, from Mac Studio)
+Raw (unencoded) frames; RGB arrives NV12 (~1.5 B/px), depth uint16. FPS from device timestamps;
+drops from device sequence-number gaps. Both cameras barrier-synced, concurrent.
+| RGB      | Depth          | Window | S1 fps / drops | S2 fps / drops | Aggregate | Result               |
+|----------+----------------+--------+----------------+----------------+-----------+----------------------|
+| 640x400  | off            | 10 s   | 30.0 / 0       | 30.0 / 0       | 185 Mbps  | PASS                 |
+| 640x400  | off            | 10 s   | 29.6 / 4       | 29.8 / 2       | 183 Mbps  | Transient drops      |
+| 640x400  | off            | 60 s   | 30.0 / 0       | 30.0 / 0       | 184 Mbps  | PASS                 |
+| 1280x720 | aligned 640x360| 60 s   | 12.5 / 1057    | 14.0 / 962     | 390 Mbps  | FAIL — link-limited  |
+
+Ping during 720p+depth run (=ping -i 0.1 -c 600 .101=): 9.5% loss, RTT 3.8/5.6/14.2 ms (min/avg/max).
+Loss without latency growth → drops at a saturated, shallow-buffered hop.
+
+Interpretation: demand ~880 Mbps (~440/camera), delivered capped at ~390 Mbps aggregate,
+split across both cameras → shared bottleneck on the Mac path. Consistent with MoCA 2.0-class
+throughput on coax shared with Verizon. PENDING: single-camera 720p+depth from Mac to confirm.
+
+** Capture-Host Decision (2026-11-01)
+- Corpus recording runs on *VM 102* (camera-local on cisco-1st-floor; no MoCA).
+- RGB encoded on-device (H.265 or MJPEG); depth stored raw/lossless (never lossy codec).
+  Reason: two raw streams (~880 Mbps) would nearly saturate the 1 GbE gi14 uplink to vmbr1.
+- Mac Studio: analysis of recorded files + live preview of encoded RGB only.
+- Capture parameters (proposal Phase 1):
+  | Parameter        | Value                                                         |
+  |------------------+---------------------------------------------------------------|
+  | RGB              | 1280x720 @ 30 fps fixed, manual short exposure                |
+  | Stereo           | 640x400 mono pair, depth aligned to CAM_A, output 640x360     |
+  | Network input    | 640x640 fixed across all compilations (letterboxed)           |
+  | Per-frame record | device sequence number + device timestamp (gap-aware velocity) |
+  | Mounting         | consider portrait orientation (~1.8x vertical pixels on dancer) |
+
 * Known Failure Modes & Diagnostic Findings
 ** Issue 1: Port link flap during DepthAI pipeline boot
 Observation: gi16 goes down/up when a pipeline initializes.
 Cause: bootloader mode (~2.2 W) → application mode (~5–7 W) resets the Myriad X lwIP stack and PHY.
 Impact: 3–5 s renegotiation; immediate connects fail with =X_LINK_DEVICE_NOT_FOUND=.
 
-** Issue 2: DepthAI API shift (v2.28+ / v3 preview)
-#+begin_example
-DeprecationWarning: ColorCamera node is deprecated. Use Camera node instead.
-AttributeError: module 'depthai.node' has no attribute 'XLinkOut'
-#+end_example
-- =ColorCamera= deprecated in favor of unified =Camera=; =XLinkOut= no longer exposed in =dai.node=.
+** Issue 2: DepthAI API shift (v2 → v3) — RESOLVED on depthai 3.11.0
+- =ColorCamera= deprecated → =dai.node.Camera=; =XLinkOut= removed from =dai.node=.
+- Working v3 pattern:
+#+begin_src python
+with dai.Pipeline(dai.Device(dai.DeviceInfo("192.168.85.101"))) as p:
+    cam = p.create(dai.node.Camera).build(dai.CameraBoardSocket.CAM_A)
+    q = cam.requestOutput((1280, 720), fps=30).createOutputQueue()
+    p.start()
+    frame = q.get()
+#+end_src
 - =dai.DeviceBootloader.getAllAvailableDevices()= misses cameras in application state;
-  use =dai.Device.getAllAvailableDevices()= for active devices.
+  use =dai.Device.getAllAvailableDevices()=. (scan subcommand queries both.)
+
+** Issue 3: S1 network bootloader cannot be updated over Ethernet
+- =depthai --flash= on S1: "Refusing to update: the installed factory bootloader does not support
+  the recoverable user bootloader slot. Use the M8/USB recovery programming board."
+- Nothing modified. Bootloader handles boot + discovery only; runtime firmware is pushed by
+  depthai on every connect → S1/S2 run identical firmware despite 0.0.19 vs 0.0.28.
+- Decision: leave S1 at 0.0.19; S2 left at 0.0.28. Revisit only if S1 shows boot/discovery faults.
+
+** Issue 4: Measurement artifact — barrier backlog (fixed)
+- First stream run reported S2 at 31.6 fps (> sensor rate) with 1 drop.
+- Cause: camera that reached the barrier first kept streaming; host queue filled, oldest frame
+  discarded, backlog drained instantly after release.
+- Fix: =tryGetAll()= flush after barrier; fps computed from device timestamps, not wall clock.
+
+* Tooling: =capstone_tools= CLI (Mac Studio, =python cli.py <cmd>=)
+| Command   | Module             | Purpose                                                  |
+|-----------+--------------------+----------------------------------------------------------|
+| probe     | network_probe.py   | Ping + ARP audit per camera                              |
+| scan      | device_scanner.py  | DepthAI discovery (Device + DeviceBootloader)            |
+| flash     | device_eeprom.py   | Persist static IPv4 to EEPROM                            |
+| bootstrap | dhcp_bootstrap.py  | Temporary DHCP responder for factory-state cameras (sudo) |
+| set-arp   | network_probe.py   | Static ARP entry on vlan0 (sudo)                         |
+| stream    | stream_test.py     | Concurrent pipeline test: fps, drops, Mbps               |
+=stream= flags: =--cam {front,side,both}= =--seconds N= =--rgb WxH= =--fps N= =--no-depth=.
+Note: argparse accepts option prefixes (=--rg= = =--rgb=); set =allow_abbrev=False= to make typos fail.
 
 * Runbook: Reproduce / Verify
 ** Phase 1: Layer-1 & Layer-2 (cisco-1st-floor)
@@ -100,40 +174,50 @@ Pass: both ports Oper On (~2.2–7 W), link Up, MACs on VLAN 85.
 
 ** Phase 2: Reachability (Mac Studio)
 #+begin_src bash
-# Clear stale ARP entries
-sudo arp -d 192.168.85.101 2>/dev/null
-sudo arp -d 192.168.85.102 2>/dev/null
-
-# ICMP
-ping -c 3 192.168.85.101
-ping -c 3 192.168.85.102
-
-# ARP table on vlan0
-arp -an -i vlan0
+python cli.py probe
+sudo arp -an -i vlan0
+nc -vz 192.168.85.101 11490
+nc -vz 192.168.85.102 11490
 #+end_src
-Pass: 0% loss, RTT < 10 ms, dynamic ARP entries present.
+Pass: 0% loss, RTT < 10 ms, both MACs on vlan0, TCP 11490 open.
 
-** Phase 3: DepthAI discovery (capstone-vision venv)
-#+begin_src python
-import depthai as dai
-
-print("--- Scanning via DeviceBootloader ---")
-for d in dai.DeviceBootloader.getAllAvailableDevices():
-    print(f"[BL] Name: {d.name} | ID: {d.deviceId} | State: {d.state}")
-
-print("\n--- Scanning via Device ---")
-for d in dai.Device.getAllAvailableDevices():
-    print(f"[DEV] Name: {d.name} | ID: {d.deviceId} | State: {d.state}")
+** Phase 3: DepthAI discovery
+#+begin_src bash
+python cli.py scan
 #+end_src
+Pass: both MxIds listed.
 
-** Phase 4: VM consumers (pending — after VM 102/103 exist)
-Repeat Phase 2/3 from each VM on its VLAN 85 address.
+** Phase 4: Stream tests (run in order; stop at first failure)
+#+begin_src bash
+python cli.py stream --rgb 640x400 --no-depth --seconds 60   # baseline
+python cli.py stream --cam front --seconds 30                # single cam, full config
+python cli.py stream --seconds 60                            # both, full config
+#+end_src
+Pass: >= 95% target fps and 0 drops per camera.
+Under load, in a second terminal: =ping -i 0.1 -c 600 192.168.85.101 | tail -3=
+
+** Phase 5: VM consumers
+- [X] Reachability: VM 103 ~0.34–0.47 ms; VM 102 ~0.6 ms (2026-10-27/29)
+- [ ] VM 102: depthai 3.11.0 + capstone_tools; Phase 3–4 at full config, locally
 
 * Action Plan
-- [ ] Task 1: Resolve output routing for installed depthai
-  (=cam.requestOutput()= vs. host node vs. =device.getOutputQueue()=; locate =XLinkOut=).
-- [ ] Task 2: Connection retry logic (3 attempts, 5 s backoff) to ride out PHY renegotiation.
-- [ ] Task 3: =OAKPoECamera= class — per-camera thread / non-blocking loop; synchronized
-  1080p RGB + stereo depth.
-- [ ] Task 4 (optional): Align bootloaders (S1 0.0.19, S2 0.0.28) to latest network bootloader
-  via =depthai-core/utilities/flash_network_bootloader.py=.
+- [X] Task 1: Output routing on installed depthai → =requestOutput().createOutputQueue()= (v3)
+- [ ] Task 2: Connection retry logic (3 attempts, 5 s backoff) to ride out PHY renegotiation
+- [-] Task 3: Per-camera threads + synced start done in stream_test.py. Remaining: recorder
+      (encoded RGB + raw depth + seq/timestamp to disk) on VM 102
+- [X] Task 4: Bootloader alignment — closed. S1 not network-updatable (Issue 3); not required
+- [ ] Task 5: Single-camera 720p+depth from Mac → confirm MoCA as bottleneck
+- [ ] Task 6: Port capstone_tools to VM 102 (Linux: arp/ping flags, no IP_BOUND_IF) and
+      run Phase 4 locally
+- [ ] Task 7: On-device RGB encoding (VideoEncoder) in stream test; re-measure Mbps
+- [ ] Task 8: topology.org — trunk VLAN lists (Core-livingroom-01 gi3, cisco gi1) omit 85
+
+* Change Log
+- 2026-10-25: VLAN 85 provisioned; gi15/gi16 access ports.
+- 2026-10-26: DHCP bootstrap fixed (yiaddr, IP_BOUND_IF); static IPs flashed to EEPROM.
+- 2026-11-01: Mac Studio validated end-to-end on depthai 3.11.0 (vlan0, XLink 11490, discovery).
+- 2026-11-01: =stream= subcommand added; backlog artifact fixed (flush + device timestamps).
+- 2026-11-01: 640x400 dual stream clean over 60 s (~184 Mbps). 720p + aligned depth dual stream
+  link-limited at ~390 Mbps aggregate via MoCA.
+- 2026-11-01: S1 bootloader update refused (factory BL). Left as-is.
+- 2026-11-01: Decision — capture on VM 102; RGB encoded on-device; Mac for analysis/preview.
