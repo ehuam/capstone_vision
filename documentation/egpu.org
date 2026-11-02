@@ -1,4 +1,3 @@
-```org
 #+TITLE: VM 102 Capstone-Workstation — Build + eGPU Passthrough Investigation
 #+AUTHOR: Edgar Huamantla
 #+DATE: <2026-11-01 Sun>
