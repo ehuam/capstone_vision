@@ -66,13 +66,13 @@ Snapshots: post-install (03:18) → base-os (03:29) → pre-egpu (03:59) → egp
 
 * Persistent Changes
 ** Host
-| File                                      | Purpose                                                     |
-|-------------------------------------------+-------------------------------------------------------------|
-| /etc/modprobe.d/vfio-egpu.conf            | vfio-pci ids — STILL LISTS 4070 Ti SUPER (10de:2705,10de:22bb); update for 5070 Ti (confirm) |
-| /etc/modprobe.d/blacklist-egpu.conf       | blacklist nouveau, nvidiafb                                 |
-| /etc/modules-load.d/vfio.conf             | vfio, vfio_iommu_type1, vfio_pci                            |
-| initramfs                                 | rebuilt, synced to both ESPs (E3C3-0DC9, E3C3-9E88)         |
-| /etc/udev/rules.d/90-hailo8-noreset.rules | pre-existing (10-27), verified after reboot                 |
+| File                                      | Purpose                                                                                |
+|-------------------------------------------+----------------------------------------------------------------------------------------|
+| /etc/modprobe.d/vfio-egpu.conf            | vfio-pci ids — may still list 4070 Ti SUPER (10de:2705,10de:22bb); verify vs lspci -nn |
+| /etc/modprobe.d/blacklist-egpu.conf       | blacklist nouveau, nvidiafb                                                            |
+| /etc/modules-load.d/vfio.conf             | vfio, vfio_iommu_type1, vfio_pci                                                       |
+| initramfs                                 | rebuilt, synced to both ESPs (E3C3-0DC9, E3C3-9E88)                                    |
+| /etc/udev/rules.d/90-hailo8-noreset.rules | pre-existing (10-27), verified after reboot                                            |
 ** VM 102 guest
 | File / action                                                    | Purpose                               |
 |------------------------------------------------------------------+---------------------------------------|
@@ -173,12 +173,12 @@ First-initialization success: 1 of 7.
    enclosure, slot/riser and PSU are cleared → the 4070 Ti SUPER is the defective part.
 
 ** Conclusions
-| Suspect                          | Final assessment                                      |
-|----------------------------------+-------------------------------------------------------|
-| GPU (PCIe PHY / VRM at ramp-up)  | CONFIRMED — only remaining variable after card swap   |
-| Razer slot / internal riser      | Cleared by 5070 Ti                                    |
-| Razer PSU sag at power ramp      | Cleared by 5070 Ti (caveat: 5070 Ti power profile differs) |
-| TB cable/port/tunnel, VM layer   | Ruled out earlier                                     |
+| Suspect                         | Final assessment                                          |
+|---------------------------------+-----------------------------------------------------------|
+| GPU (PCIe PHY / VRM at ramp-up) | CONFIRMED — only remaining variable after card swap       |
+| Razer slot / internal riser     | Cleared by 5070 Ti                                        |
+| Razer PSU sag at power ramp     | Cleared — 5070 Ti (~300 W) draws more than the 285 W card |
+| TB cable/port/tunnel, VM layer  | Ruled out earlier                                         |
 Only an enclosure power cycle recovered the 4070 Ti SUPER after a failure (FLR insufficient).
 
 * Next Steps
@@ -193,7 +193,7 @@ Only an enclosure power cycle recovered the 4070 Ti SUPER after a failure (FLR i
 7. [ ] ZOTAC 4070 Ti SUPER: RMA / warranty claim with the AER + Xid evidence above.
 
 * Open Items
-- vfio-egpu.conf still lists 4070 Ti SUPER IDs (see Next Steps 1).
+- vfio-egpu.conf may still list 4070 Ti SUPER IDs — verify (Proxmox binds vfio-pci at VM start regardless).
 - DFC cannot use the 5070 Ti (CUDA 12.5.1 vs sm_120) → optimization-level risk tracked in
   proxmox_setup.org and hailo_dfc_workstation_bringup.org.
 - Re-run 192.168.60.10 isolation test from VM 102 with NAS ON.
