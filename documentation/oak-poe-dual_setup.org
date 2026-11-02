@@ -74,15 +74,18 @@ bl.flashConfig(conf)
 - ICMP from Mac Studio: .101 0% loss ~4.3 ms; .102 0% loss ~4.4 ms. ARP cached on =vlan0=.
 
 ** Mac Studio End-to-End Validation (2026-11-01)
-| Layer          | Check                                        | Result                                            |
-|----------------+----------------------------------------------+---------------------------------------------------|
-| VLAN sub-iface | =networksetup -listVLANs=, =ifconfig vlan0=  | Capstone85, tag 85, parent en0, .10/24, active    |
-| L3 path        | =route -n get 192.168.85.10x=                | Resolves via vlan0 (IFSCOPE), not VLAN 20 default |
-| L2             | =sudo arp -an -i vlan0=                      | Both MACs correct on vlan0                        |
-| ICMP           | =ping -c 3=                                  | 0% loss, 4.4–8.8 ms (MoCA hop)                    |
-| XLink TCP      | =nc -vz <ip> 11490=                          | Open on both                                      |
-| Discovery      | =dai.Device.getAllAvailableDevices()=        | Both found (X_LINK_BOOTLOADER, TCP_IP) over vlan0 |
-| Frames         | 640x400 RGB, single camera, 60 frames        | S1 29.1 fps, S2 29.2 fps                          |
+| Layer          | Check                                       | Result                                            |
+|----------------+---------------------------------------------+---------------------------------------------------|
+| VLAN sub-iface | =networksetup -listVLANs=, =ifconfig vlan0= | Capstone85, tag 85, parent en0, .10/24, active    |
+| L3 path        | =route -n get 192.168.85.10x=               | Resolves via vlan0 (IFSCOPE), not VLAN 20 default |
+| L2             | =sudo arp -an -i vlan0=                     | Both MACs correct on vlan0                        |
+| ICMP           | =ping -c 3=                                 | 0% loss, 4.4–8.8 ms (MoCA hop)                    |
+| XLink TCP      | =nc -vz <ip> 11490=                         | Open on both                                      |
+| Discovery      | =dai.Device.getAllAvailableDevices()=       | Both found (X_LINK_BOOTLOADER, TCP_IP) over vlan0 |
+| Frames         | 640x400 RGB, single camera, 60 frames       | S1 29.1 fps, S2 29.2 fps                          |
+| Concurrent     | two terminals, 640x400, near-simultaneous   | S1 28.8 fps, S2 28.7 fps (pre-stream-tool)        |
+
+
 Note: non-root =arp -an= hides scoped entries and macOS masks MACs as 02:00:00:00:00:00 — use sudo.
 
 ** Throughput Characterization — =oak stream= (2026-11-01, from Mac Studio)
