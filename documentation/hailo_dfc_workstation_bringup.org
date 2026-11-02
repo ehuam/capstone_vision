@@ -79,7 +79,7 @@ Result: mapped across 8 clusters (70.3% control, 35.2% compute, 29.7% memory) â†
 ** /etc/hosts (both VMs, VLAN 85)
 #+begin_example
 192.168.85.20   capstone-ws
-192.168.85.30   capstone-edgesim edgesim
+192.168.85.30   capstone-edgesim
 #+end_example
 
 ** VM 102 â†’ VM 103 key (pipeline)
@@ -113,6 +113,8 @@ Context:
 * Next Steps
 1. [ ] *Optimization-level check (blocks the sweep)*: run optimize with an explicit level and
        read the log:
+
+Check .alls against against the DFC user guide before you rely on them.
 #+begin_src bash
 cd ~/dfc-test
 echo 'model_optimization_flavor(optimization_level=2, compression_level=0)' > opt2.alls
