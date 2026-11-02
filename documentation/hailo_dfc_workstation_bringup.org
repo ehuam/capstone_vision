@@ -2,101 +2,142 @@
 #+AUTHOR: Huamantla
 #+DATE: [2026-11-01 Sun]
 #+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+Related: [[file:proxmox_setup.org]] (pinned versions), [[file:egpu.org]] (RTX 5070 Ti),
+[[file:proxmox_setup_edge-workstation_vms.org]] (VM builds, SSH).
 
 * Overview & Objectives
-This runbook documents the configuration, dependency resolution, and initial end-to-end validation of the workstation compilation node (**VM 102 / `capstone-ws`**). It establishes the environment necessary to run the **Hailo Dataflow Compiler (DFC v3.34.0)**, resolve local CUDA architecture mismatches via CPU fallback, and produce deployable execution binaries (`.hef`) for the edge simulation target (**VM 103 / `edgesim`**).
+Configuration, dependency resolution, and first end-to-end validation of the compile node
+(*VM 102 / =capstone-ws=*): Hailo Dataflow Compiler (DFC 3.34.0) producing =.hef= binaries
+that run on the edge simulator (*VM 103 / =capstone-edgesim=*, alias =edgesim=).
 
----
+* Workstation Environment (=capstone-ws= / VM 102)
+** System & Hardware
+- Host: Minisforum MS-01 (i9-13900H) — VM 102: 16 vCPU (host type), 48 GB (≈47 GiB visible)
+- OS: Ubuntu 22.04.5 LTS, kernel 5.15.0-202-generic (held)
+- GPU: RTX 5070 Ti (Blackwell, sm_120) via eGPU passthrough — see egpu.org
+- Package management: Astral =uv= for isolated Python environments
 
-* Workstation Environment Architecture (`capstone-ws` / VM 102)
-** System & Hardware Specifications
-- *Host Node:* Minisforum MS-01 (Intel Core i9-13900H, 16 allocated cores, 47 GB RAM).
-- *Operating System:* Ubuntu 22.04.5 LTS (Linux Kernel 5.15.0-202-generic).
-- *Package Management:* Astral `uv` for isolated Python environment creation.
+** Virtual Environment Isolation (=~/envs=)
+Separate envs avoid PEP 668 conflicts and the PyTorch-CUDA vs. DFC TensorFlow pin clash:
+| Env               | Python | Purpose                                                   | GPU                  |
+|-------------------+--------+-----------------------------------------------------------+----------------------|
+| =~/envs/torch-cuda= | 3.11   | PyTorch (CUDA 12.8+ wheels), YOLOv8-pose FP32 reference, ONNX export, RAPIDS/cuDF | RTX 5070 Ti          |
+| =~/envs/hailo-dfc=  | 3.10   | Hailo DFC 3.34.0 + TensorFlow 2.18                        | NONE (CPU-only)      |
 
-** Virtual Environment Isolation (`~/envs`)
-To prevent system-level PEP 668 conflicts and manage incompatible dependencies (PyTorch CUDA vs. Hailo DFC TensorFlow pins), the workspace uses isolated virtual environments:
-1. *`~/envs/torch-cuda` (Python 3.11):* Dedicated to modern PyTorch, CUDA 12.8+ wheels, YOLOv8-pose training, and RAPIDS/cuDF dataframes.
-2. *`~/envs/hailo-dfc` (Python 3.10):* Dedicated strictly to Hailo DFC v3.34.0 and TensorFlow 2.18 toolchains.
+* DFC GPU Incompatibility & Pre-Flight
+** Architecture mismatch
+- DFC 3.34 is pinned to TensorFlow 2.18 / CUDA 12.5.1. Blackwell (sm_120) needs CUDA 12.8+,
+  so DFC on the 5070 Ti fails with =CUDA_ERROR_INVALID_PTX=.
+- Workaround: hide the GPU from DFC:
+#+begin_src bash
+export CUDA_VISIBLE_DEVICES=-1
+#+end_src
+- Make it automatic for the DFC env only (does not affect =torch-cuda=):
+#+begin_src bash
+echo 'export CUDA_VISIBLE_DEVICES=-1' >> ~/envs/hailo-dfc/bin/activate
+#+end_src
 
----
+** Consequence for the study (CRITICAL — see Open Items)
+Without a supported GPU, DFC may reduce optimization to level 0 and skip compression. The
+compression sweep (levels 0–4 × 4-bit ratios) depends on levels > 0 actually running.
 
-* DFC Architecture Workaround & Pre-Flight Resolution
-** The Architectural Mismatch
-- *Issue:* Hailo DFC v3.34 is pinned to TensorFlow 2.18 / CUDA 12.5.1. NVIDIA Blackwell architecture (RTX 50-series / `sm_120`) requires CUDA 12.8+, causing runtime `CUDA_ERROR_INVALID_PTX` crashes.
-- *Resolution:* Masked physical GPU visibility from the compiler by exporting the CPU fallback flag in the shell environment:
-  #+begin_src bash
-  export CUDA_VISIBLE_DEVICES=-1
-  #+end_src
-
-** Missing OS-Level C Dependencies
-Installed missing underlying shared libraries required by the compiler pre-flight check:
+** Missing OS-level dependencies
 #+begin_src bash
 sudo apt update && sudo apt install -y python3-tk graphviz libgraphviz-dev python3.10-dev
 #+end_src
 
----
+* End-to-End Pipeline Smoke Test (MobileNetV2)
+Purpose: prove ONNX → parse → optimize → compile → run works. NOT representative of
+accuracy or of the study's optimization settings (random calibration, default level).
 
-* End-to-End DFC Model Compilation Pipeline (Smoke Test)
-A reference MobileNetV2 ONNX model was used to validate the complete ONNX $\rightarrow$ Quantization $\rightarrow$ Compilation pipeline.
-
-** Step 1: Model Parsing
+** Step 1: Parse
 #+begin_src bash
 mkdir -p ~/dfc-test && cd ~/dfc-test
 wget -q -O mobilenet_v2.onnx https://github.com/onnx/models/raw/main/validated/vision/classification/mobilenet/model/mobilenetv2-7.onnx
 hailo parser onnx mobilenet_v2.onnx --hw-arch hailo8 --net-name mobilenet_v2 -y
 #+end_src
-- *Result:* Produced `mobilenet_v2.har` (Hailo Archive).
+Result: =mobilenet_v2.har=.
 
-** Step 2: Post-Training Quantization (PTQ) Calibration
-Generated synthetic Channels-Last calibration arrays `(16, 224, 224, 3)` and ran the optimizer:
+** Step 2: Optimize (PTQ)
+Synthetic channels-last calibration =(16, 224, 224, 3)=, uniform random:
 #+begin_src bash
-python3 -c "import numpy as np; calib = np.random.uniform(0.0, 1.0, (16, 224, 224, 3)).astype(np.float32); np.save('calib.npy', calib)"
+python3 -c "import numpy as np; np.save('calib.npy', np.random.uniform(0.0, 1.0, (16, 224, 224, 3)).astype(np.float32))"
 hailo optimize mobilenet_v2.har --hw-arch hailo8 --calib-set-path calib.npy
 #+end_src
-- *Result:* Produced `mobilenet_v2_optimized.har` via Level 0 baseline PTQ.
+Result: =mobilenet_v2_optimized.har= at level 0.
+Note: 16 random samples ≠ the study's ~1,500 frames from dedicated calibration sessions.
 
-** Step 3: Spatial Dataflow Compilation
+** Step 3: Compile
 #+begin_src bash
 hailo compiler mobilenet_v2_optimized.har --hw-arch hailo8 --output-dir .
 #+end_src
-- *Result:* Successfully mapped the network across the 8 spatial clusters (70.3% control, 35.2% compute, 29.7% memory utilization) and emitted `mobilenet_v2.hef`.
+Result: mapped across 8 clusters (70.3% control, 35.2% compute, 29.7% memory) → =mobilenet_v2.hef=.
 
----
+* Inter-VM Networking & Deployment (=capstone-ws= ↔ =capstone-edgesim=)
+** /etc/hosts (both VMs, VLAN 85)
+#+begin_example
+192.168.85.20   capstone-ws
+192.168.85.30   capstone-edgesim edgesim
+#+end_example
 
-* Inter-VM Networking & Remote Deployment (`capstone-ws` $\leftrightarrow$ `edgesim`)
-** Hostname Aliasing (`/etc/hosts`)
-Added local subnet routing on both VM 102 and VM 103 for VLAN 85 (`192.168.85.0/24`):
-- `192.168.85.20   capstone-ws`
-- `192.168.85.30   edgesim`
-
-** Passwordless SSH Authentication
-Generated and installed an Ed25519 keypair from VM 102 to VM 103:
+** VM 102 → VM 103 key (pipeline)
 #+begin_src bash
 ssh-keygen -t ed25519 -C "vm102-to-vm103-pipeline" -N "" -f ~/.ssh/id_ed25519
-ssh-copy-id max@edgesim
+ssh-copy-id -i ~/.ssh/id_ed25519.pub max@edgesim
 #+end_src
-Configured `~/.ssh/config` for instant alias resolution (`ssh edgesim`).
+=~/.ssh/config= alias =edgesim= on VM 102. (Always pass =-i= — see VM build runbook.)
+Only one VM runs at a time on prod-node1 → for deploy + benchmark, compile on 102, shut it
+down, start 103 (or stage .hef on shared storage). Record which workflow is used.
 
----
-
-* Hardware Benchmark Results (`edgesim` / VM 103)
-The compiled binary was transferred via `scp` and benchmarked directly on the physical Hailo-8 M.2 module (`HM218B1C2LA`, Firmware 4.24.0):
+* Hardware Benchmark (=capstone-edgesim= / VM 103)
+Hailo-8 M.2 HM218B1C2LA, FW 4.24.0, HailoRT 4.24.0, host link Gen3 x2.
 #+begin_src bash
 scp ~/dfc-test/mobilenet_v2.hef edgesim:~/
 ssh edgesim "hailortcli benchmark ~/mobilenet_v2.hef"
 #+end_src
 
-** Benchmark Output Metrics
-- *FPS (hw_only):* 1,738.67 FPS
-- *FPS (streaming):* 1,739.21 FPS
-- *Hardware Latency:* 2.13 ms per frame
-- *Power Draw:* 2.458 W average (~2.47 W max)
+| Metric               | Value              |
+|----------------------+--------------------|
+| FPS (hw_only)        | 1,738.67           |
+| FPS (streaming)      | 1,739.21           |
+| HW latency           | 2.13 ms / frame    |
+| Power                | 2.458 W avg (~2.47 W max) |
+Context:
+- MobileNetV2 224x224 classification at level 0 — a pipeline baseline, not a pose result.
+- Power is the chip-level reading from hailortcli; the proposal reports board-level power via
+  an inline meter (idle vs. active delta). Keep the two separate in the write-up.
+- VM 103 link is Gen3 x2; UP Squared Pro is Gen2 x2 → re-benchmark on the board.
 
----
+* Next Steps
+1. [ ] *Optimization-level check (blocks the sweep)*: run optimize with an explicit level and
+       read the log:
+#+begin_src bash
+cd ~/dfc-test
+echo 'model_optimization_flavor(optimization_level=2, compression_level=0)' > opt2.alls
+hailo optimize mobilenet_v2.har --hw-arch hailo8 --calib-set-path calib.npy --model-script opt2.alls
+grep -i "optimization level" hailo_sdk.client.log
+#+end_src
+       Pass = no "reducing optimization level" warning and a level-2 run completes (slow is OK).
+       Fail → proposal mitigation: department GPU lab or cloud Ampere for the optimize step only.
+2. [ ] Map the proposal's 4-bit ratios {0, 0.3, 0.6} to DFC's compression controls
+       (DFC user guide) before fixing the 15-configuration grid.
+3. [ ] Pick Hailo Model Zoo release matching DFC 3.34 / HailoRT 4.24; compile stock
+       =yolov8s_pose= first (catches unsupported ops / postprocess early).
+4. [ ] Export YOLOv8n/s/m-pose to ONNX from =torch-cuda=; input fixed at 640x640.
+5. [ ] Build the real calibration set (~1,500 frames, calibration sessions only, 640x640).
+6. [ ] RTMPose: attempt parse early; document unsupported operators if it fails.
+7. [ ] Decide the deploy workflow under the one-VM-at-a-time rule.
+
+* Open Items
+- DFC optimization level / compression on CPU-only (Next Steps 1) — highest project risk.
+- 4-bit ratio → DFC parameter mapping unverified (Next Steps 2).
+- Hailo Model Zoo version still TBD (proxmox_setup.org pinned versions).
 
 * Change Log
-- *2026-11-01:* Established isolated `hailo-dfc` Python 3.10 environment via `uv`. Resolved APT dependencies and configured CPU fallback for compiler toolchain.
-- *2026-11-01:* Completed first successful compilation of MobileNetV2 into a hardware execution binary (`.hef`).
-- *2026-11-01:* Configured VLAN 85 `/etc/hosts` mappings and Ed25519 passwordless SSH between `capstone-ws` and `edgesim`.
-- *2026-11-01:* Verified hardware inference on VM 103, establishing baseline metrics of 1,739 FPS at 2.46 W.
+- 2026-11-01: =hailo-dfc= (Py 3.10) env via uv; APT deps; CPU fallback for DFC.
+- 2026-11-01: First compile: MobileNetV2 → .hef (level 0, random calibration).
+- 2026-11-01: /etc/hosts on both VMs; Ed25519 pipeline key VM 102 → VM 103.
+- 2026-11-01: hailortcli benchmark on VM 103: 1,739 FPS, 2.13 ms, 2.46 W (chip-level).
+- 2026-11-01: Doc aligned with RTX 5070 Ti (torch-cuda only); optimization-level risk added.

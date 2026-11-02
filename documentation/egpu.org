@@ -1,27 +1,25 @@
-#+TITLE: VM 102 Capstone-Workstation — Build + eGPU Passthrough Investigation
+#+TITLE: VM 102 Capstone-Workstation — eGPU Passthrough (RTX 5070 Ti) + 4070 Ti SUPER Investigation
 #+AUTHOR: Edgar Huamantla
 #+DATE: <2026-11-01 Sun>
 #+Property: header-args :eval no
 
-Scope: VM 102 build on prod-node1 (2026-10-29) and RTX 4070 Ti SUPER eGPU passthrough
-investigation (2026-10-29 → 2026-11-01).
-Related: [[file:proxmox_setup.org]], [[file:proxmox_setup_edge-workstation_vms.org]]
+Scope: eGPU passthrough to VM 102 on prod-node1. Current card: RTX 5070 Ti (stable).
+History: RTX 4070 Ti SUPER investigation (2026-10-29 → 2026-11-01), concluded card defective.
+Related: [[file:proxmox_setup.org]], [[file:proxmox_setup_edge-workstation_vms.org]],
+[[file:hailo_dfc_workstation_bringup.org]]
 Times: host local unless marked UTC. VM 102 guest clock is UTC (= host + 4h).
 
 * Executive Summary
-- VM 102 is BUILT and HEALTHY without the GPU: Ubuntu 22.04.5, 16 vCPU, 48 GB, 200 GB,
-  VLAN 86 egress + VLAN 85 cameras, SSH key-only, chrony, network isolation verified.
-- eGPU passthrough PLUMBING works: TB authorization, vfio-pci binding, IOMMU isolation,
-  BAR assignment, hostpci, guest enumeration, NVIDIA 580.178.04 builds and loads.
-- eGPU is NOT USABLE: first driver initialization succeeded 1 of 7 attempts.
-- ROOT CAUSE CLASS: HARDWARE. Physical-layer PCIe errors (RxErr+, BadTLP+) appear on the
-  Razer's slot port only when the GPU ramps into operation; the same link is clean at idle.
-  Reproduced on both Thunderbolt ports, after reseat, contact cleaning and power check.
-  Software (VM, OVMF, FLR, GSP, driver settings) cannot create physical-layer errors.
-- Remaining suspects, all inside the enclosure: (1) the GPU, (2) Razer slot/riser,
-  (3) Razer PSU sag at power ramp. Hardware likelihood > 80%.
-- NEXT: GPU in a desktop x16 slot (decisive for the card) or another GPU in the Razer.
-  Meanwhile: Hailo DFC 3.34.0 CPU-only on VM 102 so the capstone is not blocked.
+- CURRENT: RTX 5070 Ti in the Razer Core X V2, passed through to VM 102, STABLE —
+  bandwidth tests and 10 min sustained load passed (2026-11-01).
+- ROOT CAUSE (4070 Ti SUPER): the ZOTAC card itself. Same enclosure, Thunderbolt port,
+  host path and VM config work with the 5070 Ti → enclosure, slot/riser and Razer PSU cleared.
+  Card failed 6 of 7 first inits with physical-layer PCIe errors (RxErr+, BadTLP+) at ramp-up.
+- Role of the GPU: PyTorch FP32 reference / YOLOv8-pose in =torch-cuda= (CUDA 12.8+).
+  NOT usable by Hailo DFC 3.34 (TF 2.18 / CUDA 12.5.1 cannot target Blackwell sm_120) →
+  DFC stays CPU-only. See hailo_dfc_workstation_bringup.org.
+- VM 102 itself was BUILT and HEALTHY throughout: Ubuntu 22.04.5, 16 vCPU, 48 GB, 200 GB,
+  VLAN 86 egress + VLAN 85 cameras, SSH key-only, chrony, isolation verified.
 
 * Environment
 ** Host prod-node1
@@ -30,11 +28,13 @@ Times: host local unless marked UTC. VM 102 guest clock is UTC (= host + 4h).
 - Secure Boot ENABLED → kernel lockdown [integrity] → raw setpci config writes blocked
 - AER handled firmware-first (2026-10-27 finding): fatal PCIe errors can silently reset host
 - Operating rule: ONE VM AT A TIME (101, 102, 103 never concurrent)
-** eGPU
+** eGPU (current)
 - Enclosure: Razer Core X V2, TB security level "user", bolt not installed (manual auth)
-- Card: ZOTAC RTX 4070 Ti SUPER 16 GB, AD103 [10de:2705] + HDMI audio [10de:22bb], 285 W cap
-- BAR1 256 MB (ReBAR capable to 16 GB, not enabled); enclosure internal link Gen4 x4
-- Root-port message "8 Gb/s available, limited by 2.5 GT/s x4" = TB placeholder, not real
+- Card: RTX 5070 Ti 16 GB (Blackwell) — PCI IDs (confirm), driver (confirm)
+- Thunderbolt port / PCI address: (confirm) — last known path on TB port 0 below
+** eGPU (retired)
+- ZOTAC RTX 4070 Ti SUPER 16 GB, AD103 [10de:2705] + HDMI audio [10de:22bb], 285 W cap
+- Status: defective — warranty/RMA candidate (confirm ZOTAC terms for region)
 ** PCI paths (port-dependent)
 | Role               | TB port 1 (10-29) | TB port 0 (10-30 →) |
 |--------------------+-------------------+---------------------|
@@ -45,8 +45,9 @@ Times: host local unless marked UTC. VM 102 guest clock is UTC (= host + 4h).
 | GPU / audio        | 2f:00.0 / .1      | 05:00.0 / .1        |
 | Enclosure USB      | 2e:01.0 → 30:00.0 | (not mapped)        |
 IOMMU group of GPU+audio renumbers on replug (27 → 23); hostpci uses the PCI address.
+Re-verify with lspci -nn + IOMMU group after any replug or card change.
 
-* VM 102 Configuration (final)
+* VM 102 Configuration (current)
 | Item     | Value                                                         |
 |----------+---------------------------------------------------------------|
 | Name     | Capstone-Workstation / capstone-ws                            |
@@ -57,16 +58,17 @@ IOMMU group of GPU+audio renumbers on replug (27 → 23); hostpci uses the PCI a
 | net0     | VLAN 86, BC:24:11:6A:C5:CF, enp6s18, DHCP 192.168.86.102      |
 | net1     | VLAN 85, BC:24:11:3E:E7:54, enp6s19, static 192.168.85.20/24  |
 | Kernel   | 5.15.0-202-generic (held)                                     |
-| hostpci0 | REMOVED (parked) — last value 0000:05:00,pcie=1               |
+| hostpci0 | RTX 5070 Ti, pcie=1 — address (confirm)                       |
 | SSH      | id_ed25519_capstone_ws, alias ws, password auth off           |
 | Time     | chrony → 192.168.86.1 only                                    |
 Snapshots: post-install (03:18) → base-os (03:29) → pre-egpu (03:59) → egpu-attached (04:12)
+           → (take one now: 5070 Ti working state)
 
 * Persistent Changes
 ** Host
 | File                                      | Purpose                                                     |
 |-------------------------------------------+-------------------------------------------------------------|
-| /etc/modprobe.d/vfio-egpu.conf            | vfio-pci ids=10de:2705,10de:22bb; softdep nouveau/nvidiafb/snd_hda_intel |
+| /etc/modprobe.d/vfio-egpu.conf            | vfio-pci ids — STILL LISTS 4070 Ti SUPER (10de:2705,10de:22bb); update for 5070 Ti (confirm) |
 | /etc/modprobe.d/blacklist-egpu.conf       | blacklist nouveau, nvidiafb                                 |
 | /etc/modules-load.d/vfio.conf             | vfio, vfio_iommu_type1, vfio_pci                            |
 | initramfs                                 | rebuilt, synced to both ESPs (E3C3-0DC9, E3C3-9E88)         |
@@ -80,12 +82,11 @@ Snapshots: post-install (03:18) → base-os (03:29) → pre-egpu (03:59) → egp
 | chrony, /etc/chrony/sources.d/sg5100.sources, pool lines off     | single clock source 86.1              |
 | apt-mark hold: linux-image/headers-5.15.0-202, generic metapkgs  | stable DKMS target                    |
 | build-essential, dkms, linux-headers-5.15.0-202-generic          | driver build                          |
-| nvidia-headless-580-server-open, nvidia-utils-580-server         | 580.178.04 (DKMS)                     |
+| NVIDIA open kernel driver (Blackwell requires open modules)      | version (confirm) — was 580.178.04    |
 | /etc/modprobe.d/nvidia-no-rtd3.conf                              | NVreg_DynamicPowerManagement=0x00     |
 | /etc/udev/rules.d/80-nvidia-no-runtime-pm.rules                  | power/control=on for vendor 10de      |
 | /etc/systemd/system/nvidia-persistenced.service.d/10-persistence-on.conf | drop --no-persistence-mode    |
 | ~/.ssh/authorized_keys                                           | stray "Proxmox i9 Production Server" key removed |
-Guest NVIDIA config is harmless without the GPU and stays installed.
 
 * Runtime-Only Settings (lost on host reboot or enclosure power-off/replug)
 | Setting                                         | Value | Notes                                 |
@@ -95,9 +96,11 @@ Guest NVIDIA config is harmless without the GPU and stays installed.
 | GPU reset_method                                | flr   | default "flr bus"                     |
 | /sys/module/vfio_pci/parameters/disable_idle_d3 | Y     | after every host boot                 |
 | bwctrl Gen3 cap (PCIe_Port_Link_Speed cooling device) | — | ABANDONED — worsened behavior      |
-Not persisted on purpose (no udev rule / bolt) until the hardware issue is resolved.
+Card is now stable → next: decide which guards the 5070 Ti actually needs, then persist them
+in ONE udev rule (TB auth by unique_id, power/control, reset_method).
 
-* Verification (VM 102, no GPU dependency) — 2026-10-29
+* Verification (VM 102)
+** 2026-10-29 — no GPU dependency
 - avx count 16 (cpu host)
 - curl https://archive.ubuntu.com → HTTP/1.1 200 OK (VLAN 86)
 - 100% loss: 192.168.20.1, 192.168.70.1, 192.168.70.10, 192.168.60.10*, 192.168.10.6
@@ -105,8 +108,12 @@ Not persisted on purpose (no udev rule / bolt) until the hardware issue is resol
 - OAK-D 192.168.85.101/.102 reachable, ~0.6 ms avg
 - chrony ^* 192.168.86.1 (Reference ID C0A85601), first offset ~0.3 µs
 - qm agent ping OK (needs ~60 s after boot)
+** 2026-11-01 — RTX 5070 Ti
+- Passthrough: guest enumerates card, driver loads — PASS
+- Bandwidth tests — PASS (numbers: confirm)
+- 10 min sustained load — PASS (tool, power, temps, Xid/AER: confirm)
 
-* eGPU Investigation
+* 4070 Ti SUPER Investigation (historical — concluded)
 ** Attempt scorecard
 | # | Date / host time | Port | Configuration                                   | Initializer        | Result                                               |
 |---+------------------+------+-------------------------------------------------+--------------------+------------------------------------------------------|
@@ -154,107 +161,108 @@ First-initialization success: 1 of 7.
 3. The TB tunnel never dropped and the enclosure's USB controller on the sibling port
    survived → fault is inside the enclosure, between slot port and GPU.
 4. RxErr/BadTLP are physical-layer bit and packet errors. No VM, firmware, reset, or driver
-   setting can produce them. They are absent at idle and present after init (11-01) → the
-   link breaks down when the card ramps up electrically.
+   setting can produce them. Absent at idle, present after init → link breaks down when the
+   card ramps up electrically.
 5. CmpltTO = GPU DMA lost in flight, consistent with (4).
 6. The 11-01 run changed seating, contacts, power connectors, TB port, root port and cable
    path simultaneously, and still failed identically → those are ruled out.
 7. Gen3 cap via bwctrl: forced retrain on a freshly powered idle card + VM-start FLRs left
    the core hung before Linux → abandoned; it did not test the hypothesis cleanly.
 8. Guest RTD3/runtime-PM and persistence were genuine issues and are fixed, but not causal.
+9. (11-01) RTX 5070 Ti in the same Razer, same path, passes bandwidth + 10 min load →
+   enclosure, slot/riser and PSU are cleared → the 4070 Ti SUPER is the defective part.
 
 ** Conclusions
-- Ruled out: TB cable/port/tunnel, seating and contacts (after reseat), BAR space, IOMMU,
-  driver build, host PCI runtime PM, guest runtime PM, ASPM, VM layer as root cause.
-- Root cause class: HARDWARE inside the enclosure.
-  | Suspect                          | Assessment                                   |
-  |----------------------------------+----------------------------------------------|
-  | GPU (PCIe PHY / VRM at ramp-up)  | Plausible — errors originate from card side  |
-  | Razer slot / internal riser      | Plausible — same link                        |
-  | Razer PSU sag at power ramp      | Plausible — failures at 39 W → load transition |
-- Only an enclosure power cycle recovers the card after a failure (FLR insufficient).
+| Suspect                          | Final assessment                                      |
+|----------------------------------+-------------------------------------------------------|
+| GPU (PCIe PHY / VRM at ramp-up)  | CONFIRMED — only remaining variable after card swap   |
+| Razer slot / internal riser      | Cleared by 5070 Ti                                    |
+| Razer PSU sag at power ramp      | Cleared by 5070 Ti (caveat: 5070 Ti power profile differs) |
+| TB cable/port/tunnel, VM layer   | Ruled out earlier                                     |
+Only an enclosure power cycle recovered the 4070 Ti SUPER after a failure (FLR insufficient).
 
 * Next Steps
-1. [ ] Park eGPU (if not already): qm stop 102; qm set 102 --delete hostpci0; qm start 102
-2. [ ] Decisive hardware isolation (either):
-   - GPU in a desktop PCIe x16 slot, NVIDIA driver, stress test, several cold boots
-     → fails = card defective (ZOTAC warranty; confirm terms for region)
-     → works = enclosure or its PSU
-   - Another GPU in the Razer via the same Proxmox steps
-     → fails = enclosure; works = original card
-3. [ ] If enclosure/PSU suspected: confirm Razer PSU rating vs card requirement; contact Razer.
-4. [ ] When hardware is resolved: retest 3/3 cold power-cycle runs + 10 min idle + load,
-   then persist host guards in one udev rule (TB auth by unique_id, power/control, reset_method).
-5. [ ] Then CUDA 12.5.1 + cuDNN 9.10 on VM 102.
-6. [ ] NOW, in parallel: install Hailo DFC 3.34.0 CPU-only on VM 102.
+1. [ ] Update /etc/modprobe.d/vfio-egpu.conf to the 5070 Ti PCI IDs (lspci -nn); rebuild
+       initramfs; sync both ESPs; reboot; confirm both functions bind to vfio-pci.
+2. [ ] Record 5070 Ti details here: PCI IDs, address, IOMMU group, driver, CUDA, bandwidth +
+       load-test numbers.
+3. [ ] Decide which runtime guards the 5070 Ti needs; persist them in one udev rule.
+4. [ ] 3/3 cold power-cycle runs clean before calling the setup reproducible.
+5. [ ] Snapshot VM 102 in the working 5070 Ti state; PBS backup when NAS is on.
+6. [ ] =torch-cuda= env: confirm CUDA 12.8+ wheels see the GPU (torch.cuda.is_available()).
+7. [ ] ZOTAC 4070 Ti SUPER: RMA / warranty claim with the AER + Xid evidence above.
 
 * Open Items
-- eGPU hardware fault (above).
+- vfio-egpu.conf still lists 4070 Ti SUPER IDs (see Next Steps 1).
+- DFC cannot use the 5070 Ti (CUDA 12.5.1 vs sm_120) → optimization-level risk tracked in
+  proxmox_setup.org and hailo_dfc_workstation_bringup.org.
 - Re-run 192.168.60.10 isolation test from VM 102 with NAS ON.
 - VM 102 has no PBS backup (NAS off, storage disabled); ZFS snapshots only.
-- VM 103 Step 7 internet/isolation results still unrecorded.
 - prod-node1 has no internet (VLAN 70) → bolt or host updates need a scoped update path.
-- Doc drift: topology.org (VLAN 86, cisco gi14, VLAN 85 via gi14), firewall.org (stale
+- Doc drift: topology.org (VLAN 86, cisco gi14, VLAN 85 trunks), firewall.org (stale
   Venus i9-12900H section), inventory.org (VM 102 entry, Hailo-DFC-Node label).
-- proxmox_setup.org / runbook diffs from 10-29 still to be applied, plus this outcome.
 
 * Activity Log
-|------------+--------+------+--------------------------------------------------------------------------------------------------+----------|
-| Date       | Time   | Who  | Action / Observation                                                                             | Result   |
-|------------+--------+------+--------------------------------------------------------------------------------------------------+----------|
-| 2026-10-29 | —      | host | Pre-flight: rpool 1.71T free, 60 GiB free RAM, ARC 6.3 GiB, ISO present, vmbr1 85/86             | OK       |
-| 2026-10-29 | —      | host | PBS erroring (NAS off) → pvesm set proxmox-backup --disable 1                                    | NOTE     |
-| 2026-10-29 | —      | host | qm create 102 (12c pinned 0-11, 48 GB, 200 GB); MACs recorded                                    | OK       |
-| 2026-10-29 | —      | host | qm set 102 --cores 16 --delete affinity (one VM at a time)                                       | OK       |
-| 2026-10-29 | —      | 102  | Installer: enp6s18 DHCP .86.102; enp6s19 manual .20 (did not persist); hostname capstone-ws      | OK       |
-| 2026-10-29 | —      | 102  | First boot: 5.15.0-202-generic; one default route via 86.1                                       | OK       |
-| 2026-10-29 | —      | 102  | cloud-init network disabled; 60-vlan85.yaml; cameras reachable                                   | OK       |
-| 2026-10-29 | —      | mac  | ssh-copy-id without -i installed "Proxmox i9 Production Server" key from agent                   | FIXED    |
-| 2026-10-29 | —      | 102  | ws key copied with -i; stray key removed; password SSH disabled                                  | OK       |
-| 2026-10-29 | 03:18  | host | Snapshot post-install                                                                            | OK       |
-| 2026-10-29 | —      | 102  | full-upgrade; qemu-guest-agent, curl, vim; chrony → 86.1                                         | OK       |
-| 2026-10-29 | 03:29  | host | Snapshot base-os                                                                                 | OK       |
-| 2026-10-29 | —      | 102  | Agent ping OK after ~60 s; avx 16; internet 200; isolation all 100% loss (after -W fix)          | OK       |
-| 2026-10-29 | —      | host | Hailo udev rule confirmed (reset methods disabled at ~1 s)                                       | OK       |
-| 2026-10-29 | —      | host | Baseline: no NVIDIA on bus; no vfio/nouveau loaded                                               | OK       |
-| 2026-10-29 | 03:39  | host | TB 1-1 auth=0 → authorized; 2f:00.0/.1 appear; nouveau "gsp ctor failed"; audio on snd_hda       | OK       |
-| 2026-10-29 | —      | host | IOMMU group 27 (GPU+audio only); BAR1 256M; reset_method "flr bus"                               | OK       |
-| 2026-10-29 | 03:53  | host | vfio-egpu.conf, blacklist-egpu.conf, modules-load vfio; initramfs; reboot                        | OK       |
-| 2026-10-29 | —      | host | Both functions on vfio-pci; power/control → on; reset → flr; disable_idle_d3 → Y                 | OK       |
-| 2026-10-29 | 03:59  | host | Snapshot pre-egpu; hostpci0 0000:2f:00,pcie=1                                                     | OK       |
-| 2026-10-29 | 04:02  | host | First start with GPU: FLRs clean, host stable; guest sees 01:00.0/.1                            | OK       |
-| 2026-10-29 | —      | 102  | build-essential/dkms/headers; kernel held                                                        | OK       |
-| 2026-10-29 | 04:12  | host | Snapshot egpu-attached                                                                           | OK       |
-| 2026-10-29 | —      | 102  | Installed nvidia-headless-580-server-open 580.178.04 (DKMS)                                      | OK       |
-| 2026-10-29 | 04:16  | both | Attempt 1: GSP lost from bus → WPR2 already up; BAR restore 04:16:29                             | FAIL     |
-| 2026-10-29 | 04:31  | host | Detach, power-cycle Razer, re-auth, guards                                                       | OK       |
-| 2026-10-29 | 04:35  | both | Attempt 2: Xid 79 at first open (~102 s); BAR restore 04:35:22                                   | FAIL     |
-| 2026-10-29 | —      | 102  | Found DynamicPowerManagement=3, power/control=auto                                               | FINDING  |
-| 2026-10-29 | —      | 102  | nvidia-no-rtd3.conf + 80-nvidia-no-runtime-pm.rules + initramfs                                  | OK       |
-| 2026-10-29 | 04:45  | host | Razer off (TB 1-1 disconnect); 04:52 TB found; 04:55:50 authorized, enumeration clean            | OK       |
-| 2026-10-29 | ~04:59 | 102  | Attempt 3: nvidia-smi OK — RTX 4070 Ti SUPER, 16376 MiB, P0, 39 W                                | OK       |
-| 2026-10-29 | 05:13  | both | Re-init after ~5 min (persistence off): Xid 79; BAR restore 05:13:54; no TB disconnect          | FAIL     |
-| 2026-10-29 | —      | 102  | persistenced override 10-persistence-on.conf                                                     | OK       |
-| 2026-10-29 | 05:42  | both | Attempt 4: persistenced init → BAR restore 05:42:38                                              | FAIL     |
-| 2026-10-29 | —      | host | AER: 2e:00.0 RxErr+ BWMgmt+; 2f:00.0 CmpltTO+ UnsupReq+ CorrErr+ AdvNonFatal+                    | FINDING  |
-| 2026-10-29 | 05:53  | host | Razer power cycle; 05:55:51 re-auth; guards                                                      | OK       |
-| 2026-10-29 | 05:56  | host | setpci Gen3 cap blocked by lockdown (Secure Boot on)                                             | BLOCKED  |
-| 2026-10-29 | —      | host | bwctrl cooling_device32 → EAGAIN, but LnkCtl2/LnkSta 8GT/s                                       | OK       |
-| 2026-10-29 | 06:00  | both | Attempt 5: OVMF hang — 0 tap rx, 91% CPU, blank console, no journal entry                        | FAIL     |
-| 2026-10-29 | ~06:10 | host | qm stop; hostpci0 removed; VM boots normally (interface names unchanged)                         | OK       |
-| 2026-10-29 | —      | host | hostpci0 re-added with rombar=0                                                                  | OK       |
-| 2026-10-29 | 07:21  | host | Razer power cycle; re-auth; guards; Gen3 cap (2.5 → 8GT/s, DLActive+)                            | OK       |
-| 2026-10-29 | ~07:23 | both | Attempt 6: probe at 1.5 s "fallen off the bus"; HDA no codecs; host config OK, no BAR restore    | FAIL     |
-| 2026-10-29 | —      | —    | Gen3/bwctrl abandoned; physical checks next; DFC CPU-only proposed                               | DECIDED  |
-| 2026-10-30 | 15:17  | host | Host rebooted; enclosure now on TB 0-1 (root port 00:07.0)                                       | NOTE     |
-| 2026-10-30 | —      | phys | GPU reseated; slot and contacts cleaned (IPA + brush); internal power connectors checked         | DONE     |
-| 2026-10-30 | —      | host | 0-1 authorized; GPU 05:00.0/.1 on vfio-pci; path 00:07.0→03:00.0→04:00.0→05:00.0                 | OK       |
-| 2026-10-30 | —      | host | Idle baseline: 16GT/s x4 DLActive+ BWMgmt-; slot RxErr- (clean); GPU CmpltTO-                    | CLEAN    |
-| 2026-10-30 | —      | —    | Razer powered off; host left running                                                             | NOTE     |
-| 2026-11-01 | 12:55  | host | Razer on; 0-1 auth=0 (expected after power-off) → authorized; path unchanged                     | OK       |
-| 2026-11-01 | —      | host | Guards on new addresses; disable_idle_d3 Y; hostpci0 0000:05:00,pcie=1 (Gen4, default rombar)    | OK       |
-| 2026-11-01 | 13:05  | both | Attempt 7: Xid 79 @18.3 s after GSP up; BAR restore 13:05:18                                     | FAIL     |
-| 2026-11-01 | —      | host | Slot 04:00.0 RxErr+ BadTLP+ (clean at idle); GPU CmpltTO+                                        | FINDING  |
-| 2026-11-01 | —      | —    | Conclusion: hardware fault inside enclosure (GPU / slot-riser / PSU); VM layer ruled out         | DECIDED  |
-|------------+--------+------+--------------------------------------------------------------------------------------------------+----------|
-```
+|------------+--------+------+-----------------------------------------------------------------------------------------------+---------|
+|       Date | Time   | Who  | Action / Observation                                                                          | Result  |
+|------------+--------+------+-----------------------------------------------------------------------------------------------+---------|
+| 2026-10-29 | —      | host | Pre-flight: rpool 1.71T free, 60 GiB free RAM, ARC 6.3 GiB, ISO present, vmbr1 85/86          | OK      |
+| 2026-10-29 | —      | host | PBS erroring (NAS off) → pvesm set proxmox-backup --disable 1                                 | NOTE    |
+| 2026-10-29 | —      | host | qm create 102 (12c pinned 0-11, 48 GB, 200 GB); MACs recorded                                 | OK      |
+| 2026-10-29 | —      | host | qm set 102 --cores 16 --delete affinity (one VM at a time)                                    | OK      |
+| 2026-10-29 | —      | 102  | Installer: enp6s18 DHCP .86.102; enp6s19 manual .20 (did not persist); hostname capstone-ws   | OK      |
+| 2026-10-29 | —      | 102  | First boot: 5.15.0-202-generic; one default route via 86.1                                    | OK      |
+| 2026-10-29 | —      | 102  | cloud-init network disabled; 60-vlan85.yaml; cameras reachable                                | OK      |
+| 2026-10-29 | —      | mac  | ssh-copy-id without -i installed "Proxmox i9 Production Server" key from agent                | FIXED   |
+| 2026-10-29 | —      | 102  | ws key copied with -i; stray key removed; password SSH disabled                               | OK      |
+| 2026-10-29 | 03:18  | host | Snapshot post-install                                                                         | OK      |
+| 2026-10-29 | —      | 102  | full-upgrade; qemu-guest-agent, curl, vim; chrony → 86.1                                      | OK      |
+| 2026-10-29 | 03:29  | host | Snapshot base-os                                                                              | OK      |
+| 2026-10-29 | —      | 102  | Agent ping OK after ~60 s; avx 16; internet 200; isolation all 100% loss (after -W fix)       | OK      |
+| 2026-10-29 | —      | host | Hailo udev rule confirmed (reset methods disabled at ~1 s)                                    | OK      |
+| 2026-10-29 | —      | host | Baseline: no NVIDIA on bus; no vfio/nouveau loaded                                            | OK      |
+| 2026-10-29 | 03:39  | host | TB 1-1 auth=0 → authorized; 2f:00.0/.1 appear; nouveau "gsp ctor failed"; audio on snd_hda    | OK      |
+| 2026-10-29 | —      | host | IOMMU group 27 (GPU+audio only); BAR1 256M; reset_method "flr bus"                            | OK      |
+| 2026-10-29 | 03:53  | host | vfio-egpu.conf, blacklist-egpu.conf, modules-load vfio; initramfs; reboot                     | OK      |
+| 2026-10-29 | —      | host | Both functions on vfio-pci; power/control → on; reset → flr; disable_idle_d3 → Y              | OK      |
+| 2026-10-29 | 03:59  | host | Snapshot pre-egpu; hostpci0 0000:2f:00,pcie=1                                                 | OK      |
+| 2026-10-29 | 04:02  | host | First start with GPU: FLRs clean, host stable; guest sees 01:00.0/.1                          | OK      |
+| 2026-10-29 | —      | 102  | build-essential/dkms/headers; kernel held                                                     | OK      |
+| 2026-10-29 | 04:12  | host | Snapshot egpu-attached                                                                        | OK      |
+| 2026-10-29 | —      | 102  | Installed nvidia-headless-580-server-open 580.178.04 (DKMS)                                   | OK      |
+| 2026-10-29 | 04:16  | both | Attempt 1: GSP lost from bus → WPR2 already up; BAR restore 04:16:29                          | FAIL    |
+| 2026-10-29 | 04:31  | host | Detach, power-cycle Razer, re-auth, guards                                                    | OK      |
+| 2026-10-29 | 04:35  | both | Attempt 2: Xid 79 at first open (~102 s); BAR restore 04:35:22                                | FAIL    |
+| 2026-10-29 | —      | 102  | Found DynamicPowerManagement=3, power/control=auto                                            | FINDING |
+| 2026-10-29 | —      | 102  | nvidia-no-rtd3.conf + 80-nvidia-no-runtime-pm.rules + initramfs                               | OK      |
+| 2026-10-29 | 04:45  | host | Razer off (TB 1-1 disconnect); 04:52 TB found; 04:55:50 authorized, enumeration clean         | OK      |
+| 2026-10-29 | ~04:59 | 102  | Attempt 3: nvidia-smi OK — RTX 4070 Ti SUPER, 16376 MiB, P0, 39 W                             | OK      |
+| 2026-10-29 | 05:13  | both | Re-init after ~5 min (persistence off): Xid 79; BAR restore 05:13:54; no TB disconnect        | FAIL    |
+| 2026-10-29 | —      | 102  | persistenced override 10-persistence-on.conf                                                  | OK      |
+| 2026-10-29 | 05:42  | both | Attempt 4: persistenced init → BAR restore 05:42:38                                           | FAIL    |
+| 2026-10-29 | —      | host | AER: 2e:00.0 RxErr+ BWMgmt+; 2f:00.0 CmpltTO+ UnsupReq+ CorrErr+ AdvNonFatal+                 | FINDING |
+| 2026-10-29 | 05:53  | host | Razer power cycle; 05:55:51 re-auth; guards                                                   | OK      |
+| 2026-10-29 | 05:56  | host | setpci Gen3 cap blocked by lockdown (Secure Boot on)                                          | BLOCKED |
+| 2026-10-29 | —      | host | bwctrl cooling_device32 → EAGAIN, but LnkCtl2/LnkSta 8GT/s                                    | OK      |
+| 2026-10-29 | 06:00  | both | Attempt 5: OVMF hang — 0 tap rx, 91% CPU, blank console, no journal entry                     | FAIL    |
+| 2026-10-29 | ~06:10 | host | qm stop; hostpci0 removed; VM boots normally (interface names unchanged)                      | OK      |
+| 2026-10-29 | —      | host | hostpci0 re-added with rombar=0                                                               | OK      |
+| 2026-10-29 | 07:21  | host | Razer power cycle; re-auth; guards; Gen3 cap (2.5 → 8GT/s, DLActive+)                         | OK      |
+| 2026-10-29 | ~07:23 | both | Attempt 6: probe at 1.5 s "fallen off the bus"; HDA no codecs; host config OK, no BAR restore | FAIL    |
+| 2026-10-29 | —      | —    | Gen3/bwctrl abandoned; physical checks next; DFC CPU-only proposed                            | DECIDED |
+| 2026-10-30 | 15:17  | host | Host rebooted; enclosure now on TB 0-1 (root port 00:07.0)                                    | NOTE    |
+| 2026-10-30 | —      | phys | GPU reseated; slot and contacts cleaned (IPA + brush); internal power connectors checked      | DONE    |
+| 2026-10-30 | —      | host | 0-1 authorized; GPU 05:00.0/.1 on vfio-pci; path 00:07.0→03:00.0→04:00.0→05:00.0              | OK      |
+| 2026-10-30 | —      | host | Idle baseline: 16GT/s x4 DLActive+ BWMgmt-; slot RxErr- (clean); GPU CmpltTO-                 | CLEAN   |
+| 2026-10-30 | —      | —    | Razer powered off; host left running                                                          | NOTE    |
+| 2026-11-01 | 12:55  | host | Razer on; 0-1 auth=0 (expected after power-off) → authorized; path unchanged                  | OK      |
+| 2026-11-01 | —      | host | Guards on new addresses; disable_idle_d3 Y; hostpci0 0000:05:00,pcie=1 (Gen4, default rombar) | OK      |
+| 2026-11-01 | 13:05  | both | Attempt 7: Xid 79 @18.3 s after GSP up; BAR restore 13:05:18                                  | FAIL    |
+| 2026-11-01 | —      | host | Slot 04:00.0 RxErr+ BadTLP+ (clean at idle); GPU CmpltTO+                                     | FINDING |
+| 2026-11-01 | —      | —    | Conclusion: hardware fault inside enclosure (GPU / slot-riser / PSU); VM layer ruled out      | DECIDED |
+| 2026-11-01 | —      | phys | 4070 Ti SUPER removed; RTX 5070 Ti installed in Razer Core X V2                               | DONE    |
+| 2026-11-01 | —      | both | 5070 Ti passed through to VM 102; bandwidth tests + 10 min sustained load                     | PASS    |
+| 2026-11-01 | —      | —    | Root cause narrowed to 4070 Ti SUPER card (enclosure/PSU/path cleared by 5070 Ti)             | DECIDED |
+| 2026-11-01 | —      | 102  | Hailo DFC 3.34.0 CPU-only (Blackwell unsupported by DFC's CUDA 12.5.1)                        | NOTE    |
+|------------+--------+------+-----------------------------------------------------------------------------------------------+---------|
+
