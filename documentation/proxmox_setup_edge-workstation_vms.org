@@ -5,11 +5,14 @@
 
 Scope: building VM 102 (Capstone-Workstation) and VM 103 (Capstone-EdgeSim) from scratch.
 Design rationale: [[file:proxmox_setup.org]]. Network: [[file:topology.org]], [[file:firewall.org]].
+eGPU passthrough: [[file:egpu.org]]. DFC pipeline: [[file:hailo_dfc_workstation_bringup.org]].
+Last updated: <2026-11-01 Sun> — both VMs built; VM 102 eGPU stable.
 
 * Proxmox Host (prod-node1)
 - Platform: Minisforum MS-01 (Intel Core i9-13900H / Raptor Lake)
 - Hypervisor: Proxmox VE 9.1.1 (Debian 13)
 - Kernel: 6.17.2-1-pve
+- Operating rule: ONE VM AT A TIME (101, 102, 103 never concurrent)
 
 ** Host Network Configuration (/etc/network/interfaces) — current as of 2026-10-27
 #+begin_src conf
@@ -48,32 +51,37 @@ source /etc/network/interfaces.d/*
 #+end_src
 - vmbr0 (enp87s0, I226-V → cisco gi3): VLAN 70 only — host mgmt + VM 101 (vault)
 - vmbr1 (enp90s0, I226-LM → cisco gi14): VLAN 85/86 only — capstone VMs, no host IP
+- gi14 is 1 GbE on the switch side: shared by both cameras' traffic into whichever VM is running
 
 * Parameters
-|-----------------+------------------------------------+-----------------------------------------------|
-| Parameter       | VM 102                             | VM 103                                        |
-|-----------------+------------------------------------+-----------------------------------------------|
-| Name / hostname | Capstone-Workstation / capstone-ws | Capstone-EdgeSim / capstone-edgesim           |
-| Base install    | Ubuntu Server (standard)           | Ubuntu Server (minimized)                     |
-| CPU             | host, 12 cores, affinity 0-11      | custom-edge-goldmont, 4 cores, affinity 16-19 |
-| RAM             | 32768 MB, balloon 0                | 8192 MB, balloon 0                            |
-| Disk            | 200 GB (TBD)                       | 64 GB                                         |
-| net0 (VLAN 86)  | DHCP                               | DHCP                                          |
-| net1 (VLAN 85)  | 192.168.85.20/24, no gateway       | 192.168.85.30/24, no gateway                  |
-| Passthrough     | eGPU (after install)               | Hailo-8 01:00.0 (after install)               |
-| Username        | max                                | max                                           |
-| SSH key (Mac)   | id_ed25519_capstone_ws             | id_ed25519_capstone_edgesim                   |
-| SSH alias       | ws                                 | edgesim                                       |
-|-----------------+------------------------------------+-----------------------------------------------|
+|-----------------+---------------------------------------+-----------------------------------------------|
+| Parameter       | VM 102                                | VM 103                                        |
+|-----------------+---------------------------------------+-----------------------------------------------|
+| Name / hostname | Capstone-Workstation / capstone-ws    | Capstone-EdgeSim / capstone-edgesim           |
+| Status          | BUILT 2026-10-29                      | BUILT 2026-10-27                              |
+| Base install    | Ubuntu Server 22.04.5 (standard)      | Ubuntu Server 22.04.5 (minimized)             |
+| CPU             | host, 16 cores, no affinity           | custom-edge-goldmont, 4 cores, affinity 16-19 |
+| RAM             | 49152 MB, balloon 0                   | 8192 MB, balloon 0                            |
+| Disk            | 200 GB                                | 64 GB                                         |
+| Kernel (held)   | 5.15.0-202-generic                    | 5.15.0-198-generic                            |
+| net0 (VLAN 86)  | DHCP → 192.168.86.102, BC:24:11:6A:C5:CF | DHCP → 192.168.86.101, BC:24:11:26:4A:FC   |
+| net1 (VLAN 85)  | 192.168.85.20/24, BC:24:11:3E:E7:54   | 192.168.85.30/24, BC:24:11:41:29:8D           |
+| Passthrough     | RTX 5070 Ti eGPU (Razer Core X V2)    | Hailo-8 01:00.0                               |
+| Role            | DFC, FP32 reference, corpus capture   | HailoRT benchmarking (UP Squared Pro proxy)   |
+| Username        | max                                   | max                                           |
+| SSH key (Mac)   | id_ed25519_capstone_ws                | id_ed25519_capstone_edgesim                   |
+| SSH alias       | ws                                    | edgesim                                       |
+|-----------------+---------------------------------------+-----------------------------------------------|
+VM 102 → VM 103 pipeline key: ~/.ssh/id_ed25519 on VM 102 ("vm102-to-vm103-pipeline"), alias edgesim.
 
 * Prerequisites
-- [ ] SG-5100 rules 2 + 4 on CAPSTONE_EGRESS ENABLED (installer needs internet).
-- [ ] VLAN 85/86 path up: cisco gi14, vmbr1 (bridge vlan show dev enp90s0 → 85, 86).
-- [ ] CPU model exists (VM 103 only):
+- [X] SG-5100 rules 2 + 4 on CAPSTONE_EGRESS ENABLED (installer needs internet).
+- [X] VLAN 85/86 path up: cisco gi14, vmbr1 (bridge vlan show dev enp90s0 → 85, 86).
+- [X] CPU model exists (VM 103 only):
 #+begin_src bash
 pvesh get /nodes/prod-node1/capabilities/qemu/cpu --output-format text | grep -i edge
 #+end_src
-- [ ] ISO on host. Download on Mac Studio, verify, copy:
+- [X] ISO on host. Download on Mac Studio, verify, copy:
 #+begin_src bash
 # Mac Studio
 shasum -a 256 ubuntu-22.04.5-live-server-amd64.iso
@@ -134,7 +142,7 @@ sockets: 1
 tags: capstone
 vmgenid: 0700ec94-4d51-4ed1-a4ed-1750f9ef8842
 #+end_src
-Post-install: ide2 ejected → ide2: none,media=cdrom
+Post-install: ide2 ejected → ide2: none,media=cdrom. Later: hostpci0 0000:01:00.0,pcie=1 (Hailo-8).
 
 *** qm showcmd 103 (CPU line)
 #+begin_src bash
@@ -144,20 +152,21 @@ qm showcmd 103 --pretty | grep -- '-cpu'
 Westmere base + sha-ni, no avx → matches Goldmont ISA ceiling. "enforce" = VM refuses to
 start if host can't provide a requested flag.
 
-** VM 102 Capstone-Workstation (PLANNED — not yet run)
+** VM 102 Capstone-Workstation (created 2026-10-29)
+Rebuild command (final spec). As run: created with 12 cores pinned 0-11 and 32 GB, then
+=qm set 102 --cores 16 --delete affinity= and RAM raised to 48 GB (one VM at a time → no pinning).
 #+begin_src bash
 qm create 102 \
   --name Capstone-Workstation \
-  --description "Capstone workstation (DFC, camera capture, eGPU). See proxmox_setup.org" \
+  --description "Capstone workstation (DFC, FP32 reference, camera capture, eGPU). See proxmox_setup.org" \
   --tags capstone \
   --ostype l26 \
   --machine q35 \
   --bios ovmf \
   --efidisk0 local-zfs:1,efitype=4m,pre-enrolled-keys=0 \
   --cpu host \
-  --sockets 1 --cores 12 \
-  --affinity 0-11 \
-  --memory 32768 --balloon 0 \
+  --sockets 1 --cores 16 \
+  --memory 49152 --balloon 0 \
   --scsihw virtio-scsi-single \
   --scsi0 local-zfs:200,iothread=1,discard=on,ssd=1 \
   --net0 virtio,bridge=vmbr1,tag=86 \
@@ -167,6 +176,8 @@ qm create 102 \
   --agent enabled=1 \
   --onboot 0
 #+end_src
+Recorded MACs: net0 BC:24:11:6A:C5:CF (VLAN 86, enp6s18), net1 BC:24:11:3E:E7:54 (VLAN 85, enp6s19).
+Later: hostpci0 = eGPU (address depends on TB port — see egpu.org).
 
 ** Why these options
 | Option                   | Reason                                                               |
@@ -174,7 +185,8 @@ qm create 102 \
 | pre-enrolled-keys=0      | Secure Boot off — Hailo PCIe driver + NVIDIA driver are DKMS modules |
 | net0 = 86, net1 = 85     | Installer finds DHCP + internet on first NIC                         |
 | balloon 0                | Host never reclaims RAM mid-run                                      |
-| affinity                 | 102 on P-cores 0-11; 103 on E-cores 16-19; 12-15 left for host/ZFS   |
+| affinity (103 only)      | 103 on E-cores 16-19 to mimic the edge board; 12-15 left for host/ZFS |
+| no affinity (102)        | One VM at a time → 102 may use all P- and E-cores                    |
 | No passthrough at create | Isolate install problems from passthrough problems                   |
 | No cpulimit/throttle     | 103 throttles calibrated later against real board                    |
 | onboot 0                 | Lab VMs don't autostart; VM 101 stays independent                    |
@@ -192,7 +204,7 @@ Install via GUI console (VM → Console).
 |-----------------+------------------------------------------------------------+---------------------------------------------|
 | Base            | Ubuntu Server                                              | Ubuntu Server (minimized)                   |
 | Network enp6s18 | DHCPv4 → 192.168.86.1xx (expected)                         | same                                        |
-| Network enp6s19 | Edit IPv4 → Manual .20/24, gateway BLANK, DNS BLANK        | same, .30 — NOTE: may not persist, see Step 4 |
+| Network enp6s19 | Edit IPv4 → Manual .20/24, gateway BLANK, DNS BLANK        | same, .30 — does NOT persist, see Step 4    |
 | Bonds           | none                                                       | none                                        |
 | Proxy           | blank                                                      | blank                                       |
 | Mirror          | default — check must PASS                                  | same                                        |
@@ -212,6 +224,7 @@ Why no LVM: plain ext4 matches eMMC edge target; avoids 22.04 guided-LVM half-di
 ZFS snapshots on host replace LVM snapshots.
 Why gateway/DNS blank on VLAN 85: exactly one default route (via 192.168.86.1).
 Hostname: type with hyphen and verify on the summary — VM 103 came out as "capstoneedgesim".
+Manual VLAN 85 IPv4 from the installer did not persist on EITHER VM → always do Step 4 netplan.
 
 * Step 3 — Eject ISO (Proxmox host)
 End of install may show "FAILED failed unmounting /cdrom" — harmless.
@@ -239,9 +252,8 @@ hostname; grep -n edgesim /etc/hosts
 Prompt updates on next login.
 
 ** Netplan: take network away from cloud-init, add VLAN 85
-Installer config is /etc/netplan/50-cloud-init.yaml (enp6s18 DHCP only, cloud-init managed —
-manual VLAN 85 setting from installer did NOT persist on VM 103).
-Minimized has no editor yet — use tee.
+Installer config is /etc/netplan/50-cloud-init.yaml (enp6s18 DHCP only, cloud-init managed).
+Minimized has no editor yet — use tee. Use .20 on VM 102, .30 on VM 103.
 #+begin_src bash
 echo 'network: {config: disabled}' | sudo tee /etc/cloud/cloud.cfg.d/99-disable-network-config.cfg
 
@@ -256,7 +268,7 @@ EOF
 sudo chmod 600 /etc/netplan/60-vlan85.yaml
 sudo netplan try        # Enter to accept; "ovsdb-server not running" warning is harmless
 #+end_src
-Verify: enp6s19 UP 192.168.85.30/24; still ONE default route.
+Verify: enp6s19 UP on its VLAN 85 address; still ONE default route.
 
 * Step 5 — Base Packages & Service Trim
 #+begin_src bash
@@ -266,7 +278,7 @@ sudo apt install -y qemu-guest-agent iputils-ping curl nano vim
 sudo systemctl start qemu-guest-agent
 systemctl is-active qemu-guest-agent   # active
 #+end_src
-Verify from Proxmox host (agent takes ~30 s after boot — "not running" right after qm start is normal):
+Verify from Proxmox host (agent takes ~30 s on VM 103, ~60 s on VM 102 after boot):
 #+begin_src bash
 qm agent <ID> ping && echo agent OK
 #+end_src
@@ -305,7 +317,9 @@ ssh-copy-id -i ~/.ssh/id_ed25519_capstone_edgesim.pub \
   -o PubkeyAuthentication=no -o PreferredAuthentications=password \
   max@192.168.85.30
 #+end_src
-(-o flags needed: without them the agent offers every key → "Too many authentication failures".)
+- -o flags needed: without them the agent offers every key → "Too many authentication failures".
+- ALWAYS pass -i: on VM 102, ssh-copy-id without -i installed the agent's
+  "Proxmox i9 Production Server" key. Removed from authorized_keys.
 
 ** ~/.ssh/config (place ABOVE any "Host *"; Host patterns match the name TYPED)
 #+begin_src conf
@@ -328,7 +342,7 @@ Verify without connecting:
 #+begin_src bash
 ssh -G edgesim | grep -E '^(user|hostname|identityfile|identitiesonly) '
 #+end_src
-Expect user max, hostname .30, identitiesonly yes, ONLY the capstone identityfile.
+Expect user max, correct hostname, identitiesonly yes, ONLY the capstone identityfile.
 (2026-10-27: removed global "IdentityFile ~/.ssh/id_rsa" from "Host *" — it was offered to every host.)
 
 ** Disable password SSH (drop-in, NOT main sshd_config)
@@ -354,23 +368,30 @@ curl -sI https://archive.ubuntu.com | head -1      # internet via 86
 ping -c1 -W2 192.168.20.1  || echo "isolation OK"  # must FAIL
 ping -c1 -W2 192.168.70.10 || echo "isolation OK"  # Proxmox host — must FAIL
 #+end_src
-- [X] avx count correct (VM 103: 0)
-- [X] Both cameras reachable (VM 103: ~0.35–0.47 ms steady; Mac Studio ~4.3 ms via MoCA)
-- [ ] Internet with toggle ON — not recorded yet
-- [ ] Private networks unreachable — not recorded yet
-- [X] SSH key login; password refused
-- [X] qm agent ping OK
+| Check                        | VM 102 (2026-10-29)                          | VM 103 (2026-10-27)          |
+|------------------------------+----------------------------------------------+------------------------------|
+| avx count                    | [X] 16                                       | [X] 0                        |
+| Cameras reachable            | [X] ~0.6 ms                                  | [X] ~0.34–0.47 ms, 0% loss   |
+| Internet (toggle ON)         | [X] HTTP 200                                 | [ ] not recorded             |
+| Private networks unreachable | [X] 20.1, 70.1, 70.10, 10.6 → 100% loss      | [ ] not recorded             |
+|                              | [ ] 60.10 retest with NAS ON                 |                              |
+| SSH key login; password refused | [X]                                       | [X]                          |
+| qm agent ping                | [X] (~60 s after boot)                       | [X]                          |
+| chrony                       | [X] ^* 86.1, ~0.3 µs first offset            | [X] ~6 µs                    |
+Reference: Mac Studio reaches cameras at ~4–9 ms via MoCA.
 
 * Step 8 — Baseline Snapshot (Proxmox host)
 #+begin_src bash
-qm snapshot <ID> base-os --description "Ubuntu 22.04 minimized, updated, SSH keys, VLAN 85/86 netplan, services trimmed. Pre-Hailo."
+qm snapshot <ID> base-os --description "Ubuntu 22.04, updated, SSH keys, VLAN 85/86 netplan. Pre-passthrough."
 qm listsnapshot <ID>
 #+end_src
 Rollback: qm rollback <ID> base-os
+- VM 103 chain: base-os → base-os-ntp → hailo-passthrough → hailort-4.24
+- VM 102 chain: post-install → base-os → pre-egpu → egpu-attached (see egpu.org)
 
-* Step 9 — Passthrough (next)
-- VM 103: qm set 103 --hostpci0 0000:01:00.0,pcie=1 → HailoRT 4.24.0 + hailort-pcie-driver 4.24.0
-- VM 102: eGPU — power on, re-verify IOMMU, then hostpci; NVIDIA 555+, CUDA 12.5.1, cuDNN 9.10
+* Step 9 — Passthrough
+- [X] VM 103: qm set 103 --hostpci0 0000:01:00.0,pcie=1 → HailoRT 4.24.0 + hailort-pcie-driver 4.24.0
+- [X] VM 102: RTX 5070 Ti eGPU passed through, stable under load → procedure + history in egpu.org
 - Versions: Pinned Software Versions in proxmox_setup.org
 
 * Troubleshooting
@@ -385,66 +406,58 @@ Rollback: qm rollback <ID> base-os
 | "FAILED failed unmounting /cdrom"                | Harmless — eject ISO, Enter or qm reset                                         |
 | netplan "ovsdb-server.service is not running"    | Harmless — OVS probe. If netplan try exits, use netplan apply                   |
 | ping / nano not found (minimized)                | Step 5 apt install line not run                                                 |
-| qm agent: "QEMU guest agent is not running"      | Right after boot: wait ~30 s. Persistent: qemu-guest-agent not installed/started |
+| qm agent: "QEMU guest agent is not running"      | Right after boot: wait 30–60 s. Persistent: qemu-guest-agent not installed/started |
 | ssh-copy-id: "Too many authentication failures"  | -o PubkeyAuthentication=no -o PreferredAuthentications=password, or IdentitiesOnly |
+| Unexpected key in authorized_keys                | ssh-copy-id run without -i copies agent keys — always pass -i                   |
 | ssh alias ignores User/IdentitiesOnly            | Host pattern must list the alias typed (Host capstone-* edgesim ws)             |
 | Password SSH still accepted after sshd_config edit | 50-cloud-init.conf wins — use sshd_config.d/10-no-password.conf               |
+| Isolation ping "succeeds" instantly              | Check -W units (Linux: seconds; macOS: ms)                                      |
 | VM won't start (VM 103)                          | CPU model: cat /etc/pve/virtual-guest/cpu-models.conf (reported-model Westmere) |
 | Hailo/NVIDIA module won't load later             | Secure Boot: efidisk0 must show pre-enrolled-keys=0                             |
+| PBS storage errors on host                       | NAS off → pvesm set proxmox-backup --disable 1 (re-enable with --disable 0)     |
 
 * Build Log
-
 |------------+------+------------------------------------------------------------------------------------------------+--------------|
 |       Date |   VM | Step                                                                                           | Result       |
 |------------+------+------------------------------------------------------------------------------------------------+--------------|
 | 2026-10-27 |  103 | qm create; MACs recorded                                                                       | OK           |
 | 2026-10-27 |  103 | showcmd: Westmere,enforce,+sha-ni — no avx                                                     | OK           |
 | 2026-10-27 |  103 | Installer: enp6s18 DHCP 192.168.86.101; mirror check passed                                    | OK           |
-| 2026-10-27 |  103 | Install end: "failed unmounting /cdrom" — harmless                                             | OK           |
-| 2026-10-27 |  103 | ISO ejected (ide2 none)                                                                        | OK           |
-| 2026-10-27 |  103 | First boot: kernel 5.15.0-198-generic, avx=0                                                   | OK           |
+| 2026-10-27 |  103 | ISO ejected; first boot 5.15.0-198-generic, avx=0                                              | OK           |
 | 2026-10-27 |  103 | Hostname capstoneedgesim → capstone-edgesim (+ /etc/hosts)                                     | OK           |
 | 2026-10-27 |  103 | cloud-init network disabled; VLAN 85 via 60-vlan85.yaml (.30/24)                               | OK           |
-| 2026-10-27 |  103 | full-upgrade; base packages + vim; qemu-guest-agent; qm agent ping                             | OK           |
+| 2026-10-27 |  103 | full-upgrade; base packages; qemu-guest-agent; qm agent ping                                   | OK           |
 | 2026-10-27 |  103 | Disabled unattended-upgrades, apt-daily timers, motd-news, multipathd                          | OK           |
-| 2026-10-27 |  103 | packagekit mask                                                                                | CONFIRM      |
-| 2026-10-27 |  103 | SSH key id_ed25519_capstone_edgesim; ~/.ssh/config edgesim alias                               | OK           |
-| 2026-10-27 |  103 | Mac ~/.ssh/config: removed global id_rsa from Host *                                           | OK           |
-| 2026-10-27 |  103 | Password SSH disabled (10-no-password.conf); refusal verified                                  | OK           |
+| 2026-10-27 |  103 | SSH key + alias; Mac global id_rsa removed; password SSH disabled                              | OK           |
 | 2026-10-27 |  103 | Cameras: .101 ~0.36–0.47 ms, .102 ~0.34–0.42 ms, 0% loss                                       | OK           |
 | 2026-10-27 |  103 | Internet (curl) + isolation tests                                                              | NOT RECORDED |
-| 2026-10-27 |  103 | Snapshot base-os                                                                               | OK           |
-| 2026-10-27 | host | Clock fixed: chrony → SG-5100 192.168.70.1, synced                                             | OK           |
-| 2026-10-27 | host | pvesm set proxmox-backup --disable 1 (NAS off; re-enable for backups)                          | OK           |
-| 2026-10-27 |  103 | timesyncd offset +69.6 ms → −33.4 ms (converging)                                              | recheck      |
-| 2026-10-27 |  103 | timesyncd ±30–70 ms → replaced with chrony to 192.168.86.1; +67 µs first sample                | OK           |
-| 2026-10-27 |  103 | chrony synced: ^* 192.168.86.1, stratum 4, system time ~6 µs                                   | OK           |
-| 2026-10-27 |  103 | Removed leftover timesyncd drop-in                                                             | OK           |
-| 2026-10-27 |  103 | Snapshot base-os-ntp                                                                           | —            |
-| 2026-10-27 |  103 | PBS backup 2026-10-27T08:42:05Z (pre-Hailo, snapshot mode)                                     | OK           |
-| 2026-10-27 | host | Stage 2: qm start 103 with Hailo reset disabled, eGPU OFF — host stable, VM started            | OK           |
-| 2026-10-27 | host | Confound: eGPU also off. FLR is likely, not proven. Isolation test optional (risk: host reset) | NOTE         |
-| 2026-10-27 |  103 | Snapshot hailo-passthrough                                                                     | —            |
-| 2026-10-27 |  103 | build-essential, dkms, linux-headers-5.15.0-198-generic                                        | —            |
-| 2026-10-27 |  103 | Kernel held (apt-mark hold) for Hailo DKMS + benchmark stability                               | —            |
-| 2026-10-27 |  103 | dkms 2.8.7 + build-essential + linux-headers-5.15.0-198-generic                                | OK           |
-| 2026-10-27 |  103 | Kernel held: linux-image/headers-5.15.0-198-generic + generic metapackages                     | OK           |
-| 2026-10-27 |  103 | hailort 4.24.0 + hailort-pcie-driver 4.24.0 installed (ii), dpkg --audit clean                 | OK           |
-| 2026-10-27 |  103 | Deps pulled: gstreamer1.0-plugins-base, libgstreamer-plugins-base1.0-0                         | OK           |
-| 2026-10-27 |  103 | hailort.service disabled                                                                       | OK           |
-| 2026-10-27 |  103 | packagekit + packagekit-tools + software-properties-common purged                              | OK           |
-| 2026-10-27 |  103 | Snapshot hailort-4.24                                                                          | —            |
-| 2026-10-27 |  103 | dkms status: hailo_pci/4.24.0 installed for 5.15.0-198-generic                                 | OK           |
-| 2026-10-27 |  103 | /dev/hailo0 present; FW hailo8_fw.bin loaded in 106 ms                                         | OK           |
-| 2026-10-27 |  103 | hailortcli identify: FW 4.24.0, HAILO8, HM218B1C2LA, SN HLLWMB0214600100                       | OK           |
-| 2026-10-27 |  103 | hailort.service disabled; packagekit purged                                                    | —            |
-| 2026-10-27 |  103 | Snapshot hailort-4                                                                             | —            |
+| 2026-10-27 | host | Clock fixed: chrony → SG-5100 192.168.70.1; PBS storage disabled (NAS off)                     | OK           |
+| 2026-10-27 |  103 | timesyncd ±30–70 ms → chrony to 192.168.86.1; ~6 µs synced                                     | OK           |
+| 2026-10-27 |  103 | PBS backup 2026-10-27T08:42:05Z (pre-Hailo)                                                    | OK           |
+| 2026-10-27 | host | qm start 103 with Hailo reset disabled (udev 90-hailo8-noreset) — host stable                  | OK           |
+| 2026-10-27 |  103 | dkms + build-essential + headers; kernel 5.15.0-198 held                                       | OK           |
+| 2026-10-27 |  103 | hailort 4.24.0 + hailort-pcie-driver 4.24.0; dkms hailo_pci installed                          | OK           |
+| 2026-10-27 |  103 | /dev/hailo0; FW loaded 106 ms; identify HAILO8 HM218B1C2LA SN HLLWMB0214600100                 | OK           |
+| 2026-10-27 |  103 | hailort.service disabled; packagekit purged; snapshot hailort-4.24                             | OK           |
+| 2026-10-29 |  102 | qm create (12c pinned, 32 GB, 200 GB) → set 16c no affinity, 48 GB                             | OK           |
+| 2026-10-29 |  102 | Installer: enp6s18 DHCP .86.102; manual .20 did not persist; hostname capstone-ws              | OK           |
+| 2026-10-29 |  102 | First boot 5.15.0-202-generic; cloud-init network off; 60-vlan85.yaml (.20/24)                 | OK           |
+| 2026-10-29 |  102 | SSH: stray agent key removed; ws key via -i; password SSH disabled                             | FIXED        |
+| 2026-10-29 |  102 | full-upgrade; guest agent; chrony → 86.1; snapshots post-install, base-os                      | OK           |
+| 2026-10-29 |  102 | Verification: avx 16, HTTP 200, isolation 100% loss, cameras ~0.6 ms                           | OK           |
+| 2026-10-29 |  102 | 4070 Ti SUPER passthrough attempts 1–6 — unstable (egpu.org)                                   | FAIL         |
+| 2026-11-01 |  102 | Attempt 7 on 4070 Ti SUPER failed → card faulty; replaced with RTX 5070 Ti                     | DECIDED      |
+| 2026-11-01 |  102 | RTX 5070 Ti passed through; bandwidth + 10 min load tests passed                               | OK           |
+| 2026-11-01 |  102 | Hailo DFC 3.34.0 (uv, Py 3.10) CPU-only; MobileNetV2 → .hef                                    | OK           |
+| 2026-11-01 | both | /etc/hosts .20/.30; VM 102 → VM 103 Ed25519 pipeline key; hailortcli benchmark 1,739 FPS       | OK           |
 |------------+------+------------------------------------------------------------------------------------------------+--------------|
 
 * Test Models
-
+See [[file:hailo_dfc_workstation_bringup.org]] (MobileNetV2 smoke test). YOLOv8-pose sweep: TBD.
 
 * Open Items
+- VM 103 Step 7 internet + isolation results still unrecorded.
+- VM 102: retest 192.168.60.10 isolation with NAS ON.
 - prod-node1 has no DNS/internet (VLAN 70 by design) → cannot apt update / patch Proxmox.
   Decide: scoped update path (temporary rule) or scheduled patch window.
 - Capstone VM time when air-gapped: VMs lose NTP and drift independently. Option: SG-5100
@@ -452,3 +465,4 @@ Rollback: qm rollback <ID> base-os
   share one local clock during air-gapped runs.
 - PBS: works when TrueNAS is on (verified 2026-10-27, 17.4 TB total). Keep storage disabled
   while NAS is off: pvesm set proxmox-backup --disable 1 / --disable 0 to re-enable.
+- VM 102 has no PBS backup yet — take one once eGPU state is final.

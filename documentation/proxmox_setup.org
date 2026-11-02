@@ -1,20 +1,27 @@
-#+TITLE: Capstone Lab — Proxmox Setup (prod-node1)A
+#+TITLE: Capstone Lab — Proxmox Setup (prod-node1)
 #+AUTHOR: Edgar Huamantla
 #+DATE: <2026-10-27 Tue>
 
 Scope: capstone experiment only. Network facts (VLANs, ports, firewall rules) live in
 [[file:topology.org]], [[file:inventory.org]], [[file:firewall.org]] — linked, not repeated.
-Camera bring-up: [[file:oak-poe-dual_setup.org]].
+Camera bring-up: [[file:oak-poe-dual_setup.org]]. VM build steps:
+[[file:proxmox_setup_edge-workstation_vms.org]]. eGPU: [[file:egpu.org]].
+DFC pipeline: [[file:hailo_dfc_workstation_bringup.org]].
+Last updated: <2026-11-01 Sun>
 
 * Purpose & Design
 Two VMs on prod-node1, split to avoid dependency conflicts:
-- VM 102 Capstone-Workstation — unthrottled. DFC compile, camera capture, eGPU.
+- VM 102 Capstone-Workstation — unthrottled. DFC compile, PyTorch FP32 reference,
+  corpus capture from both OAK-D cameras, RTX 5070 Ti eGPU.
 - VM 103 Capstone-EdgeSim — constrained to mimic the UP Squared Pro. Hailo-8.
-VMs are defined by qm commands in this file so they can be rebuilt and replicated.
+VMs are defined by qm commands so they can be rebuilt and replicated.
 
 Constraints:
+- ONE VM AT A TIME: 101, 102, 103 never run concurrently.
 - VM 101 (ATX-Production, tax) stays OFF during capstone work and stays on VLAN 70.
 - Capstone VMs never get a VLAN 70 NIC.
+- Mac Studio does analysis + live preview; it is not the capture host (MoCA-limited,
+  see oak-poe-dual_setup.org).
 
 * Edge Target
 AAEON UP Squared Pro, P/N UPN-APLP4F-A10-0864 (unboxed: no)
@@ -24,12 +31,14 @@ AAEON UP Squared Pro, P/N UPN-APLP4F-A10-0864 (unboxed: no)
 - M.2 2280 M-key (PCIe Gen2), 2x GbE
 
 * Host Baseline (capstone-relevant)
-- i9-13900H, 20 threads
-  - P-cores: CPU 0–11 (2 threads/core, 5.2–5.4 GHz) → VM 102
+- Minisforum MS-01, i9-13900H, 14C / 20T
+  - P-cores: CPU 0–11 (2 threads/core, 5.2–5.4 GHz) → VM 102 (no pinning; one VM at a time)
   - E-cores: CPU 12–19 (1 thread/core, 4.1 GHz) → 12–15 host/ZFS, 16–19 VM 103
 - 62 GiB RAM, no swap, no hugepages
 - PVE 9.1.1, kernel 6.17.2-1-pve
 - IOMMU active by default
+- Secure Boot ENABLED on host → kernel lockdown blocks raw setpci writes
+- AER firmware-first: fatal PCIe errors can silently reset the host
 
 * Network Attachment
 Both VMs attach to vmbr1 (enp90s0 → cisco-1st-floor gi14, VLANs 85/86 only).
@@ -37,17 +46,19 @@ Both VMs attach to vmbr1 (enp90s0 → cisco-1st-floor gi14, VLANs 85/86 only).
 - VLAN 86 CAPSTONE_EGRESS: DHCP, internet only, air-gap toggle on SG-5100
 Details: topology.org (VLAN 85/86, gi14), firewall.org (VLAN 86 rules + toggle).
 
-VLAN 85 address plan:
+Measured camera RTT: VM 103 ~0.4 ms, VM 102 ~0.6 ms (local on cisco-1st-floor);
+Mac Studio ~4–9 ms via MoCA, ~390 Mbps aggregate ceiling.
 
+VLAN 85 address plan:
 |----------------+---------------------------------------------------|
 |             IP | Host                                              |
 |----------------+---------------------------------------------------|
 |   192.168.85.1 | RESERVED — cameras' flashed gateway; never assign |
 |  192.168.85.10 | Mac Studio                                        |
-|  192.168.85.20 | VM 102                                            |
+|  192.168.85.20 | VM 102 (capture host)                             |
 |  192.168.85.30 | VM 103                                            |
-| 192.168.85.101 | OAK-D S1                                          |
-| 192.168.85.102 | OAK-D S2                                          |
+| 192.168.85.101 | OAK-D S1 (Front)                                  |
+| 192.168.85.102 | OAK-D S2 (Side)                                   |
 |----------------+---------------------------------------------------|
 
 * CPU Model: edge-goldmont (VM 103)
@@ -66,36 +77,42 @@ cpu-model: edge-goldmont
   the VM has that the board lacks. Also: `grep -c avx /proc/cpuinfo` in VM 103 must be 0.
 
 * Accelerators
-
 ** Hailo-8 M.2 (→ VM 103)
 - Module: HM218B1C2LA — Hailo-8, NGFF M.2 Key B+M (fits M-key sockets), 2242/2260/2280
   break-off lengths — keep at 2280. TDP 8.65 W, operating 0–70 °C.
 - 01:00.0 [1e60:2864], IOMMU group 14, no host driver bound
 - Link: Gen3 x2 = module maximum (datasheet: PCIe Gen3 x2). LnkCap x4 is the chip, not the module.
-- Serial: HLLWMB0214600100, P/N HM218B1C2LA ("HAILO-8 AI ACCELERATOR M.2 B+M KEY MODULE")
+- Serial: HLLWMB0214600100, P/N HM218B1C2LA
 - VM 103: hailort 4.24.0, hailort-pcie-driver 4.24.0 (DKMS hailo_pci for 5.15.0-198-generic)
 - FW 4.24.0 loaded by guest driver on every module load (~106 ms) → host reset not required.
 - /dev/hailo0 is 0666 by default (driver udev rule). Fine for lab; restrict on the real board.
-- hailort.service disabled (multi-process sharing not needed on edge sim).  
+- hailort.service disabled (multi-process sharing not needed on edge sim).
+- First benchmark (MobileNetV2 smoke test): ~1,739 FPS, 2.13 ms, ~2.46 W — see DFC runbook.
 
-** RTX 4070 Ti SUPER eGPU (→ VM 102)
-- TB4, currently off. TB root ports IOMMU groups 4/5; TB devices authorized; bolt not installed.
-- Re-verify PCI address + IOMMU group when powered on, before writing hostpci.
+** RTX 5070 Ti eGPU (→ VM 102)
+- Razer Core X V2 over Thunderbolt/USB4; passed through to VM 102 via vfio-pci.
+- Status: STABLE — bandwidth tests + 10 min sustained load passed (details: egpu.org).
+- Role: PyTorch FP32 reference + YOLOv8-pose work in the =torch-cuda= env (CUDA 12.8+).
+- NOT used by DFC: DFC 3.34's TF 2.18 / CUDA 12.5.1 cannot target Blackwell (sm_120)
+  → DFC runs CPU-only (=CUDA_VISIBLE_DEVICES=-1=). See Open Items (optimization levels).
+- History: ZOTAC RTX 4070 Ti SUPER failed 6/7 inits with physical-layer PCIe errors;
+  5070 Ti in the same enclosure/path is stable → original card was defective.
+- Re-verify PCI address + IOMMU group after any replug (they renumber by TB port).
 
 * VM Specs
 |                | VM 102 Capstone-Workstation | VM 103 Capstone-EdgeSim         |
 |----------------+-----------------------------+---------------------------------|
-| vCPU           | 12, affinity 0–11           | 4, affinity 16–19, cpulimit TBD |
+| vCPU           | 16, host, no affinity       | 4, affinity 16–19, cpulimit TBD |
 | CPU type       | host                        | custom-edge-goldmont            |
-| RAM            | 32 GB fixed, balloon 0      | 8 GB fixed, balloon 0           |
-| Disk           | TBD, no limits              | 64 GB, eMMC-class throttle TBD  |
-| Passthrough    | eGPU                        | Hailo-8 01:00.0                 |
+| RAM            | 48 GB fixed, balloon 0      | 8 GB fixed, balloon 0           |
+| Disk           | 200 GB local-zfs, no limits | 64 GB, eMMC-class throttle TBD  |
+| Passthrough    | RTX 5070 Ti (eGPU)          | Hailo-8 01:00.0                 |
 | Network        | vmbr1 tag 85 + tag 86       | vmbr1 tag 85 + tag 86           |
 | Machine / BIOS | q35 / OVMF                  | q35 / OVMF                      |
-| Guest OS       | Ubuntu 22.04 LTS            | Ubuntu 22.04 LTS                |
+| Guest OS       | Ubuntu 22.04.5 LTS          | Ubuntu 22.04.5 LTS (minimized)  |
+| Kernel (held)  | 5.15.0-202-generic          | 5.15.0-198-generic              |
 
 * Fidelity Gaps (VM 103 vs. real board)
-
 |---------------+-----------------------------------+-------------------------------------------------------------------------|
 | Dimension     | Status                            | Mitigation / validation                                                 |
 |---------------+-----------------------------------+-------------------------------------------------------------------------|
@@ -106,54 +123,65 @@ cpu-model: edge-goldmont
 | RAM bandwidth | Not reproducible (DDR5 vs LPDDR4) | Document only                                                           |
 | Storage       | Open — NVMe ≠ eMMC                | Calibrate I/O throttles against board fio                               |
 | Host↔NPU PCIe | Open — Gen3 x2 vs Gen2 x2 (~2x)   | hailortcli benchmark VM vs. board; setpci Gen2 cap only if FPS diverges |
-| Thermals      | Not reproducible                  | Document only                                                           |
+| Thermals      | Not reproducible                  | Hailo-8 TDP 8.65 W — check UP Squared Pro M.2 cooling; throttling is board-only |
 |---------------+-----------------------------------+-------------------------------------------------------------------------|
-
-Add a thermals note: “Hailo-8 TDP 8.65 W — check UP Squared Pro M.2 cooling; throttling is board-only.”
 
 * Pinned Software Versions
 Rule: DFC, HailoRT and Model Zoo come from ONE release set. A .hef compiled with DFC X
 expects the HailoRT version that DFC X lists. Same set on VM 102, VM 103, and the board.
 
-|-------------------------+---------------+------------------------+-----------------------------------------------------------------|
-| Component               |       Version | Host                   | Notes                                                           |
-|-------------------------+---------------+------------------------+-----------------------------------------------------------------|
-| Dataflow Compiler (DFC) |        3.34.0 | VM 102                 | Only Hailo-8 option in Developer Zone; Hailo-8 stays on DFC 3.x |
-| HailoRT                 |        4.24.0 | VM 103, UP Squared Pro | Paired with DFC 3.34.0 per changelog                            |
-| hailort-pcie-driver     |        4.24.0 | VM 103, UP Squared Pro | DKMS module → Secure Boot off                                   |
-| Hailo Model Zoo         |           TBD | VM 102                 | Pick release listing DFC 3.34 / HailoRT 4.24                    |
-| Ubuntu                  |         22.04 | all                    | Python 3.10 default matches DFC wheel                           |
-| Python                  |          3.10 | all                    |                                                                 |
-| NVIDIA driver           |          555+ | VM 102 (eGPU)          | Changelog 3.32.0 raised from 525+                               |
-| CUDA / cuDNN            | 12.5.1 / 9.10 | VM 102 (eGPU)          | Exact versions required by DFC's TF 2.18                        |
-|-------------------------+---------------+------------------------+-----------------------------------------------------------------|
+|-------------------------+-----------------+------------------------+---------------------------------------------------------------|
+| Component               |         Version | Host                   | Notes                                                         |
+|-------------------------+-----------------+------------------------+---------------------------------------------------------------|
+| Dataflow Compiler (DFC) |          3.34.0 | VM 102 (=hailo-dfc=)   | Py 3.10 venv via uv; CPU-only (Blackwell unsupported)         |
+| HailoRT                 |          4.24.0 | VM 103, UP Squared Pro | Paired with DFC 3.34.0 per changelog                          |
+| hailort-pcie-driver     |          4.24.0 | VM 103, UP Squared Pro | DKMS module → Secure Boot off in guest                        |
+| Hailo Model Zoo         |             TBD | VM 102                 | Pick release listing DFC 3.34 / HailoRT 4.24                  |
+| Ubuntu                  |         22.04.5 | all                    |                                                               |
+| Python                  | 3.10 / 3.11     | VM 102                 | 3.10 =hailo-dfc=; 3.11 =torch-cuda=                           |
+| NVIDIA driver           |   (confirm)     | VM 102 (eGPU)          | Open kernel module required for Blackwell                     |
+| CUDA                    | 12.8+ (confirm) | VM 102 =torch-cuda=    | DFC's TF 2.18 wants 12.5.1 / cuDNN 9.10 — not usable on 5070 Ti |
+| depthai                 |          3.11.0 | Mac Studio; VM 102 TBD | Same version on capture host and analysis host                |
+|-------------------------+-----------------+------------------------+---------------------------------------------------------------|
 
-
-DFC minimums: 16 GB RAM (32+ recommended) → VM 102 32 GB.
-DFC does not need the Hailo device — compile on VM 102, run on VM 103.
-
+DFC minimums: 16 GB RAM (32+ recommended) → VM 102 has 48 GB.
+DFC does not need the Hailo device — compile on VM 102, run on VM 103 (scp + ssh edgesim).
 
 * Remaining Steps
 - [X] Host baseline inventory
-- [X] Network attachment (vmbr1, VLAN 85/86) — see topology.org change log 2026-10-26/27
+- [X] Network attachment (vmbr1, VLAN 85/86)
 - [X] Edge CPU model defined and parsing
 - [X] Hailo link check
-- [ ] Create VM 103 (qm create — record command here)
-- [ ] Create VM 102 (qm create — record command here)
-- [ ] Install Ubuntu; first apt run = VLAN 86 egress test
-- [ ] VM 103: HailoRT + PCIe driver; verify device visible, avx count = 0
-- [ ] VM 102: Hailo DFC; camera reachability on VLAN 85
-- [ ] eGPU: power on, re-verify IOMMU, add hostpci to VM 102
+- [X] Create VM 103 (command in proxmox_setup_edge-workstation_vms.org)
+- [X] Create VM 102 (16 cores, 48 GB, 200 GB)
+- [X] Install Ubuntu on both; VLAN 86 egress working
+- [X] VM 103: HailoRT + PCIe driver; /dev/hailo0, avx = 0
+- [X] VM 102: Hailo DFC (CPU-only); cameras reachable on VLAN 85
+- [X] eGPU on VM 102 — RTX 5070 Ti stable under load
+- [X] DFC smoke test end to end (MobileNetV2 → .hef → hailortcli on VM 103)
+- [ ] *CRITICAL:* verify DFC optimization levels 1–4 run CPU-only (else dept GPU lab / cloud Ampere)
+- [ ] VM 102 as capture host: depthai 3.11.0 + capstone_tools; dual stream at full config
 - [ ] SG-5100: static DHCP mappings for VM NICs on VLAN 86 (.2–.99)
 - [ ] Unbox UP Squared Pro: lspci link, cpuinfo diff, CPU + fio + hailortcli benchmarks
 - [ ] Calibrate VM 103 cpulimit + disk throttles from board numbers
 - [ ] Decide on 2nd Hailo-8 (same chip, not 8L — .hef is chip-specific)
 
 * Open Items
-- PBS backups failing (192.168.60.10:8007 timeout) → new VMs have no backup until fixed.
-  Tracked in topology.org.
+- DFC optimization level without a supported GPU (proposal risk #1): confirm whether explicit
+  levels 1–4 execute on CPU or are silently reduced to 0. Mitigation per proposal: department
+  GPU lab or short cloud Ampere rental for the optimize step only; .hef is portable.
+- PBS backups unavailable while NAS is off (pvesm set proxmox-backup --disable 1).
+  VM 102 has ZFS snapshots only.
+- prod-node1 has no DNS/internet (VLAN 70 by design) → needs a scoped update path.
+- VM 103 Step 7 internet/isolation results still unrecorded.
+- Air-gapped time: allow UDP 123 to SG-5100 on CAPSTONE_EGRESS so both VMs share one clock.
 
 * Change Log
 - 2026-10-26: Two-VM design decided; UP Squared Pro (N4200) chosen as edge target.
 - 2026-10-27: Custom CPU model edge-goldmont created (Westmere + sha-ni).
-- 2026-10-27: Hailo-8 link measured: Gen3 x2.
+- 2026-10-27: Hailo-8 link measured: Gen3 x2. VM 103 built; HailoRT 4.24.0 working.
+- 2026-10-29: VM 102 built (16c / 48 GB / 200 GB). 4070 Ti SUPER passthrough unstable.
+- 2026-11-01: 4070 Ti SUPER confirmed faulty; RTX 5070 Ti installed in Razer, passed through,
+  stable under bandwidth + 10 min load tests.
+- 2026-11-01: DFC 3.34.0 CPU-only on VM 102; MobileNetV2 smoke test → 1,739 FPS on VM 103.
+- 2026-11-01: VM 102 designated capture host (Mac Studio path MoCA-limited).
