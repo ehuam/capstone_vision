@@ -1,0 +1,393 @@
+#+TITLE: Quantization and Compression Trade-offs for Real-Time 3D Human Pose Estimation on Embedded AI Accelerators
+#+SUBTITLE: A Dance Movement Case Study --- Capstone Proposal (CSC 300 / CSC 303)
+#+AUTHOR: Edgar Huamantla @@latex:\\[4pt]{\small Advisor: Tzer (Jordan) Hung Low}@@
+#+DATE: Revised 3 November 2026
+#+LANGUAGE: en
+#+OPTIONS: toc:nil num:t H:3 ^:{} broken-links:mark
+#+STARTUP: overview
+#+PROPERTY: header-args:dot :eval yes :exports results :cache yes :mkdirp yes
+
+#+LATEX_CLASS: article
+#+LATEX_CLASS_OPTIONS: [11pt,letterpaper]
+#+LATEX_HEADER: \usepackage[margin=1in]{geometry}
+#+LATEX_HEADER: \usepackage{booktabs,tabularx,siunitx,graphicx}
+#+LATEX_HEADER: \hypersetup{hidelinks}
+#+LATEX_HEADER: \usepackage{lmodern}
+#+LATEX_HEADER: \usepackage{microtype}
+#+LATEX_HEADER: \sisetup{detect-all}
+
+#+BIBLIOGRAPHY: refs.bib
+#+CITE_EXPORT: biblatex apa
+
+#+PROPERTY: header-args:dot :eval yes :exports results :cache yes
+# Figures are Graphviz sources rendered to vector PDF at export time.
+# Emacs: (org-babel-do-load-languages 'org-babel-load-languages '((dot . t)))
+
+#+begin_abstract
+This capstone investigates how much accuracy is sacrificed, and how much throughput and
+energy efficiency is gained, when pretrained human pose estimation models are compressed
+for deployment on a constrained edge accelerator. Pretrained 2D pose networks are
+benchmarked at full precision on a workstation, compressed via post-training quantization
+and 4-bit weight compression using the Hailo Dataflow Compiler on an x86 compile host, and
+deployed to a low-power x86 edge board (AAEON UP Squared Pro, Intel Pentium N4200) fitted
+with a Hailo-8 M.2 AI Acceleration Module (26 TOPS INT8). Evaluation uses a purpose-recorded
+corpus of single-dancer Latin movement. To obtain 3D spatial tracking, 2D network keypoints
+are projected into aligned stereo-depth maps captured by dual OAK-D PoE cameras, yielding
+metric (x, y, z) joint coordinates. Results are reported as a three-platform comparison ---
+workstation FP32, edge CPU inference, and edge accelerator INT8 --- across throughput,
+latency, power draw, and joint-position fidelity measured as 3D millimeter deviation from
+the full-precision reference. Beyond per-frame accuracy cost, the project measures whether
+compression makes predictions temporally unstable, a failure mode standard evaluation does
+not capture.
+#+end_abstract
+
+* Introduction
+Real-time human pose estimation on continuous movement --- rather than static images --- is
+the specific condition under which a compressed model's weaknesses become visible:
+single-frame accuracy can look acceptable while frame-to-frame behavior degrades in ways
+static benchmarks do not surface. State-of-the-art pose estimation networks meet the
+per-frame accuracy requirement but assume server-class GPUs running 32-bit floating-point
+arithmetic (FP32); deploying them to cloud infrastructure introduces latency, bandwidth
+dependence, and privacy exposure when the subject is a person's body.
+
+Edge deployment removes those liabilities but imposes hard constraints. Fixed-function
+neural accelerators such as the Hailo-8 execute integer arithmetic exclusively and expose a
+limited compute fabric, so any model must first be converted from floating point into a
+quantized, hardware-scheduled binary. That conversion is lossy, and the magnitude of the
+loss is model-, layer-, and data-dependent.
+
+This project measures that loss. Rather than proposing a new architecture, it treats
+compression as the object of study: given a fixed edge platform and a fixed application
+domain, how does joint-localization fidelity degrade as quantization becomes more
+aggressive, and what throughput and energy return does each increment of degradation
+purchase? A secondary contribution is methodological. Standard quantization evaluation
+reports per-frame accuracy on static benchmarks and does not capture whether a compressed
+model's predictions become temporally unstable across frames --- the failure mode most
+damaging to movement-feedback applications. This project introduces frame-to-frame joint
+velocity variance as a stability metric and asks whether temporal degradation tracks or
+diverges from per-frame accuracy degradation.
+
+Latin solo-dance movement is chosen as the evaluation domain because rotational turns
+produce limb self-occlusion and rapid footwork produces motion blur --- conditions that
+stress a quantized model's weakest layers and make degradation visible rather than marginal.
+
+* Background and Scope
+Model compression is a standard technique for deploying deep networks to constrained
+hardware. Post-training quantization converts full-precision weights and activations to
+integer representations without retraining, trading accuracy for reduced memory and
+compute [cite:@jacob2018quantization]. More recent work has shown that compression methods
+perform better when they account for the target hardware directly rather than treating the
+accelerator as a black box [cite:@lechner2025hardware], suggesting that platform-specific
+behavior, not only the compression algorithm, shapes the accuracy/efficiency trade-off.
+Human pose estimation has separately moved toward efficient real-time architectures, with
+keypoint models such as the YOLO-pose family designed to run on modest hardware
+[cite:@maji2022yolopose; @jocher2023yolov8]. What remains comparatively unexamined is the
+intersection of these two trends: how a specific pose model's fidelity degrades when
+compressed for a specific fixed-function accelerator, under real, continuous movement
+rather than static benchmark images.
+
+The scope is deliberately bounded to that interaction. The project does not train new
+models, propose new architectures, or build a general dance-analysis application. It takes
+pretrained 2D pose networks as fixed inputs, compresses them through a controlled pipeline,
+deploys them to a single edge platform, and measures the outcome against a full-precision
+reference across a defined metric suite.
+
+Depth sensing supplies real metric coordinates: the 2D keypoint network locates each joint
+in the image plane, and the OAK-D's hardware stereo-depth map supplies the third dimension
+directly, so reported (x, y, z) coordinates are measured rather than inferred. The
+quantization loss under study lives entirely in the 2D localization step --- a keypoint
+displaced by compression can sample an incorrect depth surface, so localization error
+propagates into the z axis and can be amplified at depth discontinuities. Depth measurement
+itself is a sensor function unaffected by INT8 compression; this separation is stated
+explicitly so the fidelity results are interpreted correctly.
+
+** System Components
+#+ATTR_LATEX: :environment tabularx :width \textwidth :align l>{\raggedright\arraybackslash}X :booktabs t
+| Role                 | Hardware / software                                                                                                                                                                                      |
+|----------------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| Sensors              | Two Luxonis OAK-D PoE stereo-depth cameras (front and side, approximately orthogonal), powered and networked through a PoE switch on an isolated Layer-2 network; cameras run no pose inference |
+| Capture host         | Ubuntu 22.04 virtual machine on the lab hypervisor, one switch hop from the cameras; dedicated corpus storage                                                                                             |
+| FP32 reference       | Workstation PyTorch inference: Mac Studio (M1 Ultra) and/or the capture/compile VM with an NVIDIA RTX 5070 Ti; one platform is fixed for all reference predictions                                                |
+| Compile host         | Hailo Dataflow Compiler 3.34.0 on Ubuntu 22.04 x86 (see Risks: GPU requirement)                                                                                                                         |
+| Edge target          | AAEON UP Squared Pro (Intel Pentium N4200, 4C/4T, 8 GB LPDDR4, 64 GB eMMC) with a Hailo-8 M.2 module (HM218B1C2LA, Key B+M 2280, 26 TOPS INT8), HailoRT 4.24.0                                             |
+| Edge proxy           | Ubuntu 22.04 VM on a Minisforum MS-01 (Intel i9-13900H) with the Hailo-8 passed through via PCIe/IOMMU, constrained to the board's instruction set, core count and memory                                |
+| Lighting             | Two flicker-tested 305 W bi-color LED monolights through 90 cm softboxes with grids; incident lux meter for documenting each lighting condition                                                         |
+
+The edge proxy exists for development and reproducibility: the hypervisor allows the
+benchmarking environment to be snapshotted and restored identically between configurations.
+The proxy's virtual CPU is restricted to the N4200's instruction set (SSE4.2, AES-NI,
+SHA-NI; no AVX) so software that runs in the proxy cannot depend on capabilities the board
+lacks. Headline edge results are reported on the physical board; differences between proxy
+and board are documented (Section [[*Limitations]]).
+
+#+begin_src dot :file figures/pipeline.pdf
+digraph pipeline {
+  graph [rankdir=TB, fontname="Helvetica", fontsize=10, nodesep=0.35, ranksep=0.35];
+  node  [shape=box, style="rounded,filled", fillcolor="#F4F6F8", color="#4A5568",
+         fontname="Helvetica", fontsize=10, margin="0.15,0.07"];
+  edge  [color="#4A5568", fontname="Helvetica", fontsize=8, arrowsize=0.7];
+
+  capture  [label=<<B>Capture</B><BR/>2 &times; OAK-D PoE (front, side)<BR/>H.265 RGB + lossless stereo depth>];
+  corpus   [label=<<B>Corpus</B><BR/>calibration sessions | evaluation sessions<BR/>(disjoint)>, shape=folder];
+  ref      [label=<<B>Reference</B><BR/>PyTorch FP32<BR/>YOLOv8n/s/m-pose>];
+  compile  [label=<<B>Compile</B><BR/>Hailo Dataflow Compiler 3.34<BR/>PTQ &middot; opt. level 0&ndash;4 &middot; 4-bit ratio>];
+  cpu      [label=<<B>Edge CPU</B><BR/>OpenVINO (baseline)>];
+  npu      [label=<<B>Edge accelerator</B><BR/>Hailo-8 INT8 (.hef)>];
+  fusion   [label=<<B>Fusion</B><BR/>2D keypoints (x, y) + aligned depth (z)<BR/>&rarr; metric (x, y, z)>];
+  analysis [label=<<B>Analysis</B><BR/>FPS &middot; latency p50/p95 &middot; power &middot; mJ/frame<BR/>3D mm deviation &middot; agreement rate &middot; temporal jitter>];
+
+  capture -> corpus;
+  corpus -> ref     [label=" evaluation"];
+  corpus -> compile [label=" ~1,500 calib. frames"];
+  ref -> compile    [label=" ONNX"];
+  compile -> npu    [label=" .hef"];
+  ref -> cpu        [label=" ONNX / IR"];
+  {rank=same; cpu; npu;}
+  ref -> fusion; cpu -> fusion; npu -> fusion;
+  fusion -> analysis;
+}
+#+end_src
+
+#+NAME: fig:pipeline
+#+CAPTION: Experimental pipeline. The same recorded evaluation frames feed all three inference platforms; fidelity is measured against the FP32 reference.
+#+ATTR_LATEX: :width 0.62\linewidth :placement [htbp]
+#+RESULTS:
+[[file:figures/pipeline.pdf]]
+
+* Methodology
+** Phase 1 --- Corpus and Baseline
+Record a controlled movement corpus with the dual-camera rig: Bachata and Salsa On2 basic
+steps, bachata and salsa side basics, body rolls, and a Salsa Suzy Q, across defined
+lighting conditions and dancer orientations, in separate calibration and evaluation
+sessions. All footage features the investigator and dance instructors known to the
+investigator, each recorded with informed consent covering analytical use and inclusion in
+project demonstrations and presentations; human-subjects status is confirmed in writing
+with the department and IRB before any session involving someone other than the
+investigator. Subjects are identified in all data by code only.
+
+Approximately 1,500 frames from dedicated calibration sessions --- disjoint from the
+evaluation footage --- form the quantization calibration set, meeting the compiler's
+representative-sample guidance. Because 1,500 frames is under one minute at 30 fps, the set
+is sampled sparsely across many short takes spanning every move, lighting condition, and
+orientation rather than drawn from one continuous recording. Full-precision reference
+predictions are then established and the metric suite is fixed.
+
+*** Capture Protocol
+#+begin_src dot :file figures/capture.pdf
+digraph capture {
+  graph [rankdir=LR, fontname="Helvetica", fontsize=10, nodesep=0.3, ranksep=0.5];
+  node  [shape=box, style="rounded,filled", fillcolor="#F4F6F8", color="#4A5568",
+         fontname="Helvetica", fontsize=9, margin="0.12,0.06"];
+  edge  [color="#4A5568", fontname="Helvetica", fontsize=8, arrowsize=0.6];
+
+  s1  [label=<<B>OAK-D S1 (front)</B><BR/>192.168.85.101>];
+  s2  [label=<<B>OAK-D S2 (side)</B><BR/>192.168.85.102>];
+  sw  [label=<<B>PoE switch</B><BR/>Catalyst C1300<BR/>VLAN 85 (isolated L2)>];
+  hv  [label=<<B>Proxmox host</B><BR/>Minisforum MS-01<BR/>vmbr1 (VLAN 85/86)>];
+  vm  [label=<<B>Capture host VM</B><BR/>192.168.85.20<BR/>recorder &rarr; 800 GB corpus disk>];
+  mac [label=<<B>Mac Studio</B><BR/>analysis &amp; preview>, style="rounded,dashed"];
+
+  s1 -> sw [label=" PoE"];
+  s2 -> sw [label=" PoE"];
+  sw -> hv [label=" 1 GbE trunk"];
+  hv -> vm;
+  vm -> mac [label=" post-session copy", style=dashed];
+}
+#+end_src
+
+#+NAME: fig:capture
+#+CAPTION: Capture data path. Camera traffic stays on one switch; the analysis workstation receives recordings only after each session.
+#+ATTR_LATEX: :width \linewidth :placement [htbp]
+#+RESULTS:
+[[file:figures/capture.pdf]]
+
+Recording runs on a capture host one switch hop from the cameras (Figure [[fig:capture]]). Raw
+dual-camera capture at 1280\times720 with aligned depth requires roughly 880 Mbps and was
+measured to sustain only about 580 Mbps on the 1 GbE path, so color frames are encoded on
+the camera and depth is stored losslessly (Table [[tab:capture]]).
+
+#+NAME: tab:capture
+#+CAPTION: Fixed capture parameters for all corpus sessions.
+#+ATTR_LATEX: :environment tabularx :width \textwidth :align l>{\raggedright\arraybackslash}X :booktabs t
+| Parameter          | Setting                                                                                                                              |
+|--------------------+--------------------------------------------------------------------------------------------------------------------------------------|
+| Color              | 1280\times720 at 30 fps; H.265 encoded on-camera, variable bitrate (20 Mbps cap), keyframe every 30 frames, no B-frames               |
+| Depth              | 640\times400 stereo pair, aligned to the color camera, 640\times360 uint16 millimeters, stored raw with lossless zstd compression           |
+| Exposure           | Manual and locked per lighting preset; target \(\le\) 5--8 ms to limit motion blur; ISO, white balance and focus also locked          |
+| Orientation        | Cameras mounted in portrait; frames stored in native sensor orientation and rotated in software before inference                    |
+| Per-frame record   | Device sequence number, device timestamp, host-synchronized timestamp, encoded frame size and type                                     |
+| Per-session record | Factory calibration (intrinsics/extrinsics), capture parameters, software versions, clock-sync state, lighting preset and lux readings |
+| Usable data        | Begins at the later of the two cameras' first color keyframe; earlier frames are discarded                                             |
+| Storage            | Approximately 47 GB per hour for both cameras (measured, static scene)                                                                 |
+
+Lighting conditions are defined by measured illuminance at the dancer's position rather than
+by description. Each condition records fixture intensity, color temperature, modifier,
+fixture positions, and incident lux at chest height facing each camera, so every condition
+can be rebuilt. Lights are verified flicker-free at the capture exposure before use, since
+light modulation at a 5 ms exposure would appear as frame-to-frame brightness variation and
+contaminate the temporal-stability metric.
+
+** Phase 2 --- Compression Sweep (Bounded)
+A primary model, YOLOv8s-pose, is compiled across optimization levels {0, 1, 2, 3, 4} and
+4-bit compression ratios {0, 0.3, 0.6}, yielding fifteen configurations; level 0 without
+compression serves as the control. Two additional model scales (YOLOv8n-pose,
+YOLOv8m-pose) are compiled at two fixed settings each --- the level-0 control and the
+best-performing configuration from the primary sweep --- to test whether findings
+generalize across model capacity. All models use a fixed 640\times640 letterboxed input.
+
+#+NAME: tab:sweep
+#+CAPTION: Compilation plan (nineteen compilations).
+#+ATTR_LATEX: :booktabs t :align llr
+| Model        | Configurations                                   | Count |
+|--------------+--------------------------------------------------+-------|
+| YOLOv8s-pose | optimization level 0--4 \times 4-bit ratio {0, 0.3, 0.6} |    15 |
+| YOLOv8n-pose | level-0 control; best primary configuration      |     2 |
+| YOLOv8m-pose | level-0 control; best primary configuration      |     2 |
+|--------------+--------------------------------------------------+-------|
+| Total        |                                                  |    19 |
+
+The mapping of the proposed 4-bit ratios onto the compiler's compression controls is
+confirmed against the Dataflow Compiler documentation before the grid is fixed. RTMPose
+[cite:@jiang2023rtmpose] is considered as a second architecture if schedule permits;
+community reports indicate its ONNX export fails to compile to Hailo's =.hef= format due to
+unsupported operators, so its inclusion is contingent on resolving that gap early in
+Phase 1. Stock reference models are compiled first to surface unsupported operators before
+the sweep is committed.
+
+** Phase 3 --- Edge Benchmarking
+Each compiled variant is deployed and measured on the edge target for throughput, latency
+percentiles, memory footprint, and power, with OpenVINO CPU inference of the same model as
+the non-accelerated baseline. Power is reported as the delta between an idle baseline
+(board booted, model loaded, not inferring) and active inference, measured with a single
+inline meter used throughout. Chip-level power reported by the Hailo runtime is recorded
+separately and never mixed with board-level figures. Board-level rather than chip-level
+attribution of the headline numbers is noted as a limitation.
+
+** Phase 4 --- Fidelity Analysis
+Motion-capture ground truth --- position data from a marker-based (e.g., Vicon, OptiTrack)
+or IMU-based (e.g., Xsens) system that independently measures true joint locations --- is
+the standard reference used to score pose models via Mean Per Joint Position Error (MPJPE).
+This project has no access to such a system; the dual-camera stereo-depth rig provides
+metric (x, y, z) coordinates but no independently validated ground truth. Accuracy is
+therefore reported as deviation from the full-precision (FP32) reference rather than as
+absolute MPJPE. This isolates the effect of compression rather than absolute model
+accuracy; systematic error already present in the FP32 reference is not captured.
+
+Metrics:
+- mean and 95th-percentile per-joint 3D millimeter deviation from the FP32 reference;
+- reference-agreement rate (fraction of keypoints within a fixed threshold of the FP32
+  prediction);
+- person-detection rate;
+- frame-to-frame joint velocity variance (temporal stability), computed from device
+  timestamps and robust to dropped frames.
+
+Because stereo depth can suffer edge-bleed and occlusion-shadow artifacts at limb
+boundaries during movement, and because joint keypoints (wrist, elbow, ankle) typically sit
+near a limb's silhouette rather than its center, the reliability of depth alignment at
+limb-boundary keypoints is characterized early and reported as a hardware finding where
+relevant.
+
+Two controls guard the temporal-stability metric against capture artifacts. First, the
+fidelity of the stored color video is measured directly by recording raw and encoded frames
+simultaneously and computing PSNR and SSIM between them. Second, FP32 keypoint jitter is
+tested for a spectral peak at the encoder keyframe rate (1 Hz); any such peak reflects the
+codec, not quantization, and is reported and removed before comparing configurations.
+
+** Phase 5 (Stretch) --- Multi-View Fusion
+Extrinsic calibration of the two cameras and fusion of dual-view predictions into a single
+skeleton, quantifying occlusion recovery during rotational turns. All primary results stand
+on single-camera evaluation if this phase is not reached.
+
+** Success Criteria
+- *Minimum:* a validated FP32 \to INT8 comparison for one model on the Hailo-8 ---
+  throughput, latency, power, and fidelity --- against an OpenVINO CPU baseline.
+- *Target:* the full bounded compression sweep across three model scales with
+  temporal-stability analysis.
+- *Stretch:* dual-camera fusion with occlusion-recovery quantification.
+
+** Principal Risks and Mitigations
+*Compiler GPU requirement (primary).* The optimization stage of the Dataflow Compiler
+requires a supported NVIDIA GPU; without one it reduces to optimization level 0, defeating
+the compression study. The lab GPU (RTX 5070 Ti, Blackwell) is not supported by the
+compiler's CUDA stack, so the compiler currently runs CPU-only. Whether explicit levels 1--4
+complete on CPU is tested before the sweep is fixed. Mitigations, in order: an Ada-class
+GPU workstation reached through a small compile service, departmental GPU-lab access, or
+short-term rental of an Ampere-class cloud instance for the optimize step only. The
+compiled =.hef= binary is portable and deploys to the edge target regardless of where it
+was produced.
+
+*Accelerator link width.* The Hailo-8 module links at PCIe Gen3 x2 in the proxy
+environment but at Gen2 x2 on the edge board, roughly halving host-to-accelerator
+bandwidth. Throughput is benchmarked on both and the link is reported with every result.
+
+*CPU-baseline fairness.* CPU inference is sensitive to the instruction set and to
+virtualization. The proxy VM exposes exactly the board's instruction set and pins its vCPUs,
+and the OpenVINO baseline is confirmed on the physical board so the accelerator's apparent
+advantage is not inflated.
+
+*Unsupported operators.* Stock reference models are compiled first, before committing to
+the full sweep.
+
+*Capture quality (resolved in setup).* Network bandwidth for raw dual-camera capture and
+insufficient room light for short exposures were identified during rig validation and
+resolved by on-camera encoding and a dedicated, flicker-tested lighting kit
+(Section [[*Current Status]]).
+
+* Limitations
+- Accuracy is relative to an FP32 reference, not to motion-capture ground truth.
+- Power is board-level; chip-level figures are reported separately.
+- The two cameras are not hardware-synchronized; cross-view alignment relies on
+  host-synchronized timestamps at the millisecond level. Each camera's 2D-plus-depth pipeline
+  is self-contained, so this affects only the Phase 5 fusion stretch goal.
+- The proxy VM matches the edge board's instruction set, core count, and memory size but not
+  its clock and microarchitecture, memory bandwidth, storage (NVMe vs. eMMC), PCIe link
+  generation, or thermal behavior; headline edge results come from the physical board.
+- Stored color video is lossy (H.265); its fidelity relative to sensor output is measured
+  and reported.
+
+* Deliverables
+A written report containing the full benchmark matrix and analysis; a reproducible
+compilation and benchmarking toolchain, documented so the compression pipeline can be re-run
+from a pretrained model to a deployed =.hef=; the recorded evaluation corpus with its
+per-frame and per-session metadata; documented capture-rig and lab configuration sufficient
+to rebuild the environment; and a recorded video comparing full-precision and compressed
+keypoint output side by side, illustrating the fidelity and temporal-stability differences
+documented in the benchmark matrix. The pose models output joint locations only --- they do
+not classify or recognize which dance pattern is being performed, and no such capability is
+claimed.
+
+* Current Status
+:PROPERTIES:
+:CUSTOM_ID: current-status
+:END:
+As of 3 November 2026:
+
+#+ATTR_LATEX: :environment tabularx :width \textwidth :align l>{\raggedright\arraybackslash}X :booktabs t
+| Area             | Status                                                                                                                                                                                  |
+|------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| Lab environment  | Hypervisor, capture/compile VM and edge-proxy VM built and documented; isolated camera network operational                                                                             |
+| Accelerator      | Hailo-8 passed through to the edge proxy; end-to-end pipeline validated (MobileNetV2: compile \to =.hef= \to 1,739 FPS, 2.13 ms, chip-level 2.46 W)                                     |
+| Compiler         | DFC 3.34.0 installed (CPU-only); optimization levels above 0 not yet verified                                                                                                          |
+| Capture rig      | Both cameras on static addresses; recorder validated --- 5-minute dual-camera take, about 9,000 frames per stream, zero sequence gaps on all four streams, all color files decode cleanly |
+| Throughput       | Raw dual 720p + depth limited to about 580 Mbps on the 1 GbE path (single camera about 430 Mbps); on-camera encoding adopted                                                           |
+| Encoder          | Constant bitrate found to pad frames and starve keyframes; switched to variable bitrate                                                                                                |
+| Lighting         | Room light forced 30 ms exposures at maximum gain; two-light kit and lux meter ordered; flicker, stability and matching tests planned on arrival                                       |
+| Pending          | Edge board bring-up; compiler optimization-level test; lighting acceptance; motion-blur bracket with a moving subject; IRB/department confirmation                                      |
+
+#+PRINT_BIBLIOGRAPHY:
+
+* Revision Notes                                                   :noexport:
+Changes relative to the submitted .docx (correct later as needed):
+- MS-01 CPU corrected to i9-13900H (submitted text said i9-12900H).
+- Edge target changed from MS-01 to UP Squared Pro (N4200) with a constrained VM proxy on
+  the MS-01. TODO: confirm with advisor that this scope change is acceptable.
+- Compile host: GPU path rewritten (5070 Ti unsupported by DFC 3.34 → CPU-only; Ada laptop
+  via compile broker added as first mitigation).
+- FP32 reference platform: TODO decide Mac Studio (MPS) vs VM 102 (CUDA); use one for all.
+- Proposal said VM CPU "host-passthrough"; edge proxy now uses custom edge-goldmont model.
+- OpenVINO on N4200 (SSE4.2, no AVX): TODO verify the CPU plugin supports it.
+- Added capture protocol, codec controls, limitations, current status.
+- ASCII pipeline diagram replaced by Graphviz figures.
+- Bibliography: Maji 2022, Jocher 2023, Jiang 2023 added. TODO verify Lechner & Jantsch
+  2025 details (IEEE Access 13, 189358–189371) against the source.
+- Empty headings from the .docx removed.

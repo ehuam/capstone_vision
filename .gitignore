@@ -224,3 +224,36 @@ __marimo__/
 
 # project speciific
 corpus/ 
+
+# --- LaTeX / latexmk build artifacts ---
+*.aux
+*.log
+*.out
+*.toc
+*.lof
+*.lot
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+*.synctex(busy)
+*.nav
+*.snm
+*.vrb
+
+# --- biblatex / biber ---
+*.bbl
+*.bcf
+*.blg
+*.run.xml
+
+# --- Org export intermediates ---
+capstone_proposal.tex
+ltximg/
+_minted*/
+auto/
+
+# --- Emacs / macOS ---
+*~
+\#*\#
+.#*
+.DS_Store
