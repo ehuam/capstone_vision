@@ -21,22 +21,34 @@ from capstone_tools.config import (
 
 
 class DhcpBootstrapper:
-
   def __init__(
       self, interface: str = VLAN_INTERFACE, local_ip: str = LOCAL_IP
   ):
+    if not local_ip:
+      raise SystemExit(
+          f"[!] No VLAN 85 IP known for this host — set OAK_LOCAL_IP or add it to config._HOSTS."
+      )
     self.interface = interface
     self.local_ip = local_ip
     self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
 
-    # macOS / Darwin IP_BOUND_IF = 25 (forces broadcast packets strictly out vlan0)
+    # Force every packet (incl. 255.255.255.255 broadcasts) out the VLAN 85 interface.
+    # Fail hard if binding fails: an unbound socket follows the default route
+    # (VLAN 86 on the VMs, VLAN 20 on the Mac) and answers DHCP on the wrong segment.
     try:
-      if_idx = socket.if_nametoindex(self.interface)
-      self.sock.setsockopt(socket.IPPROTO_IP, 25, struct.pack("I", if_idx))
+      if sys.platform.startswith("linux"):
+        self.sock.setsockopt(
+            socket.SOL_SOCKET, socket.SO_BINDTODEVICE,
+            self.interface.encode() + b"\0",
+        )
+      else:  # macOS / Darwin: IP_BOUND_IF = 25
+        if_idx = socket.if_nametoindex(self.interface)
+        self.sock.setsockopt(socket.IPPROTO_IP, 25, struct.pack("I", if_idx))
     except Exception as e:
-      print(f"[!] Warning: Interface binding error ({self.interface}): {e}")
+      self.sock.close()
+      raise SystemExit(f"[!] Refusing to run: could not bind to {self.interface}: {e}")
 
     self.sock.bind(("0.0.0.0", 67))
 
