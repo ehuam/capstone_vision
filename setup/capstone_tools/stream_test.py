@@ -36,7 +36,7 @@ def _build_pipeline(p, dai, rgb_size, fps, depth):
   cam = p.create(dai.node.Camera).build(dai.CameraBoardSocket.CAM_A)
   rgb_q = cam.requestOutput(rgb_size, fps=fps).createOutputQueue(maxSize=64, blocking=False)
 
-  depth_q = stereo.depth.createOutputQueue(maxSize=64, blocking=False)
+  depth_q = None
   if depth:
     left = p.create(dai.node.Camera).build(dai.CameraBoardSocket.CAM_B)
     right = p.create(dai.node.Camera).build(dai.CameraBoardSocket.CAM_C)
@@ -46,7 +46,7 @@ def _build_pipeline(p, dai, rgb_size, fps, depth):
     stereo.setDepthAlign(dai.CameraBoardSocket.CAM_A)
     # Depth at half the RGB resolution; keypoint (x, y) scales by 0.5 to sample z
     stereo.setOutputSize(rgb_size[0] // 2, rgb_size[1] // 2)
-    depth_q = stereo.depth.createOutputQueue()
+    depth_q = stereo.depth.createOutputQueue(maxSize=64, blocking=False)
 
   return rgb_q, depth_q
 
