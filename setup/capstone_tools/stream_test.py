@@ -82,7 +82,7 @@ def run_stream(key: str, cam: CameraEndpoint, seconds: int, rgb_size, fps: int,
       while time.monotonic() - t0 < seconds and p.isRunning():
         f = rgb_q.get()
         seq = f.getSequenceNum()
-        ts = f.getTimestamp().total_seconds()  # device clock
+        ts = f.getTimestampDevice().total_seconds()  # device clock
         if first_seq is None:
           first_seq, first_ts = seq, ts
         last_seq, last_ts = seq, ts
