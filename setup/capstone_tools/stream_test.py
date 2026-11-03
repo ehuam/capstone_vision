@@ -34,9 +34,9 @@ class StreamResult:
 
 def _build_pipeline(p, dai, rgb_size, fps, depth):
   cam = p.create(dai.node.Camera).build(dai.CameraBoardSocket.CAM_A)
-  rgb_q = cam.requestOutput(rgb_size, fps=fps).createOutputQueue()
+  rgb_q = cam.requestOutput(rgb_size, fps=fps).createOutputQueue(maxSize=64, blocking=False)
 
-  depth_q = None
+  depth_q = stereo.depth.createOutputQueue(maxSize=64, blocking=False)
   if depth:
     left = p.create(dai.node.Camera).build(dai.CameraBoardSocket.CAM_B)
     right = p.create(dai.node.Camera).build(dai.CameraBoardSocket.CAM_C)
