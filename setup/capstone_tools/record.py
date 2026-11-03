@@ -32,6 +32,7 @@ def build_pipeline(p, a):
   enc = p.create(dai.node.VideoEncoder).build(
       rgb, frameRate=FPS, profile=dai.VideoEncoderProperties.Profile.H265_MAIN)
   enc.setBitrateKbps(a.kbps)
+  enc.setRateControlMode(dai.VideoEncoderProperties.RateControlMode.VBR)
   enc.setKeyframeFrequency(FPS)  # 1 s GOP
   enc.setNumBFrames(0)           # [3] decode order == capture order
 
@@ -150,7 +151,7 @@ def main():
       **vars(a), "cameras": keys, "utc_start": start.isoformat(),
       "mono_to_utc_offset_s": time.time() - time.monotonic(),    # [4]
       "rgb": {"size": RGB_SIZE, "fps": FPS, "codec": "H265_MAIN", "kbps": a.kbps,
-              "gop": FPS, "b_frames": 0},
+              "gop": FPS, "b_frames": 0, "rate_control": "VBR"},
       "depth": {"size": DEPTH_SIZE, "stereo_input": STEREO_SIZE, "align": "CAM_A",
                 "format": "uint16 mm, raw concatenated frames, zstd"},
       "depthai": dai.__version__,
