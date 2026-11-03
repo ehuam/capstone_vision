@@ -85,10 +85,16 @@ def run_camera(key, outdir, a, barrier, stop, summary):
         wr.writerow(["idx", "seq", "ts_host", "ts_dev", "bytes", "frame_type"])
         wd.writerow(["idx", "seq", "ts_host", "ts_dev"])
 
+        started = False 
         t0 = time.monotonic()
         while not stop.is_set() and p.isRunning() and time.monotonic() - t0 < a.seconds:        
           got = False
           for f in q_rgb.tryGetAll():
+            if not started:                               # [1] first frame must be an I-frame
+              if f.getFrameType() != dai.EncodedFrame.FrameType.I:
+                s["rgb_skipped_to_I"] += 1
+                continue
+              started = True
             b = f.getData()
             frgb.write(b)
             wr.writerow([len(rseq), f.getSequenceNum(), *ts(f), len(b), str(f.getFrameType())])
@@ -140,6 +146,7 @@ def main():
   version = Path(__file__).with_name("VERSION")
   manifest = {
       **vars(a), "cameras": keys, "utc_start": start.isoformat(),
+      "mono_to_utc_offset_s": time.time() - time.monotonic(),
       "rgb": {"size": RGB_SIZE, "fps": FPS, "codec": "H265_MAIN", "kbps": a.kbps},
       "depth": {"size": DEPTH_SIZE, "stereo_input": STEREO_SIZE, "align": "CAM_A",
                 "format": "uint16 mm, raw concatenated frames, zstd"},
@@ -152,6 +159,8 @@ def main():
   threads = [threading.Thread(target=run_camera, args=(k, outdir, a, barrier, stop, summary))
              for k in keys]
 
+  for t in threads:
+    t.start()
   try:
     for t in threads:
       t.join()
