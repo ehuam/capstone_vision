@@ -1,0 +1,193 @@
+#+TITLE: Pilot Recording Validation — Capture Host Readiness (VM 102)
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-11-03 Tue>
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+Intent, method, results and decisions from the first capture-host pilot. Setup steps:
+[[file:vm102_capture_host_setup.org]]. Camera bring-up: [[file:oak-poe-dual_setup.org]].
+
+* Intent
+Before any corpus session — and before involving instructors — establish that the capture
+host can record both cameras at the Phase 1 parameters with no data loss, and that the
+files it produces are complete, decodable and analyzable.
+
+** Questions this pilot answers
+1. Does removing the MoCA hop (Mac Studio → VM 102) let raw dual-camera 720p + depth through?
+2. If not, where is the limit — link, host, or camera?
+3. Does the on-camera-encoding recorder sustain both cameras with zero sequence gaps over
+   a session-length take?
+4. Are the files correct: frame counts match metadata, RGB decodes from frame 0, depth
+   is lossless and contains plausible distances?
+5. What is the real storage rate, and how many hours fit on the corpus disk?
+
+** Pass criteria
+| Criterion             | Threshold                                                         |
+|-----------------------+-------------------------------------------------------------------|
+| Frame rate            | ≥ 95% of 30 fps, measured on device clock                         |
+| Loss                  | 0 sequence gaps per stream after the startup second               |
+| RGB integrity         | =ffmpeg -v error ... -f null -= silent; first row is an I-frame   |
+| Count consistency     | decoded RGB frames = =rgb.csv= rows; depth frames = =depth.csv= rows |
+| Depth content         | high valid-pixel fraction; distances plausible for the room       |
+
+** Scope / what this pilot is NOT
+- Static scene, no dancer, room lighting, placeholder exposure/focus/WB.
+- Not a test of pose accuracy, motion blur, placement or depth quality on a moving subject.
+  Those belong to the venue pilot.
+
+* Setup Under Test
+| Item          | Value                                                                   |
+|---------------+-------------------------------------------------------------------------|
+| Host          | VM 102 =capstone-ws= (16 vCPU host, 48 GB, Ubuntu 22.04.5), eGPU detached |
+| Path          | OAK-D gi15/gi16 → cisco-1st-floor → gi14 (1 GbE) → prod-node1 vmbr1 → enp6s19 |
+| Software      | depthai 3.11.0, Python 3.11.18, capstone_tools (Linux port), record.py  |
+| Cameras       | S1 front .101 (BL 0.0.19), S2 side .102 (BL 0.0.28)                     |
+| RGB (recorder)| 1280x720 @ 30, H.265 Main 20 Mbps, GOP 30, 0 B-frames, on-camera encode |
+| Depth         | 640x400 mono pair → aligned to CAM_A, 640x360 uint16, raw + zstd        |
+| Storage       | /data, 800 GB ext4 zvol on local-zfs                                    |
+
+* Method
+Two test families, run in order:
+1. =cli.py stream= — raw (unencoded) throughput characterization, to compare with the Mac
+   baseline and attribute any loss.
+2. =record.py= — the actual recorder, increasing duration: 20 s single camera (T000),
+   60 s dual (T001), 300 s dual (T002).
+
+Loss attribution: interface / TCP counters on VM 102 (=enp6s19=, =nstat=), host
+(=tap102i1=, =enp90s0=) and switch (=show interfaces counters gi14=).
+
+* Results — Raw Throughput (=cli.py stream=)
+| # | Config                          | Window | S1 fps / drops | S2 fps / drops | Aggregate | Result   |
+|---+---------------------------------+--------+----------------+----------------+-----------+----------|
+| 1 | dual, 640x400 RGB, no depth     | 60 s   | 30.0 / 0       | 29.9 / 6       | 184 Mbps  | DEGRADED |
+| 2 | dual, 640x400 RGB, no depth     | 60 s   | 30.0 / 0       | 30.0 / 0       | 184 Mbps  | PASS     |
+| 3 | front, 1280x720 + depth 640x360 | 30 s   | 29.0 / 31      | —              | 427 Mbps  | MARGINAL |
+| 4 | dual, 1280x720 + depth 640x360  | 60 s   | 19.0 / 660     | 20.3 / 581     | 580 Mbps  | FAIL     |
+Runs 3–4 used the deepened host queues (maxSize=64).
+
+Counters:
+| Where                 | Run 2 before → after                    | Interpretation                         |
+|-----------------------+-----------------------------------------+----------------------------------------|
+| enp6s19 RX errors     | 0 → 0                                   | clean                                  |
+| enp6s19 RX dropped    | 51 → 52 (~225k packets)                 | non-delivered frames (multicast/unknown), not camera data |
+| TCP retransmits       | 290 → 292 (run 2); 292 → 473 (runs 3–4) | retransmits rise under raw full-config load |
+| tap102i1 (host)       | 0 errors, 0 dropped                     | bridge / virtio clean                  |
+| enp90s0 (host NIC)    | no non-zero drop/miss/err counters      | NIC clean                              |
+| cisco gi14            | 0 FCS, symbol, MAC Rx errors; 0 pause   | link clean (egress tail drops not shown by this view) |
+
+Comparison with Mac Studio (via MoCA), from oak-poe-dual_setup.org:
+| Path              | Dual 720p + depth aggregate | fps        |
+|-------------------+-----------------------------+------------|
+| Mac Studio (MoCA) | 390 Mbps                    | 12.5–14.0  |
+| VM 102 (gi14)     | 580 Mbps                    | 19.0–20.3  |
+
+** Interpretation
+- Run 1's 6 drops did not repeat in run 2, and all counters stayed flat → host-side stall
+  in the Python consumer (shallow default queue discarding oldest frames). Deepened queues
+  adopted in both stream_test.py and record.py.
+- MoCA lowered the ceiling (390 → 580 Mbps) but was not the only limit.
+- A single camera cannot quite sustain raw 720p + depth (~430 Mbps) with zero drops.
+- Dual raw is limited to ~580 Mbps on a 1 GbE link with no errors anywhere on the
+  host path, while TCP retransmits climb → the remaining suspects are switch egress
+  tail-drops (two senders bursting into one port) and the cameras' TCP throughput.
+  Exact attribution between the two is not observable with current counters.
+- Conclusion: raw dual 720p capture is camera/link-limited, not host-limited. On-camera
+  RGB encoding is required — this result is the justification for that design decision.
+
+* Results — Recorder (=record.py=)
+** T000 — single camera (front), 20 s requested (×2)
+| Metric                | Value                              |
+|-----------------------+------------------------------------|
+| Frames RGB / depth    | 939/939 and 940/940, 0 gaps        |
+| Actual span           | 31.3 s (duration bug, see below)   |
+| fps (device clock)    | 29.98                              |
+| RGB bitrate           | 20.0 Mbps (requested 20)           |
+| Frame types           | 31 I, 909 P → 1 s GOP as requested |
+| Sizes                 | rgb.h265 75 MB; depth.u16.zst 136 MB (~3.2× vs raw) |
+| Counts                | 940 RGB packets = 940 CSV rows = 940 depth frames |
+Defects found:
+- ffmpeg: =PPS id out of range: 0= (×30), =Could not find ref with POC 28=. First row was
+  seq 15, =FrameType.P=: the warm-up consumed seq 0, the I-frame carrying VPS/SPS/PPS, so
+  ~1 s of RGB was undecodable. → Fix: discard RGB until the first I-frame.
+- =--seconds 20= produced ~31 s (main slept =seconds + 20=). → Fix: per-camera timer from the barrier.
+- Added =setNumBFrames(0)= so decode order equals capture order (one CSV row per decoded frame).
+- Encoder warning "coherency check changed 2 additional parameter(s)": verified harmless —
+  bitrate and GOP measured as requested.
+
+** T001 — dual, 60 s (after fixes)
+| Camera | RGB frames | RGB gaps | skipped-to-I | Depth frames | Depth gaps | First RGB row     |
+|--------+------------+----------+--------------+--------------+------------+-------------------|
+| front  | 1794       | 0        | 14           | 1812         | 1          | seq 34, I-frame   |
+| side   | 1784       | 0        | 21           | 1806         | 0          | seq 60, I-frame   |
+- Both RGB files decode clean.
+- The single depth gap: idx 7, seq 22 → 24, Δt 0.0667 s — ~0.25 s after start, i.e. a
+  startup artifact, not a steady-state loss.
+- First RGB frames differ by ~0.35 s in =ts_host= across cameras — each waited for its own
+  next I-frame; not a synchronization fault.
+- (An earlier T001 attempt failed from a partial file copy and was deleted.)
+
+** T002 — dual, 300 s (session-length)
+| Camera | RGB frames | RGB gaps | skipped-to-I | Depth frames | Depth gaps | Mid-run gaps |
+|--------+------------+----------+--------------+--------------+------------+--------------|
+| front  | 8999       | 0        | 3            | 9003         | 0          | none         |
+| side   | 8990       | 0        | 15           | 9005         | 0          | none         |
+| Metric                     | Value                                           |
+|----------------------------+-------------------------------------------------|
+| RGB decode                 | clean, both cameras                             |
+| TCP retransmits            | 166 over 5 min (~0.5/s), recovered, no frame loss |
+| Size                       | front 2.0 GB, side 1.9 GB → 3.9 GB / 5 min      |
+| Depth content (front, f150)| 83% valid; median 2298 mm; p5 1334; p95 4129    |
+| Depth content (side)       | [ ] not yet checked                             |
+
+* Derived Figures
+| Quantity                   | Value                                        |
+|----------------------------+----------------------------------------------|
+| Recorder link load         | ~2 × (20 Mbps RGB + ~110 Mbps raw depth) ≈ 260 Mbps |
+| Per-camera storage         | RGB ~2.5 MB/s (~9 GB/hr); depth ~4.35 MB/s (~15.6 GB/hr) |
+| Session storage, both cams | ~47 GB/hr                                    |
+| /data capacity             | ~15 h static scene; plan ~12 h (moving subject compresses worse) |
+| Calibration set            | ~1,500 frames ≈ 50 s at 30 fps → sample sparsely across many short takes |
+
+* Conclusions
+1. VM 102 on gi14 is a valid capture host. The recorder sustained 5 min of dual-camera
+   capture at Phase 1 parameters with 0 gaps on all four streams.
+2. Raw dual 720p + depth is not achievable (~580 Mbps ceiling, camera/link-limited);
+   on-camera H.265 RGB + raw depth is required and works.
+3. Files are self-consistent: CSV rows match decoded frames, depth is bit-exact
+   recoverable, RGB decodes from row 0.
+4. Startup produces at most ~1 s of unusable data (I-frame wait, stereo settle).
+
+* Decisions
+| Decision                                                                        | Basis               |
+|---------------------------------------------------------------------------------+---------------------|
+| Capture host = VM 102; Mac Studio = analysis + preview only                     | Raw results, T002   |
+| Host queues ≥ 64 (stream test) / 120 (recorder), non-blocking                   | Run 1 vs run 2      |
+| *Startup trim rule:* usable data begins at the later of the two cameras' first RGB I-frame (=ts_host=); depth before that is discarded | T001 gap at idx 7, I-frame skip |
+| RGB ↔ depth paired by nearest =ts_dev=; velocity computed gap-aware from =ts_dev= | Separate sensor streams |
+| No bootloader flashing during the study                                         | S1 not network-updatable; avoid mid-study firmware change |
+| Sessions run air-gapped; =mono_to_utc_offset_s= recorded per session            | ts_host is CLOCK_MONOTONIC |
+
+* Limitations
+- Static scene only: depth compression ratio and validity will differ with a moving dancer.
+- Exposure / ISO / focus / WB are placeholders; motion blur not yet evaluated.
+- Cameras are not hardware-synchronized; cross-view alignment relies on host-synced
+  timestamps (few-ms level). Each camera's 2D + depth pipeline is self-contained.
+- TCP retransmits (~0.5/s) are present but recovered; root cause (switch egress vs
+  camera stack) not isolated.
+- Side-camera depth content not yet sanity-checked.
+
+* Next Pilot — Venue
+- Camera placement: dancer working area ~1.5–3 m from each camera (stereo error grows
+  ~quadratically with distance; overlap degrades below ~1 m).
+- Lock exposure (short enough to freeze a body roll), ISO, focus, WB per lighting condition.
+- Repeat T002-style 5 min take with a moving subject; re-measure storage rate and depth validity.
+- Gate: IRB / department confirmation in writing before any instructor session.
+
+* Data
+| Take | Path                                          | Status                  |
+|------+-----------------------------------------------+-------------------------|
+| T000 | /data/corpus/pilot/T000_test_20261103T050115Z | kept                    |
+| T000 | /data/corpus/pilot/T000_test_20261103T050310Z | kept (verification run) |
+| T001 | /data/corpus/pilot/T001_test_20261103T051742Z | kept                    |
+| T002 | /data/corpus/pilot/T002_test_20261103T052039Z | kept; [ ] copied to Mac |
+
