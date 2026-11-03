@@ -221,3 +221,6 @@ __marimo__/
 
 # macos
 .DS_STORE
+
+# project speciific
+corpus/ 
