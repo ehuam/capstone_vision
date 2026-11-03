@@ -32,6 +32,7 @@ def build_pipeline(p, a):
       rgb, frameRate=FPS, profile=dai.VideoEncoderProperties.Profile.H265_MAIN)
   enc.setBitrateKbps(a.kbps)
   enc.setKeyframeFrequency(FPS)  # 1 s GOP
+  enc.setNumBFrames(0)
 
   left = p.create(dai.node.Camera).build(dai.CameraBoardSocket.CAM_B)
   right = p.create(dai.node.Camera).build(dai.CameraBoardSocket.CAM_C)
@@ -84,7 +85,8 @@ def run_camera(key, outdir, a, barrier, stop, summary):
         wr.writerow(["idx", "seq", "ts_host", "ts_dev", "bytes", "frame_type"])
         wd.writerow(["idx", "seq", "ts_host", "ts_dev"])
 
-        while not stop.is_set() and p.isRunning():
+        t0 = time.monotonic()
+        while not stop.is_set() and p.isRunning() and time.monotonic() - t0 < a.seconds:        
           got = False
           for f in q_rgb.tryGetAll():
             b = f.getData()
@@ -149,15 +151,15 @@ def main():
   barrier, stop, summary = threading.Barrier(len(keys)), threading.Event(), {}
   threads = [threading.Thread(target=run_camera, args=(k, outdir, a, barrier, stop, summary))
              for k in keys]
-  for t in threads:
-    t.start()
+
   try:
-    time.sleep(a.seconds + 20)   # warm-up + barrier headroom
+    for t in threads:
+      t.join()
   except KeyboardInterrupt:
     print("\nStopping early...")
-  stop.set()
-  for t in threads:
-    t.join(timeout=30)
+    stop.set()
+    for t in threads:
+      t.join(timeout=30)  
 
   manifest["utc_end"] = dt.datetime.now(dt.timezone.utc).isoformat()
   manifest["summary"] = summary
