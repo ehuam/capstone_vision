@@ -4,6 +4,7 @@
 Per camera: H.265 RGB (on-device encode), lossless raw uint16 depth (zstd stream),
 per-frame CSVs (seq + host-synced + device timestamps), factory calibration JSON.
 Per session: manifest.json. Pair RGB<->depth offline by ts_dev.
+ts_host is host CLOCK_MONOTONIC; utc ~= ts_host + manifest.mono_to_utc_offset_s.
 """
 import argparse, csv, json, subprocess, threading, time, datetime as dt
 from pathlib import Path
@@ -32,7 +33,7 @@ def build_pipeline(p, a):
       rgb, frameRate=FPS, profile=dai.VideoEncoderProperties.Profile.H265_MAIN)
   enc.setBitrateKbps(a.kbps)
   enc.setKeyframeFrequency(FPS)  # 1 s GOP
-  enc.setNumBFrames(0)
+  enc.setNumBFrames(0)           # [3] decode order == capture order
 
   left = p.create(dai.node.Camera).build(dai.CameraBoardSocket.CAM_B)
   right = p.create(dai.node.Camera).build(dai.CameraBoardSocket.CAM_C)
@@ -60,7 +61,7 @@ def run_camera(key, outdir, a, barrier, stop, summary):
   cam = CAMERAS[key]
   d = outdir / key
   d.mkdir(parents=True)
-  s = summary[key] = {"ip": cam.target_ip, "error": None}
+  s = summary[key] = {"ip": cam.target_ip, "error": None, "rgb_skipped_to_I": 0}
   try:
     with dai.Pipeline(dai.Device(dai.DeviceInfo(cam.target_ip))) as p:
       dev = p.getDefaultDevice()
@@ -85,9 +86,10 @@ def run_camera(key, outdir, a, barrier, stop, summary):
         wr.writerow(["idx", "seq", "ts_host", "ts_dev", "bytes", "frame_type"])
         wd.writerow(["idx", "seq", "ts_host", "ts_dev"])
 
-        started = False 
-        t0 = time.monotonic()
-        while not stop.is_set() and p.isRunning() and time.monotonic() - t0 < a.seconds:        
+        started = False                                   # [1]
+        t0 = time.monotonic()                             # [2]
+        while (not stop.is_set() and p.isRunning()
+               and time.monotonic() - t0 < a.seconds):    # [2]
           got = False
           for f in q_rgb.tryGetAll():
             if not started:                               # [1] first frame must be an I-frame
@@ -146,8 +148,9 @@ def main():
   version = Path(__file__).with_name("VERSION")
   manifest = {
       **vars(a), "cameras": keys, "utc_start": start.isoformat(),
-      "mono_to_utc_offset_s": time.time() - time.monotonic(),
-      "rgb": {"size": RGB_SIZE, "fps": FPS, "codec": "H265_MAIN", "kbps": a.kbps},
+      "mono_to_utc_offset_s": time.time() - time.monotonic(),    # [4]
+      "rgb": {"size": RGB_SIZE, "fps": FPS, "codec": "H265_MAIN", "kbps": a.kbps,
+              "gop": FPS, "b_frames": 0},
       "depth": {"size": DEPTH_SIZE, "stereo_input": STEREO_SIZE, "align": "CAM_A",
                 "format": "uint16 mm, raw concatenated frames, zstd"},
       "depthai": dai.__version__,
@@ -158,17 +161,16 @@ def main():
   barrier, stop, summary = threading.Barrier(len(keys)), threading.Event(), {}
   threads = [threading.Thread(target=run_camera, args=(k, outdir, a, barrier, stop, summary))
              for k in keys]
-
   for t in threads:
     t.start()
-  try:
+  try:                                                         # [2] wait for cameras, not a timer
     for t in threads:
       t.join()
   except KeyboardInterrupt:
     print("\nStopping early...")
     stop.set()
     for t in threads:
-      t.join(timeout=30)  
+      t.join(timeout=30)
 
   manifest["utc_end"] = dt.datetime.now(dt.timezone.utc).isoformat()
   manifest["summary"] = summary
@@ -179,7 +181,7 @@ def main():
     if s.get("error"):
       print(f"  {k:<6} ERROR: {s['error']}")
     else:
-      print(f"  {k:<6} rgb {s['rgb_frames']} (gaps {s['rgb_gaps']})  "
+      print(f"  {k:<6} rgb {s['rgb_frames']} (gaps {s['rgb_gaps']}, skipped-to-I {s['rgb_skipped_to_I']})  "
             f"depth {s['depth_frames']} (gaps {s['depth_gaps']})")
 
 
