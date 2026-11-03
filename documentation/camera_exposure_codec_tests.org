@@ -1,0 +1,165 @@
+#+TITLE: Camera Exposure & Encoder Tests
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-11-03 Tue>
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+Tests run after recorder validation: playback, encoder rate control, auto-exposure probes,
+exposure bracket. Earlier tests: [[file:pilot_recording_validation.org]].
+Narrative: [[file:lighting_investigation_log.org]].
+
+* E1 Playback of Raw H.265 (T002, front)
+- IINA / VLC: failed to open raw Annex-B stream.
+- mpv works with explicit format + rate:
+  #+begin_src bash
+  mpv --demuxer-lavf-format=hevc --container-fps-override=30 rgb.h265
+  #+end_src
+  Warnings: "No video PTS! … Using 30 FPS" (expected — no container timing);
+  "Skipping invalid undecodable NALU: 1" (once, at start).
+- Integrity check on the Mac:
+  #+begin_src bash
+  ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 rgb.h265
+  tail -n +2 rgb.csv | wc -l
+  sed -n '2p' rgb.csv
+  #+end_src
+  Result: 8999 = 8999; first row =0,30,5096.394484,7.184098,83468,FrameType.I=.
+  → No frames lost; the NALU warning is cosmetic.
+- Viewing copy (lossless remux; corpus original kept):
+  #+begin_src bash
+  ffmpeg -framerate 30 -i rgb.h265 -c copy -tag:v hvc1 rgb_preview.mp4
+  #+end_src
+- Upright preview for portrait mounting (re-encode, viewing only):
+  #+begin_src bash
+  ffmpeg -framerate 30 -i rgb.h265 -vf transpose=1 -c:v libx264 -crf 18 preview_upright.mp4
+  #+end_src
+
+* E2 Encoder Rate Control: CBR → VBR
+** Measurement script
+#+begin_src bash
+python3 -c "
+import csv, statistics as s
+r=list(csv.DictReader(open('rgb.csv')))
+t=[float(x['ts_dev']) for x in r]; tot=sum(int(x['bytes']) for x in r)
+print(f'avg {tot*8/(t[-1]-t[0])/1e6:.1f} Mbps')
+for ft in ('FrameType.I','FrameType.P'):
+  b=[int(x['bytes']) for x in r if x['frame_type']==ft]
+  print(ft, len(b), 'mean', round(s.mean(b)), 'min', min(b), 'max', max(b))
+"
+#+end_src
+
+** Results
+| Take | Mode | Camera | Avg Mbps | I n / mean (min–max) B   | P n / mean (min–max) B     | I/P  |
+|------+------+--------+----------+--------------------------+----------------------------+------|
+| T002 | CBR  | front  | 20.0     | 300 / 83,487 (77,502–89,433) | 8,699 / 83,340 (77,375–89,306) | 1.00 |
+| T003 | VBR  | front  | 2.8      | 60 / 15,620 (15,377–15,975)  | 1,724 / 11,568 (11,043–12,267) | 1.35 |
+| T003 | VBR  | side   | 6.4      | 60 / 35,639 (35,025–36,236)  | 1,740 / 26,304 (25,569–27,489) | 1.35 |
+
+** Interpretation
+- CBR pinned every frame to the 83,333 B budget (20 Mbps / 30 fps): static P-frames padded,
+  I-frames starved → potential 1 Hz quality pulse.
+- VBR removed padding; bitrate now follows content. Encoder warning changed from
+  "2 additional parameter(s)" to "1", consistent with rate control no longer being overridden.
+- T003 was recorded nearly black (E3), so its low bitrate and low I/P ratio are not
+  representative. Re-measure under real lighting.
+- T003 integrity: front rgb 1784 (skip-to-I 15) / depth 1799; side rgb 1800 (skip 0) /
+  depth 1800; 0 gaps.
+
+** Changes (record.py)
+- =enc.setRateControlMode(dai.VideoEncoderProperties.RateControlMode.VBR)=
+- manifest =rgb.rate_control: "VBR"=
+
+** Follow-ups
+- [ ] Codec fidelity: record raw NV12 + H.265 simultaneously (single camera, ~10 s),
+      compute per-frame PSNR/SSIM by seq, compare I vs P frames.
+- [ ] Analysis control: test FP32 keypoint jitter for a 1 Hz (GOP-rate) spectral peak.
+
+* E3 Locked Placeholder Exposure (T003)
+- Settings: 2,000 µs, ISO 800, WB 4500 K, focus 130 (record.py defaults).
+- Result: near-black frames; lamp the only visible feature; blue cast (WB mismatch).
+- Depth unaffected (mono cameras still on auto exposure).
+
+* E4 Auto-Exposure Probes (=ae_probe.py=, run from Mac Studio)
+** Script
+#+begin_src python
+import sys, time, depthai as dai
+ip = sys.argv[1] if len(sys.argv) > 1 else "192.168.85.101"
+W, H = 1280, 720
+with dai.Pipeline(dai.Device(dai.DeviceInfo(ip))) as p:
+    cam = p.create(dai.node.Camera).build(dai.CameraBoardSocket.CAM_A)
+    q = cam.requestOutput((W, H), dai.ImgFrame.Type.NV12, fps=30).createOutputQueue(maxSize=8, blocking=False)
+    p.start()
+    t0 = time.time()
+    while time.time() - t0 < 8:
+        f = q.get()
+        if f.getSequenceNum() % 15 == 0:
+            luma = f.getData()[: W * H].mean()
+            print(f"seq {f.getSequenceNum():4d}  exp {f.getExposureTime().total_seconds()*1e6:6.0f} us  "
+                  f"iso {f.getSensitivity():4d}  wb {f.getColorTemperature()} K  lens {f.getLensPosition()}  luma {luma:5.1f}")
+#+end_src
+
+** Settled values (last lines)
+| Probe | Condition                         | Cam   | Exp (µs) | ISO  | WB (K) | Lens | Luma  |
+|-------+-----------------------------------+-------+----------+------+--------+------+-------|
+| 1     | original aim, bulb in view        | front | 30008    | 1599 | 5500   | 117  | 94.2  |
+| 1     |                                   | side  | 29996    | 881  | 5500   | 128  | 130.3 |
+| 2     | bulb off / blocked                | front | 30008    | 1599 | 4650   | 119  | 107.6 |
+| 2     |                                   | side  | 29996    | 849  | 5500   | 117  | 134.3 |
+| 3     | shoulder height, aimed down       | front | 30008    | 1599 | 4650   | 118  | 83.6  |
+| 3     |                                   | side  | 29996    | 918  | 5500   | 116  | 126.3 |
+
+** Interpretation
+- Both cameras at the exposure ceiling (~1 frame); front at maximum gain → light-limited.
+- No iris on OAK-D; a bright source would *shorten* AE exposure → bulb not the cause.
+- Light per unit gain, side/front: 2.5×, 2.3×, 2.6× → consistent; attributed to scene
+  reflectance (confirmed in E5).
+- Required light increase for 5 ms @ ≤ ISO 1600: ~8× front, ~3× side.
+
+* E5 Exposure Bracket (T004A/B/C)
+** Settings
+| Run   | Exposure | ISO  | WB   | Focus | Seconds | Orientation |
+|-------+----------+------+------+-------+---------+-------------|
+| T004A | 30 ms    | 1600 | 5000 | 117   | 15      | portrait    |
+| T004B | 10 ms    | 1600 | 5000 | 117   | 15      | portrait    |
+| T004C | 5 ms     | 1600 | 5000 | 117   | 15      | portrait    |
+WB / focus = compromise between probe values (4650/5500 K; lens 116–119).
+
+** Frame extraction (Mac)
+#+begin_src bash
+for r in T004A T004B T004C; do
+  d=$(ls -d ~/capstone-corpus/pilot/${r}_*)
+  for c in front side; do
+    ffmpeg -v error -framerate 30 -i $d/$c/rgb.h265 -vf "select=eq(n\,200)" -vframes 1 ~/Desktop/${r}_${c}_f200.png
+  done
+done
+#+end_src
+
+** Observations (6 frames reviewed)
+| Run | Front (dark couch, curtains)           | Side (pink wall, white tile)     |
+|-----+----------------------------------------+----------------------------------|
+| A   | well exposed                           | well exposed                     |
+| B   | dark but readable                      | good                             |
+| C   | near-black; only white cloth / floor   | dim, grainy, readable            |
+- Brightness scales ≈ 1 : 1/3 : 1/6 as predicted.
+- Front/side difference = scene reflectance, not hardware.
+- Noise reduction + low VBR bitrate → "painted" fine texture (couch quilting, boxes).
+- No moving subject in frame → motion blur not evaluated.
+
+** Blur estimate (hand at 2 m/s, ~2.5 m, ~370 px/m)
+| Exposure | Blur        |
+|----------+-------------|
+| 30 ms    | ~6 cm, ~22 px |
+| 10 ms    | ~2 cm, ~7 px  |
+| 5 ms     | ~1 cm, ~4 px  |
+
+** Orientation
+Frames come out with floor on the right → rotate 90° clockwise for upright view.
+Corpus stored in native sensor orientation; rotate before YOLO letterbox, map keypoints
+back before depth sampling. Manifest value to use: =portrait_cw=.
+
+* Next Tests (after lights arrive and pass acceptance)
+- [ ] E4 repeat with lights on (expect AE well below 30 ms).
+- [ ] E5 repeat with dancer moving at 5 / 8 ms; extract mid-motion frames.
+- [ ] Lock final RGB exposure / ISO / WB / focus per lighting preset.
+- [ ] Probe and lock mono (stereo) exposure; add record.py flags.
+- [ ] Re-measure VBR bitrate and storage rate with moving subject.
+- [ ] Codec fidelity (E2 follow-up).

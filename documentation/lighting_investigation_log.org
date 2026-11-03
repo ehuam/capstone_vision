@@ -1,0 +1,98 @@
+#+TITLE: Lighting Investigation & Procurement Log
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-11-03 Tue>
+#+STARTUP: overview
+
+Narrative of how the capture rig's lighting requirement was discovered, diagnosed and
+resolved. Test data: [[file:camera_exposure_codec_tests.org]]. Equipment:
+[[file:lighting_equipment.org]]. Acceptance plan: [[file:lighting_acceptance_tests.org]].
+Precedes: [[file:pilot_recording_validation.org]] (recorder validated, static scene).
+
+* Summary
+The recorder passed every data-integrity test, but visual review showed the corpus would be
+unusable for dance: the room cannot support exposures short enough to freeze motion. Auto
+exposure on both cameras saturated at a full-frame exposure (~30 ms), and the front camera
+also hit maximum gain. A two-light, flicker-free, softbox-diffused kit was selected and
+ordered, plus a lux meter so lighting conditions become measured, repeatable quantities.
+
+* Sequence of Events
+** 1. Playback of validated pilot (T002)
+- Raw =.h265= would not open in IINA/VLC. =mpv --demuxer-lavf-format=hevc
+  --container-fps-override=30= played it; warnings ("No video PTS", one "undecodable NALU")
+  are expected for an elementary stream with no container timing.
+- Verified: decoded frames (8999) = =rgb.csv= rows (8999); first row = I-frame.
+- Preview workflow: =ffmpeg -framerate 30 -i rgb.h265 -c copy -tag:v hvc1 preview.mp4=.
+
+** 2. Encoder found in strict CBR → switched to VBR
+- T002 I-frames and P-frames were the same size (~83.4 KB), pinned to the 83,333 B/frame
+  budget of 20 Mbps @ 30 fps → static P-frames padded, I-frames starved every 30 frames.
+- Risk identified: a 1 Hz quality pulse could appear as periodic keypoint jitter and
+  contaminate the temporal-stability metric.
+- Fix: =enc.setRateControlMode(VBR)= in record.py. T003 confirmed sizes now vary with content.
+- Analysis control added to methodology: test FP32 keypoint jitter for a 1 Hz (GOP) peak.
+
+** 3. "Very dark" video
+- T003 footage nearly black. Cause: record.py locked placeholder exposure 2,000 µs @ ISO 800.
+- Compression was ruled out as a cause: brightness is set at the sensor before encoding,
+  and each camera encodes independently on-device.
+
+** 4. Auto-exposure probes (=ae_probe.py=)
+- Both cameras settled at ~30 ms (one full frame); front camera at ISO 1599 (maximum).
+- Hypothesis "light bulb closing the iris" rejected: OAK-D has a fixed aperture (no iris),
+  and a bright source would make AE *shorten* exposure, not max it out. Bulb-off probe
+  confirmed no material change.
+- Front/side gap (~2.5× light per unit gain) persisted across three aims.
+
+** 5. Exposure bracket (T004A/B/C: 30 / 10 / 5 ms @ ISO 1600)
+- Brightness scaled as predicted (1 : 1/3 : 1/6).
+- Front/side gap explained by *scene reflectance*: front faces dark couch + curtains; side
+  faces pink wall + white tile. Camera-swap test unnecessary.
+- 5 ms on the front camera is near-black in current room light.
+- High-ISO noise reduction + low VBR bitrate produce a "painted" loss of fine texture.
+- Blur not yet evaluated (no subject moving in frame) → must repeat with dancer.
+
+** 6. Requirement derived
+| Requirement           | Value / reason                                                         |
+|-----------------------+------------------------------------------------------------------------|
+| Exposure target       | ~5 ms (≈4 px blur for a hand at 2 m/s, ~2.5 m distance); ≤ 8 ms max    |
+| Light increase needed | ~8× (front), ~3× (side) vs. current room at ISO ≤ 1600                  |
+| Target at dancer      | ~1,000–2,000 lux (estimate; to be measured)                             |
+| Flicker-free          | 5 ms exposure exposes any PWM/mains flicker as frame-to-frame jitter    |
+| Repeatable settings   | Numeric intensity/CCT (app) so conditions can be documented and rebuilt |
+| Soft, directional     | Even light on a moving body; fewer false shadow edges; grid limits spill |
+| Safe near a dancer    | Stable stands, sandbags, safety cables, stands outside dance area      |
+
+** 7. Light selection (decision path)
+| Candidate             | Outcome  | Reason                                                                    |
+|-----------------------+----------+---------------------------------------------------------------------------|
+| Godox SL60IIBi        | Rejected | US warranty handled by retailer, not manufacturer                         |
+| Nanlite Forza 60B II  | Rejected | Lower output for price; battery portability not required                  |
+| amaran 100x S         | Rejected | Superseded by Halo line on bare output per watt                           |
+| amaran Halo 100x      | Rejected | 4,890 lux bare — marginal through a softbox at 2 m                        |
+| Halo 60x 3-light kit  | Rejected | 3,270 lux bare each; brightness is the constraint                         |
+| Halo 200x 2-light kit | N/A      | Unavailable                                                               |
+| Halo 200x             | Runner-up| 10,530 lux @ 5600K bare; sufficient at ~2 m                               |
+| *Halo 300x*           | *Chosen* | 16,120 lux @ 5600K (1.53×, ~½ stop over 200x) for +$50/light → lights can stand farther from dancer, run at 60–70% |
+Note: marketing copy quoted the 300x at 4300K; selection used the like-for-like 5600K spec table.
+
+** 8. Support, modifiers, safety, metering
+- Stands: Manfrotto 1004BAC (air-cushioned, 9 kg rating ≈ 2.7× load) — 3-pack for a future
+  third light.
+- Weights: sealed steel-shot saddle bags (no zipper → no spill risk).
+- Safety cables: 32" / 33 lb chosen over 18" / 22 lb (fall-arrest loads are a multiple of
+  static weight; wrap twice to remove slack).
+- Softbox: amaran Octa Dome 90 — grid included (controls spill onto dark front background
+  and into lenses).
+- Meter: Sekonic L-308X-U + Lumidisc (lux requires the Lumidisc). Reusable for photo work.
+- Third light deferred until acceptance tests pass and a shoot needs it.
+
+** 9. Order placed (2026-11-03, B&H) — see [[file:lighting_equipment.org]]
+
+* Open Items
+- [ ] Acceptance tests within return window ([[file:lighting_acceptance_tests.org]]).
+- [ ] Repeat bracket with dancer moving; choose final exposure/ISO/WB/focus.
+- [ ] Probe + lock mono (stereo) camera exposure; add =--mono-exposure-us/--mono-iso=.
+- [ ] Add lux / light preset fields to record.py manifest.
+- [ ] Codec fidelity check (raw NV12 vs decoded H.265 PSNR/SSIM) after lighting is fixed.
+- [ ] Room-light flicker check; keep room lights off during capture if it fails.
+- [ ] IRB / department confirmation before instructor sessions.

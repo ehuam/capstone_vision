@@ -1,0 +1,100 @@
+#+TITLE: Lighting Acceptance Tests
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-11-03 Tue>
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+Tests to run on arrival, inside B&H's return window. A failure on T-L1, T-L2 or T-L3 is
+grounds for return/exchange. Equipment: [[file:lighting_equipment.org]].
+
+* Conditions for all tests
+- Room lights OFF, blinds closed (unless the test says otherwise).
+- Both lights warmed up ≥ 5 min, plain CCT mode, effects off, fan mode recorded.
+- Same meter (Sekonic + Lumidisc, lux mode) for every reading.
+- Meter position marked with tape; height measured.
+
+* T-L0 Unboxing & Fit
+| Check                                          | Light A | Light B |
+|------------------------------------------------+---------+---------|
+| Model / serial recorded in equipment register  | [ ]     | [ ]     |
+| Firmware updated to same version (amaran app)  | [ ]     | [ ]     |
+| Swivel mount seats on 1004BAC 5/8" stud, locks | [ ]     | [ ]     |
+| Octa Dome locks on Bowens mount, no wobble     | [ ]     | [ ]     |
+| Safety cable fits bracket + stand tube         | [ ]     | [ ]     |
+| Lumidisc fits L-308X-U; meter reads lux        | [ ]     |         |
+
+* T-L1 Flicker (camera-based) — most important
+** Why
+At 5 ms exposure, any light modulation becomes a per-frame brightness change and would
+masquerade as keypoint jitter. Mains-type flicker (120 Hz) samples at 30 fps as a slow
+beat, so test over ≥ 10 s and judge the variation, not just the peak frequency.
+
+** Probe script (=flicker_probe.py=, next to record.py)
+#+begin_src python
+import sys, numpy as np, depthai as dai
+ip = sys.argv[1]; exp_us = int(sys.argv[2]) if len(sys.argv) > 2 else 5000
+iso = int(sys.argv[3]) if len(sys.argv) > 3 else 400
+W, H, N = 1280, 720, 300                      # 10 s at 30 fps
+with dai.Pipeline(dai.Device(dai.DeviceInfo(ip))) as p:
+    cam = p.create(dai.node.Camera).build(dai.CameraBoardSocket.CAM_A)
+    cam.initialControl.setManualExposure(exp_us, iso)
+    cam.initialControl.setManualWhiteBalance(5600)
+    q = cam.requestOutput((W, H), dai.ImgFrame.Type.NV12, fps=30).createOutputQueue(maxSize=64, blocking=False)
+    p.start()
+    for _ in range(30):
+        q.get()                                # settle
+    y, seq = [], []
+    while len(y) < N:
+        f = q.get(); y.append(float(f.getData()[: W * H].mean())); seq.append(f.getSequenceNum())
+y = np.array(y); cv = y.std() / y.mean() * 100
+spec = np.abs(np.fft.rfft(y - y.mean())); fr = np.fft.rfftfreq(N, 1 / 30); k = spec[1:].argmax() + 1
+print(f"luma {y.mean():.1f}  CV {cv:.2f}%  range {y.min():.1f}-{y.max():.1f}  "
+      f"peak {fr[k]:.2f} Hz  gaps {seq[-1] - seq[0] + 1 - N}")
+#+end_src
+Raw NV12 is used (not the H.265 file) so the codec cannot add or hide variation.
+
+** Procedure
+1. Static scene (wall / chart), camera fixed, one light on, ISO set so luma ≈ 100–150.
+2. Run at intensity 25%, 50%, 100% for Light A, then Light B, then both:
+   #+begin_src bash
+   python flicker_probe.py 192.168.85.101 5000 400
+   #+end_src
+3. Baseline: repeat with the lights OFF and the room lights ON (this is T-L6).
+
+** Pass: CV ≤ 0.5%, no gaps, no visible slow oscillation in range. Results:
+| Run     | Intensity | Luma | CV % | Range | Peak Hz | Pass |
+|---------+-----------+------+------+-------+---------+------|
+| A       | 25%       |      |      |       |         | [ ]  |
+| A       | 50%       |      |      |       |         | [ ]  |
+| A       | 100%      |      |      |       |         | [ ]  |
+| B       | 25%       |      |      |       |         | [ ]  |
+| B       | 50%       |      |      |       |         | [ ]  |
+| B       | 100%      |      |      |       |         | [ ]  |
+| A + B   | rec. level|      |      |       |         | [ ]  |
+| Room only (T-L6) | — |    |      |       |         | [ ]  |
+
+* T-L2 30-Minute Output Stability
+1. Both lights at intended recording intensity / CCT / fan mode, through softboxes.
+2. Meter fixed at the dancer mark, chest height, facing Light A; read every 5 min.
+3. Repeat for Light B (or alternate readings with the other light off).
+Pass: drift ≤ ±3% over 30 min; no step changes (throttling) after warm-up.
+| t (min) | 0 | 5 | 10 | 15 | 20 | 25 | 30 | Drift % | Pass |
+|---------+---+---+----+----+----+----+----+---------+------|
+| A lux   |   |   |    |    |    |    |    |         | [ ]  |
+| B lux   |   |   |    |    |    |    |    |         | [ ]  |
+Fan mode used: ____  Ambient temp: ____
+
+* T-L3 Unit Matching
+1. Same settings (e.g. 50%, 5600K), bare (no softbox), meter at 1.0 m on axis.
+2. Measure A, then B in the identical position.
+3. Color: point the front camera at a white card lit by A only, then B only; read AWB with
+   =ae_probe.py=.
+Pass: lux within 5%; AWB within ~150 K.
+| Unit | Lux @ 1 m | AWB K | Pass |
+|------+-----------+-------+------|
+| A    |           |       | [ ]  |
+| B    |           |       | [ ]  |
+Spec reference: 16,120 lux @ 1 m at 100%, 5600K (bare).
+
+* T-L4 Coverage at the Dance Area
+Lights in final positions with

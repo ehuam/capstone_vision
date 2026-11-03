@@ -1,0 +1,100 @@
+#+TITLE: Lighting Equipment Record
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-11-03 Tue>
+#+STARTUP: overview
+
+Inventory, specifications, setup and safety rules for the capture lighting kit.
+Rationale: [[file:lighting_investigation_log.org]]. Tests: [[file:lighting_acceptance_tests.org]].
+
+* Order (B&H, 2026-11-03)
+| Item                                        | B&H #        | MFR #       | Qty | Price     |
+|---------------------------------------------+--------------+-------------+-----+-----------|
+| amaran Halo 300x Bi-Color LED Monolight     | (fill)       | (fill)      |   2 | $598.00   |
+| Allstate 3-yr Drops & Spills ($250–299.99)  | —            | —           |   2 | $109.98   |
+| amaran Octa Dome 90 (3')                    | AMOCTADME90  | MA0006014S  |   2 | $198.00   |
+| Manfrotto Alu Master Air-Cushioned Stand 3pk| MA1004BAC3   | 1004BAC-3   |   1 | $348.60   |
+| Impact SSB-15 Saddle Shot Bag (15 lb)       | IMSSB15      | SSB-15      |   2 | $90.00    |
+| Impact Safety Cable (32", 3-Pack)           | IMSC1.5323K  | SC-3215-KI  |   1 | $17.85    |
+| Sekonic L-308X-U Flashmate Light Meter      | —            | 401-305     |   1 | $269.00   |
+| Sekonic Lumidisc for L-308 Series           | SELDL308     | 401-830     |   1 | $39.00    |
+| *Total (pre-tax)*                           |              |             |     | *$1,670.43* |
+- [ ] AA battery for the meter (not included).
+- [ ] Confirm Allstate covers mechanical/electrical failure after the 1-year mfr warranty.
+
+* Unit Register (fill on arrival)
+| Unit    | Model      | Serial | Firmware | Assigned side | Registered | Warranty / plan # |
+|---------+------------+--------+----------+---------------+------------+-------------------|
+| Light A | Halo 300x  |        |          | front camera  | [ ]        |                   |
+| Light B | Halo 300x  |        |          | side camera   | [ ]        |                   |
+| Meter   | L-308X-U   |        |          | —             | [ ]        |                   |
+Both lights from one order (same batch); keep both on the same firmware.
+
+* Specifications
+** amaran Halo 300x
+| Spec                | Value                                                     |
+|---------------------+-----------------------------------------------------------|
+| Power               | 305 W max, AC 100–240 V, integrated supply               |
+| Output @ 5600K bare | 16,120 lux @ 1 m; 1,819 lux @ 3 m; 763 lux @ 5 m          |
+| Output @ 3200K bare | 14,600 lux @ 1 m; 1,647 lux @ 3 m; 685 lux @ 5 m          |
+| CCT                 | 2700–6500K, stepless 0–100% dimming                      |
+| Color               | CRI 96, TLCI 97, TM-30 Rf 94 / Rg 102, SSI 74 (D56) / 84 (3200) |
+| Beam                | 85° unmodified                                            |
+| Control             | Onboard knobs, amaran app (Bluetooth, NFC pairing), DMX via USB-C (adapter) |
+| Mount               | Full-size metal Bowens S; 5/8" receiver via swivel mount |
+| Cooling             | Fan (record mode used)                                    |
+| Weight / size       | 2.3 kg; 22 × 16.5 × 14.1 cm with mount                    |
+| Included            | 16.4' (5 m) AC cable                                      |
+| Not stated          | Flicker-free → verified by acceptance test T-L1           |
+
+** amaran Octa Dome 90
+- 90 cm octagon, Bowens, one-snap setup, rated for fixtures up to 600 W.
+- Includes 1.5-stop front diffusion, removable inner baffle, light control grid, carry bag.
+- 998 g; folds to 74.5 × 22.5 × 6.5 cm.
+
+** Manfrotto 1004BAC (×3)
+- Air-cushioned; load 9 kg; height 124–366 cm; closed 107 cm; footprint 106 cm.
+- 5/8" stud; stacking design (stands clip together); 2-year manufacturer warranty.
+
+** Impact SSB-15 (×2)
+- 15 lb, steel-shot fill, sealed (sewn, no zipper), saddle style, Cordura.
+
+** Impact Safety Cable 32" (×3)
+- Rated 33 lb. Loop through light bracket, wrap twice around stand top tube, clip.
+
+** Sekonic L-308X-U + Lumidisc
+- Lux / foot-candle readout in Cine / HD Cine modes *with Lumidisc only*.
+- Range 2.5–190,000 lux; incident + 40° reflected; flash metering; one AA battery.
+- Same meter for every session (relative consistency > absolute accuracy).
+
+* Load & Power Budget
+| Check                         | Value                                  | Margin |
+|-------------------------------+----------------------------------------+--------|
+| Top load per stand            | 2.3 kg light + 1.0 kg softbox = 3.3 kg | 2.7× vs 9 kg |
+| Safety cable                  | 7.3 lb                                 | 4.5× vs 33 lb |
+| Sandbag vs top load           | 15 lb vs 7.3 lb                        | ~2×    |
+| Electrical                    | 2 × 305 W = 610 W                      | one household circuit OK |
+
+* Estimated Illuminance at Dancer (pre-test)
+| Distance | Bare (one light, 5600K) | Through Octa Dome (≈1.5–2 stops) |
+|----------+-------------------------+----------------------------------|
+| 2 m      | ~4,030 lux (inverse-square from 1 m) | ~1,000–1,350 lux      |
+| 2.5 m    | ~2,580 lux              | ~650–860 lux                     |
+| 3 m      | 1,819 lux (measured spec) | ~450–600 lux                   |
+Two lights overlap on the subject. Replace with measured values after T-L4.
+
+* Setup Standard
+1. Stands outside the dance area; boundary taped on floor.
+2. Legs fully spread; one leg pointing in the direction the light aims (under the softbox).
+3. Extend lowest/thickest riser first; keep top riser collapsed where possible.
+4. Sandbag draped low over the legs.
+5. Safety cable on every light before power-on.
+6. Power cable taped to a stand leg at the base (trip pulls the base, not the head), then
+   taped flat across the floor.
+7. Lights in plain CCT mode — *all effects off*.
+8. Room lights off during capture unless T-L6 passes.
+
+* Lighting Condition Log Template (one row per session/condition)
+| Date | Preset | Light A % / CCT / fan | Light B % / CCT / fan | Distance / height / angle A | B | Diffusion (front/baffle/grid) | Room lights | Blinds | Lux @ chest → front cam | → side cam | Background lux F / S | Photo # |
+|------+--------+-----------------------+-----------------------+-----------------------------+---+-------------------------------+-------------+--------+-------------------------+------------+----------------------+---------|
+|      |        |                       |                       |                             |   |                               |             |        |                         |            |                      |         |
+|      |        |                       |                       |                             |   |                               |             |        |                         |            |                      |         |
