@@ -1,0 +1,356 @@
+#+TITLE: VM 102 Capture Host Setup — Dual OAK-D Recording Path
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-11-03 Tue>
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+Standalone record of the work that turned VM 102 (=capstone-ws=) into the corpus capture
+host for the dual OAK-D PoE rig. Written so the setup can be rebuilt from scratch.
+Results and interpretation of the validation runs: [[file:pilot_recording_validation.org]].
+
+Times in tool output are VM 102 guest time (UTC).
+
+* Overview
+** Goal
+Record the Phase 1 corpus (dual-camera RGB + aligned stereo depth) on a host that sits on
+the same switch as the cameras, avoiding the MoCA path that capped the Mac Studio at
+~390 Mbps aggregate.
+
+** Design decisions
+| Decision                          | Reason                                                                 |
+|-----------------------------------+------------------------------------------------------------------------|
+| Capture on VM 102, not Mac Studio | VM 102 is one switch hop from the cameras (cisco-1st-floor gi14), no MoCA |
+| RGB encoded on-camera (H.265)     | Raw dual 720p + depth needs ~880 Mbps; measured ceiling on gi14 ~580 Mbps |
+| Depth stored raw uint16, lossless | Depth is the measured z-axis; lossy codecs would corrupt it            |
+| Dedicated 800 GB corpus disk      | Recording rate ~47 GB/hr; OS disk (200 GB) too small                   |
+| eGPU detached for capture days    | Capture never uses the GPU; removes host-reset risk (AER firmware-first) mid-session |
+| Separate =capture= Python env     | Keeps depthai pinned away from =torch-cuda= and =hailo-dfc=            |
+| Mac Studio = source of truth      | All code edits + commits on the Mac; copied to VM 102 with scp/rsync    |
+| Sessions run air-gapped           | No internet needed for capture; egress toggle ON only for installs     |
+
+** Data path
+#+begin_example
+OAK-D S1 (.101) ── gi15 ┐
+                        ├─ cisco-1st-floor ── gi14 (1 GbE, trunk 85/86, native 4000)
+OAK-D S2 (.102) ── gi16 ┘                        │
+                                     prod-node1 enp90s0 → vmbr1 (vids 85 86)
+                                                 │
+                                     VM 102 net1 (tag 85) enp6s19 192.168.85.20/24
+                                                 │
+                                     /data (800 GB ext4, scsi1) ← record.py
+#+end_example
+
+* Prerequisites
+- One VM at a time on prod-node1: VM 101 and VM 103 stopped.
+- VM 102 built per [[file:proxmox_setup_edge-workstation_vms.org]] (Ubuntu 22.04.5, VLAN 85 netplan,
+  SSH alias =ws=, chrony → 192.168.86.1).
+- Cameras flashed to static IPs (.101/.102) per [[file:oak-poe-dual_setup.org]].
+- =capstone_tools= repo on the Mac Studio.
+
+* Step 1 — Verify the capture uplink (cisco-1st-floor gi14)
+#+begin_src cisco
+show running-config interface gi14
+show interfaces switchport gi14
+show interfaces status gi14
+#+end_src
+Observed config:
+#+begin_example
+interface GigabitEthernet14
+ description PROXMOX_CAPSTONE_VMBR1
+ spanning-tree portfast
+ switchport mode trunk
+ switchport trunk native vlan 4000
+ switchport trunk allowed vlan 85-86
+ no macro auto smartport
+#+end_example
+- =Trunking Native Mode VLAN: 4000 (Inactive)= is expected: VLAN 4000 is not in the VLAN
+  database, so untagged frames are dropped (dead native VLAN, hardened).
+- Allowed 85-86 matches =bridge-vids 85 86= on vmbr1.
+- [ ] Record link speed from =show interfaces status gi14= (expect 1G / Full / Up).
+
+Doc drift to apply to topology.org (cisco-1st-floor port map):
+#+begin_example
+| gi14 | PROXMOX_CAPSTONE_VMBR1 | Trunk | 85,86 (native 4000) | Up — prod-node1 enp90s0/vmbr1, capstone VMs only, PortFast, SmartPort disabled |
+#+end_example
+and add =cisco-1st-floor gi14= to the "Hardened (native VLAN 4000)" list.
+
+* Step 2 — Host prep (prod-node1)
+** 2a. Confirm no other VM is running
+#+begin_src bash
+qm list
+qm status 103
+#+end_src
+
+** 2b. Snapshot
+#+begin_src bash
+qm snapshot 102 pre-capture --description "5070 Ti stable, DFC CPU-only, before capture env + data disk"
+#+end_src
+
+** 2c. Add the corpus disk
+#+begin_src bash
+qm set 102 --scsi1 local-zfs:800,iothread=1,discard=on,ssd=1
+qm config 102 | grep scsi
+#+end_src
+Result:
+#+begin_example
+scsi0: local-zfs:vm-102-disk-1,discard=on,iothread=1,size=200G,ssd=1
+scsi1: local-zfs:vm-102-disk-2,discard=on,iothread=1,size=800G,ssd=1
+#+end_example
+
+** 2d. Start without the eGPU
+First start failed because the Razer enclosure was off:
+#+begin_example
+qm start 102
+no PCI device found for '0000:05:00'
+#+end_example
+Capture does not use the GPU, so hostpci0 is removed for capture days:
+#+begin_src bash
+qm set 102 --delete hostpci0
+qm start 102
+qm agent 102 ping && echo agent OK     # allow ~60 s after start
+#+end_src
+To restore for GPU work (verify the address first; it renumbers by Thunderbolt port):
+#+begin_src bash
+lspci -nn | grep -i nvidia
+qm set 102 --hostpci0 0000:05:00,pcie=1
+#+end_src
+The =pre-capture= snapshot still records the original hostpci0 line.
+
+* Step 3 — Corpus filesystem (VM 102)
+#+begin_src bash
+lsblk                                   # new disk = sdb, 800G, no partitions
+sudo mkfs.ext4 -L corpus /dev/sdb
+sudo mkdir -p /data
+echo 'LABEL=corpus /data ext4 defaults,noatime 0 2' | sudo tee -a /etc/fstab
+sudo mount -a && df -h /data            # 787G size, 747G avail
+sudo chown max:max /data
+#+end_src
+Recommended follow-ups:
+- [ ] Reduce root reserve on the data-only disk (recovers ~32 GB):
+  #+begin_src bash
+  sudo tune2fs -m 1 /dev/sdb
+  #+end_src
+- [ ] Add =nofail= so the VM still boots if scsi1 is ever detached:
+  #+begin_src bash
+  sudo sed -i 's|LABEL=corpus /data ext4 defaults,noatime 0 2|LABEL=corpus /data ext4 defaults,noatime,nofail 0 2|' /etc/fstab
+  sudo mount -a && echo fstab OK
+  #+end_src
+
+* Step 4 — Capture Python environment (VM 102)
+SG-5100 CAPSTONE_EGRESS toggle ON for this step only.
+#+begin_src bash
+curl -sI https://pypi.org | head -1
+cd ~/envs
+uv venv capture --python 3.11
+source ~/envs/capture/bin/activate
+uv pip install "depthai==3.11.0" numpy zstandard opencv-python-headless
+python -c "import depthai as dai; print(dai.__version__)"     # 3.11.0
+sudo apt install -y ffmpeg
+uv pip freeze > ~/envs/capture-requirements.txt
+#+end_src
+Resolved (Python 3.11.18):
+| Package                | VM 102 =capture= | Mac =capstone-vision= |
+|------------------------+------------------+-----------------------|
+| depthai                | 3.11.0           | 3.11.0                |
+| numpy                  | 2.4.6            | 1.26.4                |
+| opencv                 | 5.0.0.93 (headless) | 4.9.0.80           |
+| zstandard              | 0.25.0           | — (install for analysis) |
+- [ ] Align versions (pin VM to Mac set, or upgrade Mac), then re-freeze:
+  #+begin_src bash
+  uv pip install "numpy==1.26.4" "opencv-python-headless==4.9.0.80"
+  uv pip freeze > ~/envs/capture-requirements.txt
+  #+end_src
+- [ ] Mac: =pip install "zstandard==0.25.0"= to read depth files.
+
+HEVC decode available:
+#+begin_src bash
+ffmpeg -hide_banner -decoders | grep -i hevc     # hevc, hevc_qsv, hevc_v4l2m2m, hevc_cuvid
+#+end_src
+
+Discovery directly from Linux (before any tool porting):
+#+begin_src bash
+python -c "import depthai as dai; [print(d.name, d.getDeviceId(), d.state) for d in dai.Device.getAllAvailableDevices()]"
+#+end_src
+#+begin_example
+192.168.85.101 1944301031E1211300 XLinkDeviceState.X_LINK_BOOTLOADER
+192.168.85.102 19443010F1A7EF8B00 XLinkDeviceState.X_LINK_BOOTLOADER
+#+end_example
+Toggle OFF afterwards and confirm:
+#+begin_src bash
+curl -sI --max-time 5 https://pypi.org | head -1 || echo "air-gapped OK"
+#+end_src
+
+* Step 5 — Port =capstone_tools= to Linux
+All edits on the Mac, committed there, then copied to =~/scripts= on VM 102.
+
+** Changes
+| File                | Change                                                                       | Why                                                                            |
+|---------------------+------------------------------------------------------------------------------+--------------------------------------------------------------------------------|
+| config.py           | Per-host interface/IP lookup by hostname; =IS_LINUX=; env overrides =OAK_IFACE=, =OAK_LOCAL_IP= | Was hardcoded to Mac (=vlan0=, .10)                                  |
+| network_probe.py    | =ping -W= seconds on Linux; RTT regex accepts =rtt=; ARP via =ip neigh=        | Linux timeout was 1000 s; RTT read 0.0 ms; =arp -an -i= absent                 |
+| dhcp_bootstrap.py   | =SO_BINDTODEVICE= on Linux; fail hard if bind fails or no local IP           | Darwin =IP_BOUND_IF= (25) silently sets =IP_RECVFRAGSIZE= on Linux → broadcasts leak out VLAN 86 |
+| stream_test.py      | FPS from =getTimestampDevice()=; output queues =maxSize=64, blocking=False=  | =getTimestamp()= is host-synced; default shallow queues dropped frames on host stalls |
+
+** config.py host table
+#+begin_src python
+_HOSTS = {
+    "capstone-ws":      ("enp6s19", "192.168.85.20"),
+    "capstone-edgesim": ("enp6s19", "192.168.85.30"),
+}
+_DEFAULT = ("enp6s19", None) if IS_LINUX else ("vlan0", "192.168.85.10")
+#+end_src
+Verify on each host:
+#+begin_src bash
+python -c "from capstone_tools.config import VLAN_INTERFACE, LOCAL_IP, IS_LINUX; print(VLAN_INTERFACE, LOCAL_IP, IS_LINUX)"
+# VM 102: enp6s19 192.168.85.20 True     Mac: vlan0 192.168.85.10 False
+#+end_src
+
+** Copy workflow (Mac → VM 102)
+#+begin_src bash
+rsync -av --exclude '.venv' --exclude '__pycache__' --exclude '.git' \
+  ~/path/to/project/ ws:~/scripts/
+#+end_src
+Rule: never edit on the VM. A hot-fix made on the VM must be re-applied on the Mac and
+committed, or the next rsync overwrites it.
+
+** Commits (Mac)
+1. =config: select VLAN 85 interface and IP per host=
+2. =network_probe: add Linux support for ping and ARP=
+3. =dhcp_bootstrap: bind with SO_BINDTODEVICE on Linux, fail hard if unbound=
+4. =stream_test: measure fps from device clock=
+5. =stream_test: deepen output queues to absorb host stalls=
+6. =record: add dual OAK-D corpus recorder= (+ follow-up fixes, see Step 7)
+
+* Step 6 — Validate the path
+#+begin_src bash
+cd ~/scripts && source ~/envs/capture/bin/activate
+python cli.py probe        # both ONLINE ~0.6–0.7 ms, MACs on enp6s19
+python cli.py scan         # both MxIds, X_LINK_BOOTLOADER, TCP_IP
+python cli.py stream --rgb 640x400 --no-depth --seconds 60
+python cli.py stream --cam front --seconds 30
+python cli.py stream --seconds 60
+#+end_src
+Loss-attribution counters (run before/after a stream test):
+#+begin_src bash
+# VM 102
+ip -s link show enp6s19 | sed -n '3,6p'
+nstat -az TcpRetransSegs TcpExtTCPLostRetransmit
+# prod-node1
+ip -s link show tap102i1 | sed -n '3,6p'
+ethtool -S enp90s0 | grep -iE 'drop|miss|err' | grep -v ': 0$'
+#+end_src
+#+begin_src cisco
+show interfaces counters gi14
+#+end_src
+Results and interpretation: [[file:pilot_recording_validation.org]].
+
+* Step 7 — Recorder (=record.py=)
+Lives next to =cli.py=; imports camera IPs from =capstone_tools.config=.
+
+** API names confirmed on depthai 3.11.0
+#+begin_src bash
+python -c "import depthai as dai; help(dai.node.VideoEncoder.build)" | head -25
+python -c "import depthai as dai; print([m for m in dir(dai.node.Camera) if 'ontrol' in m])"
+#+end_src
+- =VideoEncoder.build(input, bitrate=0, frameRate=30.0, profile=H264_BASELINE, keyframeFrequency=30, lossless=False, quality=80)=
+- =enc.out= → =EncodedFrame= (has =getFrameType()=); =bitstream= is legacy =ImgFrame=
+- =Camera.initialControl= exists (manual exposure / ISO / focus / WB)
+
+** Pipeline (per camera)
+| Stream | Source                         | Settings                                                    | Output             |
+|--------+--------------------------------+-------------------------------------------------------------+--------------------|
+| RGB    | CAM_A NV12 1280x720 @ 30       | H.265 Main, 20 Mbps, keyframe every 30 frames, 0 B-frames   | =rgb.h265= (Annex B) |
+| Depth  | CAM_B/CAM_C 640x400 → StereoDepth | aligned to CAM_A, output 640x360 uint16 (mm)              | =depth.u16.zst=    |
+| Queues | host                           | maxSize=120 (~4 s), blocking=False                           | —                  |
+
+Start sequence: 15 warm-up frames → barrier (both cameras) → flush → discard RGB until the
+first I-frame → record exactly =--seconds= per camera (timed from the barrier).
+
+** Session layout
+#+begin_example
+/data/corpus/<kind>/<session>_<move>_<UTC start>/
+├── manifest.json        # args, sizes, codec, depthai version, chrony tracking,
+│                        # mono_to_utc_offset_s, per-camera summary (frames, gaps, skipped-to-I, mxid)
+├── front/
+│   ├── calib.json       # factory EEPROM calibration (intrinsics/extrinsics)
+│   ├── rgb.h265
+│   ├── rgb.csv          # idx, seq, ts_host, ts_dev, bytes, frame_type
+│   ├── depth.u16.zst    # concatenated 640*360*2-byte frames, zstd level 3
+│   └── depth.csv        # idx, seq, ts_host, ts_dev
+└── side/ (same)
+#+end_example
+- =ts_host= = host CLOCK_MONOTONIC (depthai host-synced); =utc ≈ ts_host + mono_to_utc_offset_s=.
+- =ts_dev= = camera clock; use for frame intervals / velocity.
+- RGB ↔ depth paired offline by nearest =ts_dev= (different sensors; seq not shared).
+- =--subject= takes a code (P01), never a name.
+
+** CLI
+#+begin_src bash
+python record.py --session S001 --kind {pilot,calibration,evaluation} --subject P01 \
+  --move bachata_basic --lighting overhead_on --orientation facing_front \
+  [--seconds 60] [--cam front|side|both] \
+  [--exposure-us 2000] [--iso 800] [--focus 130] [--wb 4500] [--kbps 20000]
+#+end_src
+Exposure / ISO / focus / WB defaults are placeholders until the venue pilot.
+
+** Verification after every take
+#+begin_src bash
+cd /data/corpus/<kind>/<session dir>
+for c in front side; do echo $c; ffmpeg -v error -i $c/rgb.h265 -f null - && echo "  decode clean"; sed -n '2p' $c/rgb.csv; done
+wc -l */rgb.csv */depth.csv
+du -sh front side
+#+end_src
+Mid-run depth gaps (ignores first second):
+#+begin_src bash
+for c in front side; do python -c "
+import csv
+r=list(csv.DictReader(open('$c/depth.csv')))
+t0=float(r[0]['ts_dev'])
+g=[(a['seq'],b['seq'],round(float(a['ts_dev'])-t0,1)) for a,b in zip(r,r[1:]) if int(b['seq'])-int(a['seq'])>1 and float(a['ts_dev'])-t0>1]
+print('$c', len(r)-1, 'frames, mid-run gaps:', g or 'none')
+"; done
+#+end_src
+Depth content sanity (frame 150):
+#+begin_src bash
+python -c "
+import zstandard as z, numpy as np
+r=z.ZstdDecompressor().stream_reader(open('front/depth.u16.zst','rb'))
+f=np.frombuffer(r.read(640*360*2*150)[-640*360*2:],dtype=np.uint16).reshape(360,640)
+v=f[f>0]
+print(f'valid {v.size/f.size:.0%}  median {np.median(v):.0f} mm  p5 {np.percentile(v,5):.0f}  p95 {np.percentile(v,95):.0f}')
+"
+#+end_src
+
+* Step 8 — Preserve the state
+- [ ] Host: =qm snapshot 102 capture-ready --description "capture env (depthai 3.11.0), record.py validated: 5 min dual, 0 gaps"=
+- [ ] Mac: =rsync -av ws:/data/corpus/pilot/T002_test_20261103T052039Z ~/capstone-corpus/pilot/= and confirm playback.
+- After each real session: rsync to Mac → copy to TrueNAS; =qm snapshot 102 corpus-<session>=.
+
+* Troubleshooting (encountered today)
+| Symptom                                                        | Cause                                                           | Fix                                                    |
+|----------------------------------------------------------------+-----------------------------------------------------------------+--------------------------------------------------------|
+| =no PCI device found for '0000:05:00'= on =qm start=           | eGPU enclosure off / not authorized                             | =qm set 102 --delete hostpci0= for capture days        |
+| =cannot access local variable 'stereo'=                        | Hand edit moved =depth_q= line outside =if depth:=              | Restore =_build_pipeline= block; re-apply on Mac       |
+| =front ERROR: 'rgb_skipped_to_I'=, side stopped at 7 frames    | Partial copy of record.py; one thread's exception stopped both  | Copy full file; =grep -c rgb_skipped_to_I record.py= → 4 |
+| =PPS id out of range= / =Could not find ref with POC= in ffmpeg | RGB file started on a P-frame (warm-up consumed the I-frame)     | Skip RGB until first I-frame (in record.py)            |
+| =--seconds 20= recorded ~31 s                                  | Main thread slept =seconds + 20=                                | Per-camera timer from barrier; main joins threads      |
+| =VideoEncoder settings coherency check changed 2 additional parameter(s)= | Firmware fits settings to an H.265 level                 | Harmless — measured 20.0 Mbps, 1 s GOP as requested    |
+| =optional NETWORK bootloader update is available=             | S1 0.0.19, S2 0.0.28 vs 0.0.29                                  | Ignore; do not flash during the study (S1 not network-updatable) |
+
+* Open Items
+- [ ] gi14 link speed recorded.
+- [ ] tune2fs -m 1 and =nofail= on /data.
+- [ ] Align numpy/opencv between VM 102 and Mac; install zstandard on Mac.
+- [ ] =capture-ready= snapshot; Mac playback of T002.
+- [ ] Side camera depth sanity check.
+- [ ] Venue pilot: placement, exposure, focus, white balance.
+- [ ] IRB / department confirmation in writing before instructor sessions.
+- [ ] Doc drift: topology.org (gi14, VLAN 86 registry row), oak-poe-dual_setup.org (VM 102 throughput, recorder).
+
+* Change Log
+- 2026-11-03: gi14 verified (trunk 85-86, native 4000 inactive, PortFast).
+- 2026-11-03: pre-capture snapshot; scsi1 800 GB added; hostpci0 removed for capture.
+- 2026-11-03: /data (ext4, label corpus) mounted.
+- 2026-11-03: =capture= env (Py 3.11.18, depthai 3.11.0); ffmpeg installed.
+- 2026-11-03: capstone_tools ported to Linux (config, network_probe, dhcp_bootstrap, stream_test).
+- 2026-11-03: record.py written and validated (T000, T001, T002).
