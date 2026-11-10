@@ -252,18 +252,21 @@ for e in hailo-dfc onnx-tools torch-cuda capture; do
 #+end_src
 
 * Verification Checklist
-| Check | Expected | Last result |
-|-------+----------+-------------|
-| Guest sees the GPU | RTX 5070 Ti, driver 580.178.04, compute capability 12.0 | 2026-11-10 pass; idle about 30 C |
-| Torch sees the GPU | torch 2.11.0+cu128, CUDA available, capability (12, 0) | 2026-11-10 pass |
-| Link as reported | Gen4 x4 (card is capable of more; the enclosure sets x4) | 2026-11-10 reported Gen4 x4 |
-| Host journal at VM start | Only vfio enable and function-level resets; no BAR restore, no AER, no TB drop | 2026-11-10 clean |
-| Ramp to load | Idle 3-4 W to 300 W; temperature climbs and flattens; no sustained pviol or tviol; pci errs 0 | 2026-11-10 first 2.5 min: 55 to 71 C, pci errs 0 |
-| 30 min sustained load | No Xid, no uncorrectable errors | pending |
-| Host-to-device copy rate | record GB/s through the Thunderbolt tunnel | pending |
-| AER after load, slot 04:00.0 | CESta clear, UESta clear | 2026-11-10 partial: RxErr+ Rollover+ Timeout+, BadTLP-, UESta clear (undated) |
-| AER after load, GPU 05:00.0 | All clear | 2026-11-10 partial: all clear |
-| Baseline network and time | See C.5 | 2026-10-29 pass |
+
+|------------------------------+-----------------------------------------------------------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| Check                        | Expected                                                                                      | Last result                                                                                                                                                                 |
+|------------------------------+-----------------------------------------------------------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| Guest sees the GPU           | RTX 5070 Ti, driver 580.178.04, compute capability 12.0                                       | 2026-11-10 pass; idle about 30 C                                                                                                                                            |
+| Torch sees the GPU           | torch 2.11.0+cu128, CUDA available, capability (12, 0)                                        | 2026-11-10 pass                                                                                                                                                             |
+| Link as reported             | Gen4 x4 (card is capable of more; the enclosure sets x4)                                      | 2026-11-10 pass: Gen4 x4 at 300 W; idle Gen1 x4 (power-saving downshift, host read 2.5GT/s)                                                                                 |
+| Host journal at VM start     | Only vfio enable and function-level resets; no BAR restore, no AER, no TB drop                | 2026-11-10 clean                                                                                                                                                            |
+| Ramp to load                 | Idle 3-4 W to 300 W; temperature climbs and flattens; no sustained pviol or tviol; pci errs 0 | 2026-11-10 first 2.5 min: 55 to 71 C, pci errs 0                                                                                                                            |
+| 30 min sustained load        | No Xid, no uncorrectable errors                                                               | 2026-11-10 pass: 1800 s loop, 358 load samples, max 300 W, 72 C, pviol 3, tviol 0, pci errs 0; guest dmesg has no Xid (only the NVRM load line and an LTR-disabled notice). |
+| Host-to-device copy rate     | record GB/s through the Thunderbolt tunnel                                                    | 2026-11-10 2.82 GiB/s (about 3.0 GB/s), pinned host to device, 10 x 1 GiB                                                                                                   |
+| AER after load, slot 04:00.0 | CESta clear, UESta clear                                                                      | 2026-11-10 after load: RxErr+ Rollover+ Timeout+ unchanged from the mid-run read, BadTLP-, UESta clear; aer_dev_correctable all 0. Bits still undated                       |
+| AER after load, GPU 05:00.0  | All clear                                                                                     | 2026-11-10 after load: CESta and UESta clear; aer_dev_correctable all 0; LnkSta 2.5GT/s x4 at idle                                                                          |
+| Baseline network and time    | See C.5                                                                                       | 2026-10-29 pass                                                                                                                                                             |
+|------------------------------+-----------------------------------------------------------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 
 * Troubleshooting Pointers
 | Symptom | Likely cause and next step |
@@ -279,11 +282,11 @@ for e in hailo-dfc onnx-tools torch-cuda capture; do
 
 * Open Items
 - [ ] Update vfio-egpu.conf to the 5070 Ti IDs (10de:2c05, 10de:22e9); rebuild initramfs; sync both ESPs; reboot; confirm both functions bind to vfio-pci.
-- [ ] Finish the 30 min load test; record the host-to-device GB/s, final AER reads, nvidia-smi replay counters; add numbers to the verification table.
-- [ ] Date the slot-port sticky bits (RxErr+ Rollover+ Timeout+) with the four-read protocol across the 3 cold cycles. Escalate if BadTLP+, CmpltTO+, speed or width drops, a link-down line, or an Xid appears.
-- [ ] Decide which guards the 5070 Ti actually needs; then persist them in one udev rule (TB authorization by unique_id, power/control, reset_method).
-- [ ] 3 of 3 cold power-cycle runs clean.
-- [ ] Snapshot VM 102 in the working 5070 Ti state; PBS backup when the NAS is on.
+- [X] 30 min load test finished 2026-11-10: 1800 s, Gen4 x4 under load, 2.82 GiB/s host to device, no Xid, AER counters 0 (see Verification Checklist). nvidia-smi reports no replay counters on this driver.
+- [ ] Date the slot-port sticky bits (RxErr+ Rollover+ Timeout+) with the four-read protocol across the 3 cold cycles. Escalate if BadTLP+, CmpltTO+, speed or width drops, a link-down line, or an Xid appears. (Deferred: power-cycle testing is frozen as of 2026-11-10.)
+- [ ] Decide which guards the 5070 Ti actually needs; then persist them in one udev rule (TB authorization by unique_id, power/control, reset_method). (Deferred.)
+- [ ] 3 of 3 cold power-cycle runs clean. (Deferred.)
+- [ ] Snapshot VM 102 in the working 5070 Ti state; PBS backup when the NAS is on. (Deferred.)
 - [ ] Re-run the 192.168.60.10 isolation test from VM 102 with the NAS on.
 - [ ] Confirm DFC behavior with the 5070 Ti attached (expected: no suitable GPU; the observed message was with the eGPU off).
 - [ ] Get the cluster GPU details (=nvidia-smi --query-gpu=name,driver_version,compute_cap --format=csv=) and container policy; DFC optimization above level 0 depends on a DFC-supported GPU.
