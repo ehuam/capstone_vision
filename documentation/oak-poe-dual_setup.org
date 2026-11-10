@@ -36,15 +36,21 @@ integration, and measured dual-camera throughput per capture host.
 Camera ↔ VM traffic stays local on cisco-1st-floor. Mac Studio traffic crosses MoCA.
 
 * Hardware & Network Inventory
-| Entity           | Port / Iface         | MAC                 | IPv4           | Notes                                                  |
-|------------------+----------------------+---------------------+----------------+--------------------------------------------------------|
-| VLAN 85          | —                    | —                   | —              | Pure L2: no gateway, no SVI anywhere                   |
-| (reserved)       | —                    | —                   | 192.168.85.1   | Cameras' flashed gateway; nothing answers. Never assign |
-| OAK-D S1 (Front) | cisco gi15 (PoE)     | =44:a9:2c:3e:35:1c= | 192.168.85.101 | MxId 1944301031E1211300; factory bootloader 0.0.19 (see Issue 3) |
-| OAK-D S2 (Side)  | cisco gi16 (PoE)     | =44:a9:2c:3f:30:8f= | 192.168.85.102 | MxId 19443010F1A7EF8B00; bootloader 0.0.28             |
-| Mac Studio       | =vlan0= (en0 parent) | (masked by macOS)   | 192.168.85.10  | Analysis + live preview. venv capstone-vision          |
-| VM 102           | vmbr1 tag 85         | BC:24:11:3E:E7:54   | 192.168.85.20  | Active. enp6s19. Designated capture host               |
-| VM 103           | vmbr1 tag 85         | BC:24:11:41:29:8D   | 192.168.85.30  | Active. enp6s19                                        |
+
+|------------+--------------------------+---------------------+----------------+------------------------------------------------------------------|
+| Entity     | Port / Iface             | MAC                 |           IPv4 | Notes                                                            |
+|------------+--------------------------+---------------------+----------------+------------------------------------------------------------------|
+| VLAN 85    | —                        | —                   |              — | Pure L2: no gateway, no SVI anywhere                             |
+| (reserved) | —                        | —                   |   192.168.85.1 | Cameras' flashed gateway; nothing answers. Never assign          |
+| OAK-D S1   | tp-link port 1/0/2 (PoE) | =44:a9:2c:3e:35:1c= | 192.168.85.101 | MxId 1944301031E1211300; factory bootloader 0.0.19 (see Issue 3) |
+| OAK-D S2   | tp-link port 1/0/3 (PoE) | =44:a9:2c:3f:30:8f= | 192.168.85.102 | MxId 19443010F1A7EF8B00; bootloader 0.0.28                       |
+| OAK-D S2   | tp-link port 1/0/2 (PoE) | =44-A9-2C-3E-FD-AD= | 192.168.85.103 |                                                                  |
+| Mac Studio | =vlan0= (en0 parent)     | (masked by macOS)   |  192.168.85.10 | Analysis + live preview. venv capstone-vision                    |
+| VM 102     | vmbr1 tag 85             | BC:24:11:3E:E7:54   |  192.168.85.20 | Active. enp6s19. Designated capture host                         |
+| VM 103     | vmbr1 tag 85             | BC:24:11:41:29:8D   |  192.168.85.30 | Active. enp6s19                                                  |
+|------------+--------------------------+---------------------+----------------+------------------------------------------------------------------|
+
+
 All masks 255.255.255.0.
 
 * Accomplished Milestones
