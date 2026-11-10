@@ -1,0 +1,284 @@
+#+TITLE: VM 104 Database Host Setup — Capstone Results Store
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-11-10 Tue>
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+Standalone record of building VM 104 (=capstone-db=), the PostgreSQL host that stores
+frozen records of capture sessions, DFC compiles and edge evaluations. Database roles,
+schema and dumps: [[file:capstone_db_setup.org]].
+
+Times are UTC.
+
+* Overview
+** Goal
+A small, always-available service VM that VM 102 (workstation) and VM 103 (edge simulator)
+publish run records to, backed up to TrueNAS so the database can be restored if VM 104 or
+its disk fails.
+
+** Design decisions
+| Decision                                | Reason                                                                                   |
+|-----------------------------------------+------------------------------------------------------------------------------------------|
+| Dedicated VM, not inside VM 102         | Must be reachable from VM 103 while VM 102 is stopped                                    |
+| Runs alongside VM 102 or VM 103         | Deliberate exception to "one capstone VM at a time": 2 vCPU / 2 GB is negligible next to the heavy VMs |
+| Debian 13 cloud image + cloud-init      | Minimal footprint, fully shell-driven build, PostgreSQL 17 in the distro repo            |
+| PostgreSQL (relational + JSONB)         | SQL and pandas for analysis; JSONB for fields still being discovered                     |
+| VLAN 86 only, not VLAN 85               | DB has no reason to touch the camera L2 segment                                          |
+| Guest nftables, not pfSense             | VMs 102/103/104 share VLAN 86, so client traffic never crosses the SG-5100               |
+| Separate data disk for =/var/lib/postgresql= | Grow or restore DB storage independently of the OS                                  |
+| Backups: PBS image + logical dumps pulled by TrueNAS | Image = fast whole-VM restore; dump = corruption-safe, version-portable. TrueNAS pulls, capstone VLANs never reach the vault |
+| =onboot 0=                              | Started on capstone days only; stays off during tax work alongside VM 101                 |
+
+** Addressing
+| Item                  | Value                | Status                 |
+|-----------------------+----------------------+------------------------|
+| VM 104 VLAN 86        | 192.168.86.40/24     | proposed, confirm free |
+| VLAN 86 gateway / NTP | 192.168.86.1         | existing (SG-5100)     |
+| VM 102 VLAN 86        | VM102_V86            | TBD                    |
+| VM 103 VLAN 86        | VM103_V86            | TBD                    |
+| Mac Studio (admin)    | MAC_IP               | TBD                    |
+| TrueNAS (backup pull) | TRUENAS_IP           | TBD                    |
+| PBS storage ID        | PBS_STORAGE          | TBD (=pvesm status=)   |
+
+** Backup flow
+#+begin_src dot :file figures/vm104_backup.pdf
+digraph backup {
+  graph [rankdir=LR, fontname="Helvetica", fontsize=10, nodesep=0.3, ranksep=0.5];
+  node  [shape=box, style="rounded,filled", fillcolor="#F4F6F8", color="#4A5568",
+         fontname="Helvetica", fontsize=9, margin="0.12,0.06"];
+  edge  [color="#4A5568", fontname="Helvetica", fontsize=8, arrowsize=0.6];
+
+  ws   [label=<<B>VM 102</B><BR/>workstation>];
+  es   [label=<<B>VM 103</B><BR/>edge simulator>];
+  db   [label=<<B>VM 104 capstone-db</B><BR/>PostgreSQL 17<BR/>/var/backups/pg>];
+  pve  [label=<<B>prod-node1</B><BR/>vzdump job>];
+  nas  [label=<<B>TrueNAS</B><BR/>PBS + rsync pull>];
+
+  ws  -> db  [label=" publish (5432)"];
+  es  -> db  [label=" publish (5432)"];
+  pve -> db  [label=" image backup", style=dashed];
+  pve -> nas [label=" PBS"];
+  nas -> db  [label=" pull dumps (22)", style=dashed];
+}
+#+end_src
+
+* Prerequisites
+- prod-node1 has internet for the image download.
+- SG-5100: VM 104 IP added to the CAPSTONE_EGRESS alias; toggle ON only during installs.
+- Mac public key copied to the host:
+  #+begin_src bash
+  scp ~/.ssh/id_ed25519.pub root@prod-node1:/root/max_mac.pub
+  #+end_src
+
+* Step 1 — Fetch and verify the Debian 13 cloud image (prod-node1)
+#+begin_src bash
+cd /var/lib/vz/template/iso
+wget https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2
+wget https://cloud.debian.org/images/cloud/trixie/latest/SHA512SUMS
+sha512sum --ignore-missing -c SHA512SUMS
+#+end_src
+Expect: =debian-13-genericcloud-amd64.qcow2: OK=
+
+* Step 2 — Create VM 104 (prod-node1)
+** 2a. Shell
+#+begin_src bash
+qm create 104 --name capstone-db --ostype l26 \
+  --cores 2 --cpu host --memory 2048 --balloon 0 \
+  --scsihw virtio-scsi-single \
+  --net0 virtio,bridge=vmbr1,tag=86 \
+  --agent enabled=1 --onboot 0
+#+end_src
+
+** 2b. OS disk from the cloud image
+#+begin_src bash
+qm set 104 --scsi0 local-zfs:0,import-from=/var/lib/vz/template/iso/debian-13-genericcloud-amd64.qcow2,iothread=1,discard=on,ssd=1
+qm disk resize 104 scsi0 12G
+#+end_src
+
+** 2c. Data disk
+#+begin_src bash
+qm set 104 --scsi1 local-zfs:32,iothread=1,discard=on,ssd=1
+#+end_src
+
+** 2d. Cloud-init, boot order, serial console
+#+begin_src bash
+qm set 104 --ide2 local-zfs:cloudinit --boot order=scsi0 --serial0 socket --vga serial0
+qm set 104 --ciuser max --sshkeys /root/max_mac.pub \
+  --ipconfig0 ip=192.168.86.40/24,gw=192.168.86.1 --nameserver 192.168.86.1
+qm config 104
+#+end_src
+
+** 2e. First boot
+#+begin_src bash
+qm start 104
+qm agent 104 ping && echo agent OK      # fails until Step 3b installs the agent; use ssh
+#+end_src
+From the Mac:
+#+begin_src bash
+ssh max@192.168.86.40 'hostname; uname -r; ip -br a'
+#+end_src
+Add an SSH alias =db= on the Mac (=~/.ssh/config=), matching =ws=.
+
+* Step 3 — Base OS (VM 104)
+CAPSTONE_EGRESS ON for this step.
+** 3a. Console fallback password (needed before enabling the firewall)
+#+begin_src bash
+sudo passwd max
+#+end_src
+Console: =qm terminal 104= on prod-node1 (Ctrl-O to exit).
+
+** 3b. Packages
+#+begin_src bash
+sudo apt update && sudo apt full-upgrade -y
+sudo apt install -y qemu-guest-agent chrony nftables rsync
+sudo systemctl start qemu-guest-agent
+#+end_src
+Check from prod-node1: =qm agent 104 ping && echo agent OK=
+
+** 3c. Time sync to SG-5100
+#+begin_src bash
+echo 'server 192.168.86.1 iburst' | sudo tee /etc/chrony/sources.d/sg5100.sources
+sudo systemctl restart chrony
+chronyc tracking | sed -n '1,4p'
+timedatectl | grep 'Time zone'          # expect UTC
+#+end_src
+
+* Step 4 — Data disk for PostgreSQL (VM 104)
+Mount *before* installing PostgreSQL so the cluster is created on the data disk.
+#+begin_src bash
+lsblk                                    # new disk = sdb, 32G, no partitions
+sudo mkfs.ext4 -L pgdata /dev/sdb
+sudo mkdir -p /var/lib/postgresql
+echo 'LABEL=pgdata /var/lib/postgresql ext4 defaults,noatime,nofail 0 2' | sudo tee -a /etc/fstab
+sudo systemctl daemon-reload && sudo mount -a && df -h /var/lib/postgresql
+#+end_src
+=nofail=: the VM still boots if scsi1 is missing; PostgreSQL then fails to start rather than
+silently creating an empty cluster on the OS disk.
+
+* Step 5 — Install PostgreSQL 17 (VM 104)
+#+begin_src bash
+sudo apt install -y postgresql
+pg_lsclusters                            # 17 main 5432 online
+sudo -u postgres psql -c 'SHOW data_directory;'   # /var/lib/postgresql/17/main
+#+end_src
+
+** 5a. Server settings (drop-in)
+#+begin_src bash
+sudo tee /etc/postgresql/17/main/conf.d/capstone.conf <<'EOF'
+listen_addresses = 'localhost,192.168.86.40'
+password_encryption = scram-sha-256
+shared_buffers = 512MB
+work_mem = 16MB
+log_connections = on
+log_disconnections = on
+EOF
+sudo systemctl restart postgresql
+sudo ss -ltnp | grep 5432
+#+end_src
+Remote access stays closed until =pg_hba.conf= lines are added in [[file:capstone_db_setup.org]].
+SSL is on by default (Debian snakeoil cert); clients use =sslmode=require=.
+
+CAPSTONE_EGRESS OFF; confirm:
+#+begin_src bash
+curl -sI --max-time 5 https://deb.debian.org | head -1 || echo "air-gapped OK"
+#+end_src
+
+* Step 6 — Host firewall (VM 104)
+VMs 102, 103 and 104 share VLAN 86, so this firewall is the only filter between them.
+Keep a =qm terminal 104= session open while applying it.
+#+begin_src bash
+sudo tee /etc/nftables.conf <<'EOF'
+#!/usr/sbin/nft -f
+flush ruleset
+
+define PG_CLIENTS = { VM102_V86, VM103_V86 }
+define SSH_ADMIN  = { MAC_IP, TRUENAS_IP }
+
+table inet filter {
+  chain input {
+    type filter hook input priority filter; policy drop;
+    ct state established,related accept
+    ct state invalid drop
+    iif "lo" accept
+    meta l4proto { icmp, ipv6-icmp } accept
+    tcp dport 22   ip saddr $SSH_ADMIN  accept
+    tcp dport 5432 ip saddr $PG_CLIENTS accept
+  }
+  chain forward { type filter hook forward priority filter; policy drop; }
+  chain output  { type filter hook output  priority filter; policy accept; }
+}
+EOF
+sudo nft -c -f /etc/nftables.conf && echo syntax OK
+#+end_src
+#+begin_src bash
+sudo systemctl enable --now nftables
+sudo nft list ruleset | head -20
+#+end_src
+From the Mac, confirm SSH still works in a *new* session before closing the old one.
+
+* Step 7 — Dump directory and pull user for TrueNAS (VM 104)
+Dumps live on the OS disk, separate from the data disk. Written by =postgres=, read-only to
+=nasbackup=. The dump job itself is in [[file:capstone_db_setup.org]].
+#+begin_src bash
+sudo useradd -m -s /bin/sh nasbackup
+sudo install -d -m 2750 -o postgres -g nasbackup /var/backups/pg
+ls -ld /var/backups/pg                   # drwxr-s--- postgres nasbackup
+command -v rrsync                         # expect /usr/bin/rrsync
+#+end_src
+Restrict the TrueNAS key to read-only rsync of that one directory:
+#+begin_src bash
+sudo install -d -m 700 -o nasbackup -g nasbackup /home/nasbackup/.ssh
+echo 'command="/usr/bin/rrsync -ro /var/backups/pg",restrict ssh-ed25519 AAAA...TRUENAS_KEY truenas-pull' \
+  | sudo tee /home/nasbackup/.ssh/authorized_keys
+sudo chown nasbackup:nasbackup /home/nasbackup/.ssh/authorized_keys
+sudo chmod 600 /home/nasbackup/.ssh/authorized_keys
+#+end_src
+
+* Step 8 — TrueNAS pull of dumps
+SG-5100: allow TRUENAS_IP → 192.168.86.40:22 only (vault initiates; capstone VLANs gain no
+path to the NAS).
+
+Test from the TrueNAS shell first (rrsync maps =/= to =/var/backups/pg=):
+#+begin_src bash
+rsync -av nasbackup@192.168.86.40:/ /mnt/POOL/capstone/pgdump/
+#+end_src
+Then create the Rsync Task (Data Protection → Rsync Tasks): Direction Pull, Mode SSH,
+host 192.168.86.40, user =nasbackup=, remote path =/=, daily 03:00, *no* delete flag, so the
+NAS keeps dumps that VM 104 has pruned. Snapshot the target dataset (periodic snapshot task).
+- [ ] Confirm TrueNAS accepts remote path =/= with rrsync (if validation fails, disable
+  remote path validation or try =.=).
+
+If VM 104 is off at 03:00 the pull fails harmlessly; the PBS layer (Step 9) still covers it.
+
+* Step 9 — PBS image backup (prod-node1)
+#+begin_src bash
+pvesm status                              # find PBS_STORAGE
+vzdump 104 --storage PBS_STORAGE --mode snapshot
+#+end_src
+Schedule (stopped VMs are backed up in stop mode automatically):
+#+begin_src bash
+pvesh create /cluster/backup --schedule 'daily 02:30' --vmid 104 \
+  --storage PBS_STORAGE --mode snapshot --enabled 1 \
+  --prune-backups keep-daily=14,keep-weekly=8 --comment 'capstone-db'
+pvesh get /cluster/backup --output-format yaml | grep -A8 capstone-db
+#+end_src
+
+* Step 10 — Preserve the state
+#+begin_src bash
+qm snapshot 104 base-ready --description "Debian 13, PG 17 on scsi1, nftables, backup users; no schema yet"
+#+end_src
+
+* Day-to-day
+- Start order on capstone days: =qm start 104= → then VM 102 or VM 103.
+- Stop VM 104 before any tax session in VM 101.
+- After a large session, force a dump: =ssh db sudo systemctl start pg-dump-capstone=.
+
+* Open Items
+- [ ] Fill addressing placeholders; confirm 192.168.86.40 is free.
+- [ ] SG-5100: VM 104 in CAPSTONE_EGRESS alias; TRUENAS_IP → 104:22 rule.
+- [ ] TrueNAS: dataset, rsync pull task, periodic snapshots.
+- [ ] PBS job verified with one restore to a scratch VMID.
+- [ ] Doc drift: topology.org (VM 104 on VLAN 86), proxmox_setup doc (VM inventory row).
+
+* Change Log
+- 2026-11-10: Plan written; not yet built.

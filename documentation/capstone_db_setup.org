@@ -1,0 +1,495 @@
+#+TITLE: Capstone Database Setup — Frozen Run Records
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-11-10 Tue>
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+Roles, schema, immutability rules, client access, dumps and restore for the =capstone=
+database on VM 104. Host build: [[file:vm104_db_host_setup.org]].
+
+SQL blocks tangle to =sql/NNN_*.sql= on the Mac (=C-c C-v t=), are committed there, and are
+copied to VM 104 with rsync, the same way =capstone_tools= goes to VM 102.
+
+* Overview
+** What the database answers
+For every evaluation result: which =.hef= ran (and how it was built), on which footage, on
+which hardware and software, with which code. Every one of those is a sha256 that can be
+checked against the file on disk.
+
+** Design decisions
+| Decision                                       | Reason                                                                |
+|------------------------------------------------+-----------------------------------------------------------------------|
+| Structured columns + =jsonb= per table         | Known fields are queryable now; new fields land in JSON and get promoted later |
+| IDs are sha256 of canonical JSON (or file)     | Same input → same ID; dedup and verification for free                 |
+| Bulk data stays on disk; DB stores hashes      | Videos, depth, =.hef=, per-frame keypoints (Parquet) are files        |
+| =run_artifact= records inputs *and* outputs    | Answers "which exact files did this run use" for any run type          |
+| Insert-only role + trigger guard               | Records are frozen; corrections are new rows (=supersedes=) or notes   |
+| =run_note= with flags                          | Pilot noise is excluded by flag, never deleted                        |
+| Migrations tangled from this file              | Schema history lives in git with the code                             |
+
+** Tables
+| Table               | One row is                                   | Key columns                                                        |
+|---------------------+----------------------------------------------+--------------------------------------------------------------------|
+| =artifact=          | one file, by content                         | sha256, bytes, kind                                                |
+| =artifact_location= | where a copy of that file lives              | store, rel_path                                                    |
+| =environment=       | a hardware + software snapshot               | host_role, cpu_cores, mem_mb, hailort/firmware versions            |
+| =capture_session=   | one recording (=manifest.json=)              | session_code, kind, move, lighting, orientation                    |
+| =capture_camera=    | one camera within a session                  | mxid, frames, gaps                                                 |
+| =model_build=       | one DFC compile                              | model, optimization level, 4-bit ratio, DFC version, input hashes  |
+| =eval_run=          | one inference pass over one camera of one session | backend, build, environment, fps, latency, power               |
+| =fidelity=          | eval run scored against an FP32 reference run | mean/p95 deviation, agreement, detection, velocity variance       |
+| =run_artifact=      | file X was input/output of run Y in role Z   | run_table, run_id, sha256, role, direction                         |
+| =run_note=          | append-only annotation                       | flag (exclude, suspect, info)                                      |
+
+* Step 1 — Database and roles (VM 104)
+#+begin_src bash
+sudo -u postgres psql
+#+end_src
+#+begin_src sql :tangle sql/000_roles.sql
+CREATE ROLE capstone_owner  NOLOGIN;
+CREATE ROLE capstone_writer LOGIN;
+CREATE ROLE capstone_reader LOGIN;
+CREATE DATABASE capstone OWNER capstone_owner;
+REVOKE ALL ON DATABASE capstone FROM PUBLIC;
+GRANT CONNECT ON DATABASE capstone TO capstone_writer, capstone_reader;
+#+end_src
+Set passwords interactively (keeps them out of shell history and files):
+#+begin_src sql
+\password capstone_writer
+\password capstone_reader
+#+end_src
+
+* Step 2 — Schema (tangled, applied on VM 104)
+** 2a. Core tables
+#+begin_src sql :tangle sql/001_schema.sql
+SET ROLE capstone_owner;
+CREATE SCHEMA capstone AUTHORIZATION capstone_owner;
+SET search_path = capstone;
+
+CREATE DOMAIN sha256 AS text CHECK (VALUE ~ '^[0-9a-f]{64}$');
+
+CREATE TABLE schema_migration (
+  version      int PRIMARY KEY,
+  name         text NOT NULL,
+  applied_utc  timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE artifact (
+  sha256          sha256 PRIMARY KEY,
+  bytes           bigint NOT NULL CHECK (bytes >= 0),
+  kind            text   NOT NULL,  -- manifest, rgb_h265, depth_u16_zst, frames_csv, calib_json,
+                                    -- onnx, alls, calib_set, har, hef, profiler_report,
+                                    -- keypoints_parquet, log, postproc_config
+  original_name   text   NOT NULL,
+  registered_utc  timestamptz NOT NULL DEFAULT now(),
+  meta            jsonb  NOT NULL DEFAULT '{}'
+);
+
+CREATE TABLE artifact_location (
+  sha256    sha256 NOT NULL REFERENCES artifact,
+  store     text   NOT NULL,        -- ws:/data/corpus, edgesim:/data, truenas:capstone
+  rel_path  text   NOT NULL,
+  seen_utc  timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (sha256, store, rel_path)
+);
+
+CREATE TABLE environment (
+  env_id            sha256 PRIMARY KEY,   -- hash of canonical {hardware, software}
+  host_role         text NOT NULL CHECK (host_role IN
+                      ('workstation','edgesim','edge_board','compile_host')),
+  hostname          text NOT NULL,
+  cpu_cores         int,
+  mem_mb            int,
+  kernel            text,
+  hailort_version   text,
+  hailo_fw_version  text,
+  hardware          jsonb NOT NULL,       -- CPU model, PCIe slot, Hailo serial, camera MxIDs
+  software          jsonb NOT NULL,       -- python, package freeze hash, depthai, DFC
+  captured_utc      timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE capture_session (
+  session_id    sha256 PRIMARY KEY,       -- sha256 of manifest.json
+  session_code  text NOT NULL,            -- S001, P000
+  kind          text NOT NULL CHECK (kind IN ('pilot','calibration','evaluation')),
+  subject_code  text NOT NULL,            -- P01; never a name
+  move          text NOT NULL,
+  lighting      text NOT NULL,
+  orientation   text NOT NULL,
+  utc_start     timestamptz NOT NULL,
+  utc_end       timestamptz,
+  rel_dir       text NOT NULL,            -- relative to corpus root
+  env_id        sha256 NOT NULL REFERENCES environment,
+  supersedes    sha256 REFERENCES capture_session,
+  manifest      jsonb NOT NULL,
+  extra         jsonb NOT NULL DEFAULT '{}'
+);
+
+CREATE TABLE capture_camera (
+  session_id        sha256 NOT NULL REFERENCES capture_session,
+  camera_key        text NOT NULL,        -- front, side, side2
+  mxid              text NOT NULL,
+  rgb_frames        int,
+  rgb_gaps          int,
+  rgb_skipped_to_i  int,
+  depth_frames      int,
+  depth_gaps        int,
+  error             text,
+  PRIMARY KEY (session_id, camera_key)
+);
+
+CREATE TABLE model_build (
+  build_id                sha256 PRIMARY KEY,  -- hash of canonical compile spec
+  model_name              text    NOT NULL,    -- yolov8s_pose
+  optimization_level      int     NOT NULL CHECK (optimization_level BETWEEN 0 AND 4),
+  compression_ratio_4bit  numeric NOT NULL,    -- 0, 0.3, 0.6 (DFC mapping: see spec)
+  input_w                 int     NOT NULL,
+  input_h                 int     NOT NULL,
+  dfc_version             text    NOT NULL,
+  model_zoo_ref           text    NOT NULL,    -- branch@commit
+  onnx_sha256             sha256  NOT NULL REFERENCES artifact,
+  alls_sha256             sha256  REFERENCES artifact,
+  calib_set_sha256        sha256  NOT NULL REFERENCES artifact,
+  hef_sha256              sha256  NOT NULL REFERENCES artifact,
+  compile_env_id          sha256  NOT NULL REFERENCES environment,
+  started_utc             timestamptz NOT NULL,
+  ended_utc               timestamptz,
+  supersedes              sha256 REFERENCES model_build,
+  spec                    jsonb NOT NULL,      -- full alls/yaml params as resolved
+  profiler                jsonb NOT NULL DEFAULT '{}',
+  extra                   jsonb NOT NULL DEFAULT '{}'
+);
+CREATE INDEX ON model_build (hef_sha256);
+
+CREATE TABLE eval_run (
+  run_id            sha256 PRIMARY KEY,   -- hash of canonical run spec incl. input hashes + start
+  backend           text NOT NULL CHECK (backend IN ('hailo8','openvino_cpu','fp32_reference')),
+  build_id          sha256 REFERENCES model_build,
+  model_name        text NOT NULL,
+  session_id        sha256 NOT NULL REFERENCES capture_session,
+  camera_key        text NOT NULL,
+  env_id            sha256 NOT NULL REFERENCES environment,
+  code_tree_sha256  sha256 NOT NULL,      -- hash of the harness source tree as run
+  started_utc       timestamptz NOT NULL,
+  ended_utc         timestamptz,
+  frames_in         int,
+  frames_out        int,
+  fps               numeric,
+  latency_p50_ms    numeric,
+  latency_p95_ms    numeric,
+  latency_p99_ms    numeric,
+  power_idle_w      numeric,              -- board level, inline meter
+  power_active_w    numeric,
+  chip_power_w      numeric,              -- HailoRT reported; never mixed with board level
+  supersedes        sha256 REFERENCES eval_run,
+  spec              jsonb NOT NULL,
+  metrics           jsonb NOT NULL DEFAULT '{}',
+  extra             jsonb NOT NULL DEFAULT '{}',
+  CHECK ((backend = 'hailo8') = (build_id IS NOT NULL))
+);
+
+CREATE TABLE fidelity (
+  run_id                sha256  NOT NULL REFERENCES eval_run,
+  reference_run_id      sha256  NOT NULL REFERENCES eval_run,
+  threshold_mm          numeric NOT NULL,
+  analysis_code_sha256  sha256  NOT NULL,
+  mean_dev_mm           numeric,
+  p95_dev_mm            numeric,
+  agreement_rate        numeric,
+  detection_rate        numeric,
+  velocity_var          numeric,
+  computed_utc          timestamptz NOT NULL DEFAULT now(),
+  detail                jsonb NOT NULL DEFAULT '{}',   -- per-joint summary; per-frame in Parquet
+  PRIMARY KEY (run_id, reference_run_id, threshold_mm, analysis_code_sha256)
+);
+
+CREATE TABLE run_artifact (
+  run_table  text   NOT NULL CHECK (run_table IN
+               ('capture_session','model_build','eval_run','fidelity')),
+  run_id     sha256 NOT NULL,
+  sha256     sha256 NOT NULL REFERENCES artifact,
+  role       text   NOT NULL,   -- input_rgb, input_depth, input_calib, hef, har_parsed,
+                                -- har_optimized, postproc_config, keypoints_out, log
+  direction  text   NOT NULL CHECK (direction IN ('input','output')),
+  PRIMARY KEY (run_table, run_id, sha256, role)
+);
+CREATE INDEX ON run_artifact (sha256);
+
+CREATE TABLE run_note (
+  note_id    bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  run_table  text   NOT NULL,
+  run_id     sha256 NOT NULL,
+  flag       text   NOT NULL CHECK (flag IN ('exclude','suspect','info')),
+  note       text   NOT NULL,
+  noted_utc  timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX ON run_note (run_id);
+
+INSERT INTO schema_migration (version, name) VALUES (1, 'init');
+#+end_src
+
+** 2b. Freeze guard
+Second layer behind the insert-only grants: stops UPDATE, DELETE and TRUNCATE even for the
+owner or a superuser, unless a session deliberately sets =capstone.allow_mutation=.
+#+begin_src sql :tangle sql/002_freeze.sql
+SET ROLE capstone_owner;
+SET search_path = capstone;
+
+CREATE FUNCTION forbid_mutation() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF current_setting('capstone.allow_mutation', true) = 'on' THEN
+    RETURN COALESCE(NEW, OLD);
+  END IF;
+  RAISE EXCEPTION '% on %.% refused: records are frozen', TG_OP, TG_TABLE_SCHEMA, TG_TABLE_NAME;
+END $$;
+
+DO $$
+DECLARE t text;
+BEGIN
+  FOREACH t IN ARRAY ARRAY['schema_migration','artifact','artifact_location','environment',
+                           'capture_session','capture_camera','model_build','eval_run',
+                           'fidelity','run_artifact','run_note'] LOOP
+    EXECUTE format('CREATE TRIGGER %I BEFORE UPDATE OR DELETE ON capstone.%I
+                    FOR EACH ROW EXECUTE FUNCTION capstone.forbid_mutation()', t || '_frozen', t);
+    EXECUTE format('CREATE TRIGGER %I BEFORE TRUNCATE ON capstone.%I
+                    FOR EACH STATEMENT EXECUTE FUNCTION capstone.forbid_mutation()', t || '_no_truncate', t);
+  END LOOP;
+END $$;
+
+INSERT INTO schema_migration (version, name) VALUES (2, 'freeze guard');
+#+end_src
+
+** 2c. Analysis view
+Hailo runs joined to build parameters, footage conditions, environment and fidelity, with
+excluded and superseded runs removed. This is the starting point for graphs.
+#+begin_src sql :tangle sql/003_views.sql
+SET ROLE capstone_owner;
+SET search_path = capstone;
+
+CREATE VIEW v_hailo_fidelity AS
+SELECT b.model_name, b.optimization_level, b.compression_ratio_4bit, b.dfc_version,
+       s.session_code, s.move, s.lighting, s.orientation, e.camera_key,
+       env.host_role, env.cpu_cores, env.mem_mb, env.hailort_version, env.hailo_fw_version,
+       e.fps, e.latency_p50_ms, e.latency_p95_ms, e.latency_p99_ms,
+       e.power_active_w - e.power_idle_w AS power_delta_w, e.chip_power_w,
+       f.threshold_mm, f.mean_dev_mm, f.p95_dev_mm, f.agreement_rate,
+       f.detection_rate, f.velocity_var,
+       e.run_id, f.reference_run_id, b.build_id, b.hef_sha256
+FROM eval_run e
+JOIN model_build b      USING (build_id)
+JOIN capture_session s  USING (session_id)
+JOIN environment env    USING (env_id)
+JOIN fidelity f         ON f.run_id = e.run_id
+WHERE s.kind = 'evaluation'
+  AND NOT EXISTS (SELECT 1 FROM run_note n WHERE n.run_id = e.run_id AND n.flag = 'exclude')
+  AND NOT EXISTS (SELECT 1 FROM eval_run x WHERE x.supersedes = e.run_id);
+
+INSERT INTO schema_migration (version, name) VALUES (3, 'analysis view');
+#+end_src
+
+** 2d. Grants
+#+begin_src sql :tangle sql/004_grants.sql
+SET search_path = capstone;
+GRANT USAGE ON SCHEMA capstone TO capstone_writer, capstone_reader;
+GRANT SELECT, INSERT ON ALL TABLES    IN SCHEMA capstone TO capstone_writer;
+GRANT USAGE          ON ALL SEQUENCES IN SCHEMA capstone TO capstone_writer;
+GRANT SELECT         ON ALL TABLES    IN SCHEMA capstone TO capstone_reader;
+
+ALTER DEFAULT PRIVILEGES FOR ROLE capstone_owner IN SCHEMA capstone
+  GRANT SELECT, INSERT ON TABLES TO capstone_writer;
+ALTER DEFAULT PRIVILEGES FOR ROLE capstone_owner IN SCHEMA capstone
+  GRANT USAGE ON SEQUENCES TO capstone_writer;
+ALTER DEFAULT PRIVILEGES FOR ROLE capstone_owner IN SCHEMA capstone
+  GRANT SELECT ON TABLES TO capstone_reader;
+
+ALTER ROLE capstone_writer IN DATABASE capstone SET search_path = capstone;
+ALTER ROLE capstone_reader IN DATABASE capstone SET search_path = capstone;
+#+end_src
+
+** 2e. Apply
+Mac:
+#+begin_src bash
+rsync -av sql/ db:~/sql/
+#+end_src
+VM 104, one file at a time:
+#+begin_src bash
+sudo -u postgres psql -v ON_ERROR_STOP=1 -f ~/sql/000_roles.sql
+#+end_src
+#+begin_src bash
+for f in 001_schema 002_freeze 003_views 004_grants; do
+  sudo -u postgres psql -v ON_ERROR_STOP=1 -d capstone -f ~/sql/$f.sql || break
+done
+sudo -u postgres psql -d capstone -c 'TABLE capstone.schema_migration;'
+#+end_src
+(If =postgres= cannot read =~max/sql=, copy the files to =/tmp= first.)
+
+** 2f. Promoting a JSON field later (pattern)
+New migration file, e.g. =sql/005_promote_exposure.sql=:
+#+begin_src sql
+SET ROLE capstone_owner;
+ALTER TABLE capstone.capture_session
+  ADD COLUMN exposure_us int GENERATED ALWAYS AS ((manifest->>'exposure_us')::int) STORED;
+INSERT INTO capstone.schema_migration (version, name) VALUES (5, 'promote exposure_us');
+#+end_src
+Existing rows fill automatically; no UPDATE is needed, so the freeze guard is not touched.
+
+* Step 3 — Remote access (VM 104)
+#+begin_src bash
+sudo tee -a /etc/postgresql/17/main/pg_hba.conf <<'EOF'
+# capstone clients (VLAN 86)
+hostssl capstone capstone_writer,capstone_reader VM102_V86/32 scram-sha-256
+hostssl capstone capstone_writer                 VM103_V86/32 scram-sha-256
+EOF
+sudo systemctl reload postgresql
+#+end_src
+VM 103 gets writer only: it publishes, it does not analyze.
+
+* Step 4 — Verify the freeze
+VM 104:
+#+begin_src bash
+sudo -u postgres psql -d capstone <<'EOF'
+SET ROLE capstone_writer;
+INSERT INTO capstone.artifact (sha256, bytes, kind, original_name)
+  VALUES (repeat('0',64), 0, 'test', 'freeze-check');
+UPDATE capstone.artifact SET bytes = 1 WHERE sha256 = repeat('0',64);
+RESET ROLE;
+UPDATE capstone.artifact SET bytes = 1 WHERE sha256 = repeat('0',64);
+EOF
+#+end_src
+Expect: insert OK; writer UPDATE → =permission denied=; superuser UPDATE →
+=UPDATE on capstone.artifact refused: records are frozen=.
+The test row stays as a permanent marker; flag it so analysis ignores it:
+#+begin_src bash
+sudo -u postgres psql -d capstone -c "INSERT INTO capstone.run_note (run_table, run_id, flag, note) VALUES ('capture_session', repeat('0',64), 'exclude', 'freeze-check row');"
+#+end_src
+
+* Step 5 — Client setup (VM 102 and VM 103)
+#+begin_src bash
+cat > ~/.pg_service.conf <<'EOF'
+[capstone]
+host=192.168.86.40
+port=5432
+dbname=capstone
+user=capstone_writer
+sslmode=require
+EOF
+#+end_src
+#+begin_src bash
+touch ~/.pgpass && chmod 600 ~/.pgpass
+echo '192.168.86.40:5432:capstone:capstone_writer:PASSWORD' >> ~/.pgpass   # edit in place, not in history
+#+end_src
+On VM 102 add a =[capstone_ro]= section with =user=capstone_reader= for notebooks.
+
+Python (CAPSTONE_EGRESS ON, separate =publish= env so =capture= stays pinned):
+#+begin_src bash
+uv venv ~/envs/publish --python 3.11
+source ~/envs/publish/bin/activate
+uv pip install "psycopg[binary]" pandas pyarrow
+python -c "import psycopg; c=psycopg.connect(service='capstone'); print(c.execute('select version()').fetchone())"
+#+end_src
+VM 102 only: =sudo apt install -y postgresql-client= for =psql service=capstone_ro=.
+
+* Step 6 — Provenance contract (rules the Python code must follow)
+1. Hash every input at the moment of use (immediately before loading), and re-hash after
+   the run. A mismatch marks the run =suspect=.
+2. Register each file: =artifact= (INSERT ... ON CONFLICT DO NOTHING), =artifact_location=
+   (store + relative path), then =run_artifact= with role and direction.
+3. Snapshot the environment at run start: =hailortcli fw-control identify= (firmware,
+   serial), HailoRT version, =nproc=, =free -m=, kernel, package freeze hash. Hash the
+   canonical JSON → =env_id=.
+4. =code_tree_sha256= = hash of the harness source tree as executed (rsync excludes =.git=,
+   so a commit hash alone cannot prove what ran).
+5. Write records locally first (outbox); publish to the DB as a separate step. A run never
+   fails because VM 104 is unreachable.
+
+** Checking a run from the workstation
+#+begin_src sql
+\set run 'RUN_ID'
+SELECT ra.direction, ra.role, a.kind, a.sha256, al.store, al.rel_path
+FROM run_artifact ra
+JOIN artifact a USING (sha256)
+LEFT JOIN artifact_location al USING (sha256)
+WHERE ra.run_table = 'eval_run' AND ra.run_id = :'run'
+ORDER BY ra.direction, ra.role;
+#+end_src
+#+begin_src bash
+sha256sum /data/models/yolov8s_pose_o2_c03.hef      # must equal the hef row above
+#+end_src
+
+* Step 7 — Nightly logical dump (VM 104)
+Writes to =/var/backups/pg= (created in [[file:vm104_db_host_setup.org]]); TrueNAS pulls it.
+#+begin_src bash
+sudo tee /usr/local/bin/pg-dump-capstone <<'EOF'
+#!/bin/sh
+set -eu
+DEST=/var/backups/pg
+TS=$(date -u +%Y%m%dT%H%M%SZ)
+pg_dump -Fc -d capstone -f "$DEST/capstone_$TS.dump"
+pg_dumpall --globals-only --no-role-passwords > "$DEST/globals_$TS.sql"
+cd "$DEST" && sha256sum "capstone_$TS.dump" "globals_$TS.sql" > "SHA256SUMS_$TS"
+find "$DEST" -type f -mtime +14 -delete
+EOF
+sudo chmod 755 /usr/local/bin/pg-dump-capstone
+#+end_src
+#+begin_src bash
+sudo tee /etc/systemd/system/pg-dump-capstone.service <<'EOF'
+[Unit]
+Description=Logical dump of the capstone database
+Requires=postgresql.service
+After=postgresql.service
+
+[Service]
+Type=oneshot
+User=postgres
+UMask=0027
+ExecStart=/usr/local/bin/pg-dump-capstone
+EOF
+sudo tee /etc/systemd/system/pg-dump-capstone.timer <<'EOF'
+[Unit]
+Description=Nightly capstone dump
+
+[Timer]
+OnCalendar=*-*-* 02:00:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+#+end_src
+#+begin_src bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now pg-dump-capstone.timer
+sudo systemctl start pg-dump-capstone.service
+ls -l /var/backups/pg
+#+end_src
+=Persistent=true= runs a missed dump at the next boot, since VM 104 is often off overnight.
+Passwords are not in the dump; reset them with =\password= after a restore.
+
+* Step 8 — Restore drill (do once now, then after schema changes)
+#+begin_src bash
+cd /var/backups/pg && sudo -u postgres sha256sum -c "$(ls -t SHA256SUMS_* | head -1)"
+#+end_src
+#+begin_src bash
+LATEST=$(ls -t /var/backups/pg/capstone_*.dump | head -1)
+sudo -u postgres createdb -O capstone_owner capstone_restore_test
+sudo -u postgres pg_restore -d capstone_restore_test "$LATEST"
+#+end_src
+#+begin_src bash
+for db in capstone capstone_restore_test; do
+  sudo -u postgres psql -d $db -Atc "SELECT '$db', count(*) FROM capstone.artifact UNION ALL SELECT '$db', count(*) FROM capstone.eval_run;"
+done
+sudo -u postgres dropdb capstone_restore_test
+#+end_src
+Counts must match. Restore from a TrueNAS copy follows the same steps after copying the
+dump back to VM 104.
+
+* Open Items
+- [ ] Confirm DFC mapping of the 4-bit ratios {0, 0.3, 0.6} before the first =model_build= insert.
+- [ ] Decide whether edgesim CPU/RAM limits vary between runs; if so they are already
+      columns in =environment=.
+- [ ] Write =capstone_tools/publish.py= (hashing, environment snapshot, outbox, insert).
+- [ ] Back-fill pilot sessions T000–T002 as =kind=pilot= to exercise the publisher.
+- [ ] Restore drill completed and recorded here.
+
+* Change Log
+- 2026-11-10: Schema v1 designed (tables, freeze guard, analysis view, grants); not yet applied.
