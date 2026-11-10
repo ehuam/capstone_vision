@@ -1,0 +1,314 @@
+#+TITLE: Capstone-Workstation (VM 102) — Host Preparation, VM Build, eGPU Operation Runbook
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-11-10 Tue>
+#+STARTUP: overview
+#+Property: header-args :eval no
+
+Purpose: get a brand-new Capstone-Workstation VM operational on prod-node1 with the RTX 5070 Ti
+eGPU, record why each choice was made, and keep a change log of how the setup evolved.
+Not covered here: the Hailo DFC installation details ([[file:hailo_dfc_workstation_bringup.org]]),
+network topology ([[file:topology.org]]), and diagnosing a faulty card ([[file:egpu.org]]).
+Conventions: "(confirm)" marks a value or command I reconstructed or have not verified against
+the live system; check it against =qm config 102= or the actual file before relying on it.
+Times: host local unless marked UTC. Guest clock is UTC. Offset guest-minus-host is +5 h since
+DST ended on 2026-11-01 (it was +4 h before). Verify with =date= on both before correlating logs.
+
+* Quick Reference
+| Item | Value |
+|------+-------|
+| Host | prod-node1: Minisforum MS-01, i9-13900H, 62 GiB RAM, Proxmox VE 9.1.1, kernel 6.17.2-1-pve, ZFS rpool |
+| Host constraints | Secure Boot on (kernel lockdown blocks setpci); AER firmware-first; no internet (VLAN 70); one VM at a time |
+| VM | 102 Capstone-Workstation (hostname capstone-ws), Ubuntu 22.04.5, kernel 5.15.0-202-generic held |
+| Resources | CPU host, 16 cores, no affinity; 49152 MB, balloon 0; 200 GB local-zfs, ext4, no LVM |
+| Firmware | q35 / OVMF; efidisk pre-enrolled-keys=0 (guest Secure Boot off) |
+| Network | net0 VLAN 86 (DHCP 192.168.86.102, enp6s18); net1 VLAN 85 (static 192.168.85.20/24, enp6s19, no gateway) |
+| Cameras | OAK-D PoE on 192.168.85.101 and .102 |
+| eGPU | Razer Core X V2 on Thunderbolt port 0, device 0-1 "Core X V2"; RTX 5070 Ti GB203 [10de:2c05], audio [10de:22e9] |
+| PCI path | 00:07.0, 03:00.0, 04:00.0, 05:00.0 (GPU 0000:05:00.0, audio 0000:05:00.1); IOMMU group holds only these two |
+| Guest GPU stack | open kernel modules, driver 580.178.04, compute capability 12.0; torch 2.11.0+cu128 |
+| Time | chrony, single source 192.168.86.1 |
+| SSH | key id_ed25519_capstone_ws, client alias =ws=, password auth off |
+| Other VMs | 101 ATX-Production; 103 Capstone-EdgeSim (4 cores, 8192 MB, Hailo-8 at 0000:01:00.0 passed through) |
+
+* Design Choices
+| Decision | Choice | Why | Revisit if |
+|----------+--------+-----+------------|
+| Concurrency | Never run VMs 101, 102 and 103 together | Shared host resources, and AER is firmware-first: a fatal PCIe error can silently reset the host | Host RAM or cores grow, or AER handling changes |
+| CPU and memory | host CPU type, 16 vCPU, no affinity, 48 GB, balloon off | VFIO pins guest RAM so ballooning gives nothing; pinning was dropped once one-VM-at-a-time became the rule | Another VM must run alongside |
+| Firmware | q35 plus OVMF, guest Secure Boot off | Needed for PCIe passthrough. Guest Secure Boot off most likely avoids signing the DKMS NVIDIA modules (rationale inferred, confirm) | Module signing is adopted |
+| Disk | 200 GB local-zfs, ext4, no LVM | Simple guest; ZFS snapshots are the only backup while PBS is disabled | NAS and PBS return |
+| Networking | Two NICs: VLAN 86 for egress, VLAN 85 isolated for cameras, no gateway on 85 | Camera traffic stays on its own L2 network; verified by 100% loss to the other subnets | Camera layout changes |
+| Time | chrony with a single source, 192.168.86.1 | One consistent clock for capture timestamps | More sources are allowed through the firewall |
+| Kernel | 5.15.0-202-generic held | Stable target for the NVIDIA DKMS build | Driver needs a newer kernel |
+| GPU driver | nvidia-headless-580-server-open, 580.178.04 | Blackwell requires the open kernel modules | Newer driver branch |
+| Guest power management | RTD3 off, persistence on | Defaults (DynamicPowerManagement=3, power/control=auto) were genuine misconfigurations found during the incident, though not the cause | Card or driver changes |
+| Host-side guards | power/control on along the path, reset_method flr, vfio_pci disable_idle_d3=Y | Carried over from the incident as insurance. Not proven necessary for the 5070 Ti | Minimal set is determined (open item) |
+| No link capping | No setpci, no bwctrl Gen3 cap | setpci is blocked by lockdown; bwctrl gave unreliable results | Lockdown policy changes |
+| DFC | CPU-only; optimization levels above 0 need an external GPU | DFC 3.34 uses TF 2.18 with CUDA 12.5.1, which cannot target Blackwell sm_120 | A DFC release supports sm_120, or a supported cluster GPU is confirmed |
+| Environments | Four separate uv envs (see Software Environments) | capture stays frozen for provenance; DFC pins its own dependencies; torch needs cu128 | Environments drift or merge needs arise |
+| Hailo model zoo | Worktree on tag v2.20.0, not a branch | Tag is immutable; the v2.x line targets Hailo-8 with DFC 3.x; master is the 5.x line | A newer 2.x tag matches a newer DFC |
+| Mac Studio | Not part of the pipeline | One reference platform (VM 102) for FP32 reference and analysis | A need for Apple-silicon runs appears |
+| SSH | Key-only | Reduces exposure; the VM sits on a lab VLAN with camera access | none |
+
+* Prerequisites and Operating Rules
+1. One VM at a time. Stop the others before starting VM 102.
+2. Shut the VM down before powering the enclosure off, never the reverse.
+3. After any enclosure power-on, the Thunderbolt device is unauthorized and the runtime guards are
+   reset; redo "Routine eGPU Bring-Up".
+4. Take a ZFS snapshot before and after each major change.
+5. Record hashes, versions and commit IDs for anything that feeds results (see Software Environments).
+
+* Part A: Host Preparation (prod-node1)
+** A.1 Passthrough configuration files
+| File | Purpose |
+|------+---------|
+| /etc/modprobe.d/vfio-egpu.conf | vfio-pci ids. May still list the 4070 Ti SUPER IDs (10de:2705, 10de:22bb); the 5070 Ti is 10de:2c05 and 10de:22e9 (open item) |
+| /etc/modprobe.d/blacklist-egpu.conf | Blacklists nouveau and nvidiafb |
+| /etc/modules-load.d/vfio.conf | vfio, vfio_iommu_type1, vfio_pci |
+| initramfs | Rebuilt and synced to both ESPs (E3C3-0DC9, E3C3-9E88) |
+| /etc/udev/rules.d/90-hailo8-noreset.rules | Pre-existing (2026-10-27): disables resets for the Hailo-8 passthrough |
+
+#+begin_src sh
+cat /etc/modprobe.d/vfio-egpu.conf
+# intended content for the 5070 Ti (confirm the file's current format first):
+# options vfio-pci ids=10de:2c05,10de:22e9
+update-initramfs -u -k all        # (confirm the command used)
+proxmox-boot-tool refresh         # syncs both ESPs (confirm)
+# reboot, then verify both functions are bound to vfio-pci
+lspci -nnk -s 05:00
+#+end_src
+Proxmox binds vfio-pci at VM start regardless of this file, so a stale ID list does not block
+bring-up, but fix it to keep the host consistent.
+
+** A.2 Thunderbolt
+- Security level "user"; bolt is not installed, so authorization is manual after every enclosure
+  power-on.
+#+begin_src sh
+for d in /sys/bus/thunderbolt/devices/*; do
+  echo "$d $(cat $d/device_name 2>/dev/null) auth=$(cat $d/authorized 2>/dev/null)"; done
+echo 1 > /sys/bus/thunderbolt/devices/0-1/authorized      # 0-1 = Razer on TB port 0
+#+end_src
+
+** A.3 Storage and backups
+- VM disks on local-zfs; snapshots are the only backup.
+- PBS storage is disabled while the NAS is off (=pvesm set proxmox-backup --disable 1=).
+  Re-enable and take a PBS backup when the NAS is on.
+
+** A.4 Network
+- Bridge vmbr1 carries VLAN 85 (cameras) and VLAN 86 (egress). prod-node1 itself has no
+  internet (VLAN 70); host updates need a scoped update path.
+
+* Part B: Create VM 102
+Reconstructed template; compare with =qm config 102= and fix any difference (confirm).
+#+begin_src sh
+qm create 102 --name Capstone-Workstation --ostype l26 \
+  --machine q35 --bios ovmf --efidisk0 local-zfs:1,efitype=4m,pre-enrolled-keys=0 \
+  --cpu host --cores 16 --memory 49152 --balloon 0 \
+  --scsihw virtio-scsi-single --scsi0 local-zfs:200 \
+  --net0 virtio,bridge=vmbr1,tag=86 --net1 virtio,bridge=vmbr1,tag=85 \
+  --cdrom local:iso/<ubuntu-22.04.5-server-iso> --agent enabled=1
+qm config 102 | grep -E 'net0|net1'        # record both MAC addresses
+#+end_src
+Recorded MACs: net0 BC:24:11:6A:C5:CF, net1 BC:24:11:3E:E7:54.
+Do not set CPU affinity (removed on 2026-10-29). NIC model: confirm against the live config.
+
+* Part C: Guest OS Baseline
+** C.1 Install
+1. Ubuntu Server 22.04.5. Hostname capstone-ws.
+2. enp6s18 on DHCP (192.168.86.102). The installer's manual address on enp6s19 did not persist;
+   fix it in netplan (below).
+3. First boot reports 5.15.0-202-generic with one default route via 192.168.86.1.
+
+** C.2 Network persistence
+#+begin_src sh
+# /etc/cloud/cloud.cfg.d/99-disable-network-config.cfg
+network: {config: disabled}
+#+end_src
+#+begin_src yaml
+# /etc/netplan/60-vlan85.yaml  (reconstructed, confirm)
+network:
+  version: 2
+  ethernets:
+    enp6s19:
+      addresses: [192.168.85.20/24]      # no gateway on the camera VLAN
+#+end_src
+
+** C.3 SSH
+- Install the key with an explicit identity: =ssh-copy-id -i ~/.ssh/id_ed25519_capstone_ws.pub=.
+  Without =-i=, ssh-copy-id installed the agent's "Proxmox i9 Production Server" key
+  (found and removed on 2026-10-29).
+- /etc/ssh/sshd_config.d/10-no-password.conf: =PasswordAuthentication no=.
+- The =ws= alias exists only on the client; it does not resolve from inside the VM.
+
+** C.4 Packages, time, kernel hold
+#+begin_src sh
+sudo apt update && sudo apt full-upgrade
+sudo apt install qemu-guest-agent curl vim chrony build-essential dkms linux-headers-5.15.0-202-generic
+# chrony: single source 192.168.86.1 (/etc/chrony/sources.d/sg5100.sources); pool lines disabled
+sudo apt-mark hold linux-image-5.15.0-202-generic linux-headers-5.15.0-202-generic \
+  linux-image-generic linux-headers-generic       # also the generic metapackages (confirm exact names)
+#+end_src
+
+** C.5 Baseline verification (before any GPU)
+#+begin_src sh
+grep -c avx /proc/cpuinfo                      # expect 16 (cpu type host)
+curl -sI https://archive.ubuntu.com | head -1  # HTTP 200 over VLAN 86
+for ip in 192.168.20.1 192.168.70.1 192.168.70.10 192.168.60.10 192.168.10.6; do
+  ping -c3 -W2 $ip | tail -2; done             # expect 100% loss (isolation); retest .60.10 with the NAS on
+ping -c3 192.168.85.101; ping -c3 192.168.85.102   # cameras, about 0.6 ms
+chronyc sources                                # expect ^* 192.168.86.1
+#+end_src
+From the host: =qm agent 102 ping= answers about 60 s after boot.
+
+** C.6 Snapshot points
+post-install, base-os, pre-egpu, egpu-attached. Planned: egpu-5070ti-working.
+
+* Part D: First-Time eGPU Attach and Guest Driver
+** D.1 Host side
+Follow "Routine eGPU Bring-Up" steps 1 to 5, then:
+#+begin_src sh
+qm set 102 --hostpci0 0000:05:00,pcie=1
+#+end_src
+** D.2 Guest side
+#+begin_src sh
+sudo apt install nvidia-headless-580-server-open     # DKMS build; open modules (Blackwell)
+#+end_src
+Persistent guest changes:
+| File or action | Purpose |
+|----------------+---------|
+| /etc/modprobe.d/nvidia-no-rtd3.conf | =options nvidia NVreg_DynamicPowerManagement=0x00= |
+| /etc/udev/rules.d/80-nvidia-no-runtime-pm.rules | Sets power/control=on for PCI vendor 10de (confirm rule text) |
+| /etc/systemd/system/nvidia-persistenced.service.d/10-persistence-on.conf | Drops =--no-persistence-mode= from the stock unit (confirm override text) |
+| initramfs | Rebuild after the modprobe change |
+Before these were in place the guest had DynamicPowerManagement=3 and power/control=auto.
+
+** D.3 Verify
+#+begin_src sh
+nvidia-smi --query-gpu=name,driver_version,compute_cap,pcie.link.gen.current,pcie.link.width.current,power.draw,temperature.gpu --format=csv
+source ~/envs/torch-cuda/bin/activate
+python -c "import torch; print(torch.__version__, torch.version.cuda, torch.cuda.is_available(), torch.cuda.get_device_capability(0))"
+#+end_src
+Expected: RTX 5070 Ti, 580.178.04, compute capability 12.0, torch cu128 with CUDA available.
+
+* Routine eGPU Bring-Up (after an enclosure power-on or a host reboot)
+Runtime settings below are lost on host reboot or enclosure power-off; none are persisted yet.
+1. Only VM 102 may run: =qm list=.
+2. Power the enclosure on, then authorize it (A.2). =auth= reads 0 until you do.
+3. Confirm enumeration and the path:
+#+begin_src sh
+lspci -D -nn | grep -i nvidia          # expect 0000:05:00.0 [10de:2c05] and 0000:05:00.1 [10de:22e9]
+readlink -f /sys/bus/pci/devices/0000:05:00.0   # expect 00:07.0, 03:00.0, 04:00.0, 05:00.0
+G=$(basename $(readlink /sys/bus/pci/devices/0000:05:00.0/iommu_group)); ls /sys/kernel/iommu_groups/$G/devices
+#+end_src
+   If the path or address differs (other TB port or replug), update =hostpci0= to match.
+4. Apply the guards:
+#+begin_src sh
+echo Y > /sys/module/vfio_pci/parameters/disable_idle_d3
+for d in 0000:00:07.0 0000:03:00.0 0000:04:00.0 0000:05:00.0 0000:05:00.1; do
+  echo on > /sys/bus/pci/devices/$d/power/control; done
+echo flr > /sys/bus/pci/devices/0000:05:00.0/reset_method
+#+end_src
+   Defaults seen on 2026-11-10 before this step: power/control=auto on all five devices,
+   reset_method "flr bus", disable_idle_d3 N.
+5. Idle AER baseline (read 1 of the dating protocol in [[file:egpu.org]]):
+#+begin_src sh
+lspci -vvv -s 04:00.0 | grep -E 'LnkSta:|CESta|UESta'
+lspci -vvv -s 05:00.0 | grep -E 'LnkSta:|DevSta|UESta|CESta'
+#+end_src
+6. Start with the journal following, in a second shell:
+#+begin_src sh
+journalctl -k -f | grep -iE 'vfio|aer|pcieport|thunderbolt'
+qm start 102
+#+end_src
+   Failure signature: "vfio_bar_restore: reset recovery" on the host plus Xid 79 in the guest.
+7. If it fails, do not retry repeatedly: follow "Recovery between attempts" in [[file:egpu.org]]
+   (VM shut down, enclosure power cycle, re-authorize, guards, baseline).
+8. Cold power-cycle test (3 of 3 clean before calling the setup reproducible):
+| Run | Date and time | TB auth | Guards | VM start | nvidia-smi | AER read 1 | AER read 2 | AER read 3 | AER read 4 | Result |
+|-----+---------------+---------+--------+----------+------------+------------+------------+------------+------------+--------|
+| 1/3 | | | | | | | | | | |
+| 2/3 | | | | | | | | | | |
+| 3/3 | | | | | | | | | | |
+
+* Software Environments and Repositories
+| Env (uv) | Python | Role | Notes |
+|----------+--------+------+-------|
+| hailo-dfc | 3.10.12 | Hailo Dataflow Compiler 3.34.0: parse, optimize, compile, emulator, hailomz. Also the ONNX split and parity checks | TF 2.18.0, onnx 1.16.0, onnxruntime 1.18.0, numpy 1.26.4. Freeze before and after installing anything (the zoo's requirements could move TF, numpy, onnx or protobuf) |
+| capture | 3.11 | OAK-D recorder. Frozen for corpus provenance | depthai 3.11.0, rtmlib 0.0.16, onnx 1.23.2, onnxruntime 1.31.1; three OpenCV wheels at mixed versions (opencv-python, -contrib-python, -python-headless) can overwrite each other's cv2 |
+| onnx-tools | 3.11 (confirm) | Checkpoint downloads (rtmlib, huggingface_hub), hashing, FP32 reference runs | Contents to confirm |
+| torch-cuda | confirm | PyTorch FP32 reference on the 5070 Ti; Ultralytics if a fine-tune is needed | torch 2.11.0+cu128, CUDA 12.8, compute capability (12, 0) |
+
+| Repository | State |
+|------------+-------|
+| ~/scripts/hailo_model_zoo | Main checkout on master, which is the 5.x line (DFC 5.5.0) for Hailo-10/15. Do not build Hailo-8 models from it |
+| ~/capstone/hailo_mz_v2.20.0 | Worktree at tag v2.20.0, commit 4a189d6ee6c99bdb19a70d998b49a86d25ac61c7. README badges say DFC 3.34.0 and HailoRT 4.24.0 |
+
+Provenance policy: freeze each env into the artifacts folder, record each model's source URL,
+download date and SHA-256, and record the zoo commit hash. Keep HailoRT on the edge at 4.24.0
+to match the toolchain that produces the HEFs.
+#+begin_src sh
+for e in hailo-dfc onnx-tools torch-cuda capture; do
+  uv pip freeze --python ~/envs/$e/bin/python > ~/capstone/artifacts/env-$e.txt; done
+#+end_src
+
+* Verification Checklist
+| Check | Expected | Last result |
+|-------+----------+-------------|
+| Guest sees the GPU | RTX 5070 Ti, driver 580.178.04, compute capability 12.0 | 2026-11-10 pass; idle about 30 C |
+| Torch sees the GPU | torch 2.11.0+cu128, CUDA available, capability (12, 0) | 2026-11-10 pass |
+| Link as reported | Gen4 x4 (card is capable of more; the enclosure sets x4) | 2026-11-10 reported Gen4 x4 |
+| Host journal at VM start | Only vfio enable and function-level resets; no BAR restore, no AER, no TB drop | 2026-11-10 clean |
+| Ramp to load | Idle 3-4 W to 300 W; temperature climbs and flattens; no sustained pviol or tviol; pci errs 0 | 2026-11-10 first 2.5 min: 55 to 71 C, pci errs 0 |
+| 30 min sustained load | No Xid, no uncorrectable errors | pending |
+| Host-to-device copy rate | record GB/s through the Thunderbolt tunnel | pending |
+| AER after load, slot 04:00.0 | CESta clear, UESta clear | 2026-11-10 partial: RxErr+ Rollover+ Timeout+, BadTLP-, UESta clear (undated) |
+| AER after load, GPU 05:00.0 | All clear | 2026-11-10 partial: all clear |
+| Baseline network and time | See C.5 | 2026-10-29 pass |
+
+* Troubleshooting Pointers
+| Symptom | Likely cause and next step |
+|---------+----------------------------|
+| No NVIDIA device in lspci after enclosure power-on | Device not authorized (auth=0); authorize 0-1, wait, recheck. If still absent, check =dmesg= for thunderbolt and pci lines and power-cycle the enclosure |
+| =GPU= variable empty in scripts, or lspci usage error | Enumeration failed earlier; fix authorization first |
+| hostpci0 missing from =qm config 102= | Re-add with the address found in step 3 of the routine bring-up |
+| nvidia-smi fails in the guest after a VM start | Check =dkms status=, =lsmod grep nvidia=, and dmesg for Xid or NVRM lines. Then use the recovery procedure in egpu.org |
+| Xid 79 or "fallen off the bus" | Stop; shut the VM down; enclosure power cycle; follow egpu.org |
+| =ssh ws= fails inside the VM | The alias is client-side only |
+| DFC prints "No GPU chosen and no suitable GPU found" | Expected for DFC. The line on 2026-11-10 was seen with the eGPU off (open item) |
+| Bridge window "cannot fit" lines in the host journal at hot-plug | Kernel hotplug sizing of the 64-bit prefetchable window (448 MB assigned vs 768 MB requested). Did not block the GPU; likely limits the host-visible BAR size, not compute |
+
+* Open Items
+- [ ] Update vfio-egpu.conf to the 5070 Ti IDs (10de:2c05, 10de:22e9); rebuild initramfs; sync both ESPs; reboot; confirm both functions bind to vfio-pci.
+- [ ] Finish the 30 min load test; record the host-to-device GB/s, final AER reads, nvidia-smi replay counters; add numbers to the verification table.
+- [ ] Date the slot-port sticky bits (RxErr+ Rollover+ Timeout+) with the four-read protocol across the 3 cold cycles. Escalate if BadTLP+, CmpltTO+, speed or width drops, a link-down line, or an Xid appears.
+- [ ] Decide which guards the 5070 Ti actually needs; then persist them in one udev rule (TB authorization by unique_id, power/control, reset_method).
+- [ ] 3 of 3 cold power-cycle runs clean.
+- [ ] Snapshot VM 102 in the working 5070 Ti state; PBS backup when the NAS is on.
+- [ ] Re-run the 192.168.60.10 isolation test from VM 102 with the NAS on.
+- [ ] Confirm DFC behavior with the 5070 Ti attached (expected: no suitable GPU; the observed message was with the eGPU off).
+- [ ] Get the cluster GPU details (=nvidia-smi --query-gpu=name,driver_version,compute_cap --format=csv=) and container policy; DFC optimization above level 0 depends on a DFC-supported GPU.
+- [ ] Confirm the onnx-tools and torch-cuda env contents and Python versions; dedupe OpenCV in new envs.
+- [ ] Documentation drift: topology.org (VLAN 86, cisco gi14, VLAN 85 trunks), firewall.org (stale Venus i9-12900H section), inventory.org (VM 102 entry, Hailo-DFC-Node label), and removal of the Mac Studio from any pipeline description.
+
+* Change Log
+| Date | Change | Reason | Ref |
+|------+--------+--------+-----|
+| 2026-10-27 | Hailo-8 noreset udev rule verified; AER found to be firmware-first | Hailo passthrough stability; fatal errors can reset the host | host notes |
+| 2026-10-29 | VM 102 created: 12 vCPU pinned to cores 0-11, 48 GB, 200 GB | Initial plan | Part B |
+| 2026-10-29 | Cores changed to 16, affinity removed | One VM at a time is the rule | Design Choices |
+| 2026-10-29 | PBS storage disabled | NAS off, backup errors | A.3 |
+| 2026-10-29 | cloud-init network disabled; netplan 60-vlan85.yaml added | Installer's manual enp6s19 address did not persist | C.2 |
+| 2026-10-29 | Stray SSH key removed; password auth off | ssh-copy-id without -i installed the agent's key | C.3 |
+| 2026-10-29 | Kernel 5.15.0-202 held; DKMS toolchain installed | Stable DKMS target | C.4 |
+| 2026-10-29 | Driver 580.178.04 installed as the open kernel modules (nvidia-headless-580-server-open) | Open modules are the ones Blackwell requires, so they carried over to the 5070 Ti | D.2 |
+| 2026-10-29 | Guest RTD3 off; persistence on | DynamicPowerManagement=3 and power/control=auto found; persistence-off re-init failed | [[file:egpu.org]] |
+| 2026-10-29 | Gen3 cap via bwctrl tried, then abandoned | setpci blocked by lockdown; bwctrl hung the core before Linux; unclean test | [[file:egpu.org]] |
+| 2026-10-30 | Host rebooted; enclosure on TB port 0; GPU reseated, slot cleaned | PCI path changed from 00:07.2 to 00:07.0; physical checks | [[file:egpu.org]] |
+| 2026-11-01 | ZOTAC 4070 Ti SUPER replaced by RTX 5070 Ti | Incident concluded: the card is defective | [[file:egpu.org]] |
+| 2026-11-01 | DFC 3.34.0 kept CPU-only | CUDA 12.5.1 cannot target sm_120 | D / Design Choices |
+| 2026-11-10 | Mac Studio dropped from the design; VM 102 is the single workstation | One reference platform | Design Choices |
+| 2026-11-10 | Hailo model zoo worktree created at tag v2.20.0 (4a189d6e) | Matches DFC 3.34.0 and the Hailo-8 line; master is 5.x | Software Environments |
+| 2026-11-10 | Enclosure powered on; 0-1 authorized; guards re-applied (defaults were auto, flr bus, disable_idle_d3 N); VM started | Runtime settings reset on power-on | Routine bring-up |
+| 2026-11-10 | Guest sees the 5070 Ti; torch cu128 sees it; load test started | Replacement card bring-up | Verification |
+| 2026-11-10 | Clock offset note corrected to +5 h | DST ended 2026-11-01 | header |
+| 2026-11-10 | Runbook and incident report split into separate files | One file per purpose | this file, [[file:egpu.org]] |
