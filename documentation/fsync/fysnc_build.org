@@ -1,0 +1,238 @@
+#+TITLE: FSYNC Trigger Box — Purchase Record & Functional Objectives
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-11-06 Fri>
+#+STARTUP: overview
+
+Capstone hardware doc. Network context (VLAN 85, switch ports, camera IPs) lives in
+the home-network docs: [[file:topology.org]], [[file:inventory.org]]. This file covers
+the FSYNC box only: what was bought, why, and what it must do once built.
+Build instructions are deliberately NOT here — they will be derived from the
+Functional Objectives section.
+
+* Purpose
+A self-built, PoE-powered hardware trigger box that sends a common frame-sync
+(FSYNC) pulse to the OAK-D S2 PoE cameras over their M8 auxiliary connectors, so
+the sensors start exposure at the same moment on every frame. The goal is
+frame-aligned multi-view capture for pose estimation (Latin dance movement).
+
+** Scope and camera coverage
+| Camera                  | FSYNC capable | Role with this box                                  |
+|-------------------------+---------------+-----------------------------------------------------|
+| OAK-D S2 PoE AF (Side)  | Yes (FSIN)    | Synced via channel 1                                |
+| Second OAK-D S2 PoE AF  | Yes           | Planned purchase; would be synced via channel 2     |
+| OAK-D PoE S1 (Front)    | No FSIN       | Not synced by this box; stays a third, unsynced view |
+
+The box has two trigger channels to cover the current S2 plus the planned second S2.
+
+** Design summary (no build steps)
+- Power: a single PoE cable from a VLAN 85 PoE switch port → PoE splitter (12 V out)
+  → reverse-polarity diode + resettable fuse → 12 V rail.
+- 12 V rail feeds the gate driver (FSYNC drive level) and a 5 V switching
+  regulator for the microcontroller.
+- Control: W5500-EVB-Pico (RP2040 + hardwired Ethernet) generates the sync timing
+  and is reachable over wired Ethernet on VLAN 85. No Wi-Fi.
+- Drive: TC4427 dual low-side gate driver level-shifts the Pico's 3.3 V GPIO to a
+  ~12 V pulse, because S2-generation PoE cameras need FSYNC HIGH > 10 V.
+- Output: per channel, a pluggable 3-position terminal block (FSYNC, isolated
+  FSYNC GND, GND) → Phoenix M8 8-pin open-ended cable → camera.
+- Enclosure: Hammond ABS box; M16 cable glands for the two camera cables, an IP67
+  RJ45 bulkhead for the network/PoE cable, and panel-mounted status LEDs.
+
+* Purchases
+
+** Mouser — final cart (submitted 2026-11-05)
+Merchandise $552.82 · Shipping $12.99 · Est. tariff $19.04 · *Total $584.85*
+
+|----------------------+----------------------+---------------------------------------------+-----+--------+--------+--------------------------------------------------|
+| Mouser #             | Mfr. #               | Description                                 | Qty |   Unit |   Ext. | Role in build                                    |
+|----------------------+----------------------+---------------------------------------------+-----+--------+--------+--------------------------------------------------|
+| 950-W5500-EVB-PICO   | W5500-EVB-PICO       | WIZnet RP2040 + W5500 Ethernet board        |   1 |  11.25 |  11.25 | Controller; sync timing + network control        |
+| 579-TC4427ACPA       | TC4427ACPA           | Microchip 1.5 A dual gate driver, DIP-8     |   2 |   1.78 |   3.56 | 3.3 V → 12 V FSYNC drive (1 used, 1 spare)       |
+| 575-11043308         | 110-43-308-41-001000 | Mill-Max 8-pin DIP socket                   |   2 |   1.88 |   3.76 | Socket for TC4427 (replaceable)                  |
+| 919-R-78E5.0-0.5     | R-78E5.0-0.5         | RECOM 5 V 0.5 A switching regulator, SIP    |   1 |   3.65 |   3.65 | 12 V → 5 V for the Pico                          |
+| 650-RXEF050          | RXEF050              | Littelfuse 0.5 A PPTC resettable fuse       |   2 |   0.44 |   0.88 | Input overcurrent protection (1 + spare)         |
+| 863-1N5819RLG        | 1N5819RLG            | onsemi 1 A 40 V Schottky, DO-41             |   2 |   0.55 |   1.10 | Reverse-polarity protection (1 + spare)          |
+| 485-373              | 373                  | Adafruit breadboard-friendly 2.1 mm DC jack |   2 |   0.95 |   1.90 | 12 V input from splitter, board-mounted          |
+| 485-368              | 368                  | Adafruit 2.1 mm female barrel → screw term. |   1 |   2.00 |   2.00 | Backup 12 V input path (no soldering)            |
+| 80-C322C105K5R5TA    | C322C105K5R5TA       | KEMET 1 µF 50 V X7R, LS 5.08 mm             |   3 |   1.78 |   5.34 | Driver supply decoupling                         |
+| 80-C320C104K5R       | C320C104K5R5TA       | KEMET 0.1 µF 50 V X7R, LS 2.54 mm           |   5 |   0.90 |   4.50 | High-frequency decoupling                        |
+| 667-EEU-FR1H100      | EEU-FR1H100          | Panasonic 10 µF 50 V electrolytic           |   3 |   0.41 |   1.23 | Bulk capacitance on 12 V / 5 V rails             |
+| 603-MFR-25FBF52-100R | MFR-25FBF52-100R     | YAGEO 100 Ω 1/4 W 1%                        |  10 |  0.042 |   0.42 | Series resistor on each FSYNC output             |
+| 603-MFR-25FBF52-10K  | MFR-25FBF52-10K      | YAGEO 10 kΩ 1/4 W 1%                        |  20 |  0.042 |   0.84 | Pull-downs on driver inputs (safe at boot)       |
+| 603-MFR-25FBF52-150R | MFR-25FBF52-150R     | YAGEO 150 Ω 1/4 W 1%                        |   5 |   0.10 |   0.50 | LED current limiting                             |
+| 604-WP7113GD         | WP7113GD             | Kingbright 5 mm green diffused LED          |   2 |   0.23 |   0.46 | Status indicators                                |
+| 749-CR-175           | CR-175               | BIVAR 5 mm LED clip & ring, black nylon     |   3 |   0.22 |   0.66 | Panel-mount LEDs on enclosure                    |
+| 485-1609             | 1609                 | Adafruit Perma-Proto half-size PCB          |   2 |   4.50 |   9.00 | Circuit board (1 + spare)                        |
+| 200-SSW12001TS       | SSW-120-01-T-S       | Samtec 20-pos socket strip                  |   2 |   2.13 |   4.26 | Socket the Pico (removable)                      |
+| 200-TSW12007TS       | TSW-120-07-T-S       | Samtec 20-pos header strip                  |   2 |   0.99 |   1.98 | Pico headers                                     |
+| 651-1757255          | 1757255              | Phoenix 3-pos 5.08 mm header                |   2 |   0.90 |   1.80 | Per-channel camera output connector (board side) |
+| 651-1757022          | 1757022              | Phoenix 3-pos 5.08 mm screw plug            |   4 |   2.71 |  10.84 | Mating plugs (2 used, 2 spare)                   |
+| 651-1404149          | 1404149              | Phoenix SAC-8P-5,0-PUR/M 8FS SH, 5 m        |   2 |  63.07 | 126.14 | M8 8-pin camera trigger cables (shielded)        |
+| 651-3203024          | 3203024              | Phoenix AI 0,25-6 YE ferrule, 0.25 mm²      |  50 |   0.35 |  17.50 | Terminate M8 cable conductors                    |
+| 58-53111010          | 53111010             | LAPP SKINTOP ST-M 16×1.5 gland, grey        |   2 |   2.64 |   5.28 | Camera cable entry (4.5–10 mm clamp)             |
+| 58-52103010          | 52103010             | LAPP SKINDICHT SM-M 16×1.5 locknut          |   2 |   0.83 |   1.66 | Gland locknuts                                   |
+| 17-WPBHC5E           | WPBHC5E              | L-com Cat5e RJ45 IP67 bulkhead coupler      |   1 |  38.76 |  38.76 | PoE/network entry into enclosure                 |
+| 546-1591ES-BK        | 1591ESBK             | Hammond ABS box 190×110×56.7 mm, black      |   1 |  11.51 |  11.51 | Enclosure                                        |
+| 485-4685             | 4685                 | Adafruit M3 nylon screw & standoff set      |   1 |  16.95 |  16.95 | Mount board(s) in enclosure                      |
+| 485-1311             | 1311                 | Adafruit 22 AWG solid hookup wire set       |   1 |  15.95 |  15.95 | Board wiring                                     |
+| 485-3197             | 3197                 | Adafruit Stickvise PCB vise                 |   1 |  41.50 |  41.50 | Tool — hold board while soldering                |
+| 651-1212034          | 1212034              | Phoenix CRIMPFOX 6 ferrule crimper          |   1 | 207.64 | 207.64 | Tool — ferrule crimping (long-term shop tool)    |
+|----------------------+----------------------+---------------------------------------------+-----+--------+--------+--------------------------------------------------|
+| Total                |                      |                                             |     |        | 552.82 |                                                  |
+#+TBLFM: @>$7=vsum(@2..@-1);%.2f
+
+** Amazon — order (2026-11-06)
+Total $129.82
+
+| Item                                                   | SKU / Model     | Qty |   Ext. | Role in build                                       |
+|--------------------------------------------------------+-----------------+-----+--------+-----------------------------------------------------|
+| TP-Link Omada PoE splitter, Gigabit, 12/9/5 V          | TL-POE10R       |   1 |  10.99 | PoE in → data + 12 V out (set to 12 V)              |
+| 3M 5925 VHB double-sided tape, 1/2" × 18 ft            | US5925-13-1A    |   1 |   9.49 | Mount splitter / adapter inside enclosure           |
+| Panduit ABMM-A-C20 adhesive cable tie mounts (100)     | ABMM-A-C20      |   1 |  33.00 | Cable management / strain relief inside enclosure   |
+| Ginsco 580-pc 2:1 heat shrink kit                      | WB-A580L        |   1 |   7.59 | Insulate joints, cable shield drain, unused wires   |
+| M35 5% cobalt metric jobber drill set, 1–10 mm (19 pc) | GZZT-001        |   1 |  23.99 | Tool — metric pilot and small holes                 |
+| Performance Tool T-handle tapered reamer set (2 pc)    | W2967           |   1 |  18.78 | Tool — open holes to final size (1/8"–7/8")         |
+| KOTTO helping hands, 4 arms, weighted base             | BZ-AP0P-VJ8Z    |   1 |  25.98 | Tool — hold wires/cables while soldering            |
+|--------------------------------------------------------+-----------------+-----+--------+-----------------------------------------------------|
+| Total                                                  |                 |     | 129.82 |                                                     |
+#+TBLFM: @>$4=vsum(@2..@-1);%.2f
+
+** Tools already on hand
+- Norseman Super Premium Magnum 29-pc drill set (46962), 1/16"–1/2", 135° split point.
+
+** Project cost
+| Source   |   Amount |
+|----------+----------|
+| Mouser   |   584.85 |
+| Amazon   |   129.82 |
+|----------+----------|
+| Total    |   714.67 |
+#+TBLFM: @>$2=vsum(@2..@-1);%.2f
+
+Tools (Crimpfox, Stickvise, drill/reamer sets, helping hands) account for about
+$318 of this and carry over to future projects.
+
+** Substitution log (original order 282792548 → final cart)
+| Original                        | Problem                         | Replaced with                       | Notes                                        |
+|---------------------------------+---------------------------------+-------------------------------------+----------------------------------------------|
+| 1404148 M8 cable, 3 m           | Backordered to 16-Dec           | 1404149, 5 m                        | Same cable family; can be cut to length      |
+| C320C105K5R5TA 1 µF (2.54 mm)   | Backordered to 28-Dec           | C322C105K5R5TA (5.08 mm)            | Same value/voltage/dielectric                |
+| 53111200 M12 gland, black       | Backordered                     | 53111010 M16 gland, grey            | Grey M12 (53111000) also out of stock        |
+| 52103000 M12 locknut            | No longer needed                | 52103010 M16 locknut                |                                              |
+| PJ-002A DC jack (2.0 mm pin)    | Loose fit on 2.1 mm plug        | Adafruit 373 + 368                  | Switchcraft RAPC722X tried; blade pins       |
+| (none)                          | No reverse-polarity protection  | 1N5819RLG                           | Added                                        |
+| (none)                          | RJ45 plug won't pass M16 gland  | L-com WPBHC5E bulkhead              | Added when power moved to PoE                |
+| (none)                          | Pico not PoE-capable            | TP-Link TL-POE10R (Amazon)          | Added                                        |
+
+* Functional Objectives
+Each objective states what must be true when the box is finished. Verification
+criteria are the pass/fail checks. Build instructions are to be written later
+from these.
+
+** Power
+- OBJ-PWR-01 :: The box is powered entirely from one PoE (802.3af) cable. No
+  separate wall adapter.
+  - Verify: box operates normally with only the RJ45 cable connected.
+- OBJ-PWR-02 :: The internal supply rail measures 12 V nominal under load.
+  - Verify: 11.4–12.6 V at the driver supply pin with both channels running.
+- OBJ-PWR-03 :: The microcontroller receives a regulated 5 V from the 12 V rail.
+  - Verify: 4.75–5.25 V at the Pico's VSYS input.
+- OBJ-PWR-04 :: A reversed or mis-wired 12 V input does not damage any component.
+  - Verify: reverse-polarity condition draws no current into the rails.
+- OBJ-PWR-05 :: A short on either camera output, or on the rail, is limited by the
+  resettable fuse and recovers once removed.
+- OBJ-PWR-06 :: Total draw stays well within the 802.3af budget (~13 W at the PD).
+  - Verify: measured box consumption < 3 W.
+
+** Sync output
+- OBJ-SYNC-01 :: Two independent FSYNC output channels, each able to trigger one
+  OAK-D S2 PoE camera.
+- OBJ-SYNC-02 :: Output HIGH level exceeds 10 V at the camera end of a 5 m cable;
+  LOW is 0 V.
+  - Verify: scope or meter at the M8 end of the cable, both levels within spec.
+- OBJ-SYNC-03 :: Pulse rate matches the cameras' configured frame rate and is
+  adjustable (at minimum 30 and 60 fps).
+  - Verify: measured frequency within ±0.1% of the set value.
+- OBJ-SYNC-04 :: Both channels fire simultaneously, with skew between channels
+  negligible relative to one frame period.
+  - Verify: two-channel scope capture; skew < 10 µs.
+- OBJ-SYNC-05 :: Pulse width is configurable and stays within the camera's
+  accepted FSYNC timing.
+- OBJ-SYNC-06 :: Outputs are inactive (LOW) during power-up, reset, and firmware
+  flashing. No spurious triggers.
+  - Verify: no edges on either output from power-on until sync is commanded.
+- OBJ-SYNC-07 :: Each output is wired to the camera's correct M8 pins (FSYNC,
+  isolated FSYNC GND, GND), per that camera model's spec sheet.
+- OBJ-SYNC-08 :: Cameras configured in FSYNC INPUT mode capture frames whose
+  timestamps align on every frame.
+  - Verify: depthai capture from both S2 cameras with matched frame timestamps
+    over a sustained session (≥ 10 min) with no drift.
+
+** Network and control
+- OBJ-NET-01 :: Wired Ethernet only, on VLAN 85 (CAPSTONE_VISION). No Wi-Fi.
+- OBJ-NET-02 :: Static IP in 192.168.85.0/24, recorded in inventory.org.
+- OBJ-NET-03 :: Reachable from the capstone VM and Mac Studio on VLAN 85. VLAN 85
+  stays pure L2 (no gateway, no routing); the box adds no new routing path.
+- OBJ-NET-04 :: Sync can be started, stopped, and its rate and pulse width changed
+  over the network, without physical access.
+- OBJ-NET-05 :: The box reports its current state (running/stopped, rate, pulse
+  width) when queried.
+- OBJ-NET-06 :: Control is scriptable from capstone_tools (the ./oak CLI).
+- OBJ-NET-07 :: On power loss and restore, the box returns to a known, documented
+  default state (outputs inactive until commanded, or a stored default).
+
+** Indicators
+- OBJ-IND-01 :: One LED shows power is present.
+- OBJ-IND-02 :: One LED shows sync output is active.
+- OBJ-IND-03 :: Both LEDs are visible from outside the closed enclosure.
+
+** Enclosure and mechanical
+- OBJ-MECH-01 :: All electronics are fully enclosed in the Hammond 1591ESBK.
+- OBJ-MECH-02 :: Each camera cable enters through an M16 gland, sealed and
+  strain-relieved; pulling on a cable puts no load on the terminal blocks.
+- OBJ-MECH-03 :: The network/PoE cable enters through the IP67 RJ45 bulkhead.
+- OBJ-MECH-04 :: Board(s) are mounted on nylon standoffs; nothing moves when the
+  box is shaken.
+- OBJ-MECH-05 :: The splitter is fixed in place, and internal wiring is routed and
+  secured so it can't touch hot or sharp parts.
+- OBJ-MECH-06 :: The Pico and TC4427 are socketed, so either can be replaced
+  without desoldering.
+- OBJ-MECH-07 :: Camera cables disconnect at the board by unplugging the 3-pos
+  plug, with no tools beyond a screwdriver.
+- OBJ-MECH-08 :: All holes are clean and round, with no cracks in the ABS.
+
+** Wiring quality and safety
+- OBJ-WIRE-01 :: Every stranded conductor going into a screw terminal has a
+  crimped ferrule.
+- OBJ-WIRE-02 :: Unused M8 conductors are individually insulated and cannot short.
+- OBJ-WIRE-03 :: Cable shield drains connect at the enclosure end only, to avoid a
+  ground loop through the PoE cameras.
+- OBJ-WIRE-04 :: All exposed solder joints and splices are covered with heat shrink.
+
+** Documentation and replicability
+- OBJ-DOC-01 :: Schematic produced with a tool that renders publication-quality
+  figures (for the org → LaTeX export), not ASCII.
+- OBJ-DOC-02 :: Pin mapping table for each channel: terminal block position →
+  M8 pin → cable wire colour.
+- OBJ-DOC-03 :: Firmware source is version-controlled alongside capstone_tools.
+- OBJ-DOC-04 :: Another person could rebuild the box from this BOM, the
+  schematic, and the build instructions.
+
+* Open Items
+- [ ] Cancel original Mouser order 282792548 (otherwise duplicate shipment).
+- [ ] Confirm M8 pinout for the OAK-D S2 PoE AF from its spec sheet. Luxonis docs
+      conflict on FSYNC pin (pin 1 on the Y-Adapter page vs pin 2 on the
+      hardware-sync page).
+- [ ] Confirm FSYNC trigger polarity and pulse-width limits for the S2 PoE AF.
+- [ ] Get panel cutout size for the L-com WPBHC5E (including any anti-rotation flat).
+- [ ] Get panel hole size for the BIVAR CR-175 LED clip.
+- [ ] Confirm the 1404149 cable's outer diameter falls in the M16 gland's
+      4.5–10 mm clamp range, and that its conductors are 0.25 mm² to match the ferrules.
+- [ ] Cable ties for the Panduit mounts: not in either order.
+- [ ] 2 × short Cat6 patch cables (bulkhead → splitter, splitter → W5500): not in
+      either order.
+- [ ] Choose the switch and port for the box: a VLAN 85 access port with PoE.
+      Depends on the capture-room move (cisco-1st-floor gi5–gi14 now, or the
+      capture-room PoE switch later). Record it in topology.org.
+- [ ] Decide on a second OAK-D S2 PoE AF (needed to use channel 2).
+- [ ] Assign the box's static IP and add it to inventory.org.
