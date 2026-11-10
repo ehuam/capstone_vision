@@ -1,7 +1,7 @@
 #+TITLE: Quantization and Compression Trade-offs for Real-Time 3D Human Pose Estimation on Embedded AI Accelerators
 #+SUBTITLE: A Dance Movement Case Study --- Capstone Proposal (CSC 300 / CSC 303)
 #+AUTHOR: Edgar Huamantla @@latex:\\[4pt]{\small Advisor: Tzer (Jordan) Hung Low}@@
-#+DATE: Revised 3 November 2026
+#+DATE: Revised 10 November 2026
 #+LANGUAGE: en
 #+OPTIONS: toc:nil num:t H:3 ^:{} broken-links:mark
 #+STARTUP: overview
@@ -106,9 +106,9 @@ explicitly so the fidelity results are interpreted correctly.
 | Role                 | Hardware / software                                                                                                                                                                                      |
 |----------------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | Sensors              | Two Luxonis OAK-D PoE stereo-depth cameras (front and side, approximately orthogonal), powered and networked through a PoE switch on an isolated Layer-2 network; cameras run no pose inference |
-| Capture host         | Ubuntu 22.04 virtual machine on the lab hypervisor, one switch hop from the cameras; dedicated corpus storage                                                                                             |
-| FP32 reference       | Workstation PyTorch inference: Mac Studio (M1 Ultra) and/or the capture/compile VM with an NVIDIA RTX 5070 Ti; one platform is fixed for all reference predictions                                                |
-| Compile host         | Hailo Dataflow Compiler 3.34.0 on Ubuntu 22.04 x86 (see Risks: GPU requirement)                                                                                                                         |
+| Capture host         | Ubuntu 22.04 virtual machine on the lab hypervisor, one switch hop from the cameras; dedicated corpus storage; the same machine hosts the FP32 reference and the compiler                                                                                             |
+| FP32 reference       | Workstation PyTorch inference on the capture/compile VM (NVIDIA RTX 5070 Ti, Blackwell, attached over Thunderbolt); a single platform is used for all reference predictions                                                |
+| Compile host         | Hailo Dataflow Compiler 3.34.0 with Hailo Model Zoo tag v2.20.0 (the Hailo-8 line) on Ubuntu 22.04 x86 (see Risks: GPU requirement)                                                                                                                         |
 | Edge target          | AAEON UP Squared Pro (Intel Pentium N4200, 4C/4T, 8 GB LPDDR4, 64 GB eMMC) with a Hailo-8 M.2 module (HM218B1C2LA, Key B+M 2280, 26 TOPS INT8), HailoRT 4.24.0                                             |
 | Edge proxy           | Ubuntu 22.04 VM on a Minisforum MS-01 (Intel i9-13900H) with the Hailo-8 passed through via PCIe/IOMMU, constrained to the board's instruction set, core count and memory                                |
 | Lighting             | Two flicker-tested 305 W bi-color LED monolights through 90 cm softboxes with grids; incident lux meter for documenting each lighting condition                                                         |
@@ -172,6 +172,14 @@ is sampled sparsely across many short takes spanning every move, lighting condit
 orientation rather than drawn from one continuous recording. Full-precision reference
 predictions are then established and the metric suite is fixed.
 
+Calibration frames are decoded, rotated upright and letterboxed to the model input with the
+same preprocessing used at inference (padding value 114, centered), so the compiler collects
+activation ranges on the data the deployed model sees. Before the corpus sessions, pilot
+recordings (capture validation, exposure bracket and lighting tests, and one investigator
+take used to check full-precision keypoint behavior on the camera geometry) fix the file
+format and the calibration pipeline. Pilot recordings are never used as calibration or
+evaluation data.
+
 *** Capture Protocol
 #+begin_src dot :file figures/capture.pdf
 digraph capture {
@@ -184,19 +192,17 @@ digraph capture {
   s2  [label=<<B>OAK-D S2 (side)</B><BR/>192.168.85.102>];
   sw  [label=<<B>PoE switch</B><BR/>Catalyst C1300<BR/>VLAN 85 (isolated L2)>];
   hv  [label=<<B>Proxmox host</B><BR/>Minisforum MS-01<BR/>vmbr1 (VLAN 85/86)>];
-  vm  [label=<<B>Capture host VM</B><BR/>192.168.85.20<BR/>recorder &rarr; 800 GB corpus disk>];
-  mac [label=<<B>Mac Studio</B><BR/>analysis &amp; preview>, style="rounded,dashed"];
+  vm  [label=<<B>Capture host VM</B><BR/>192.168.85.20<BR/>recorder &rarr; 800 GB corpus disk<BR/>also FP32 reference + compiler>];
 
   s1 -> sw [label=" PoE"];
   s2 -> sw [label=" PoE"];
   sw -> hv [label=" 1 GbE trunk"];
   hv -> vm;
-  vm -> mac [label=" post-session copy", style=dashed];
 }
 #+end_src
 
 #+NAME: fig:capture
-#+CAPTION: Capture data path. Camera traffic stays on one switch; the analysis workstation receives recordings only after each session.
+#+CAPTION: Capture data path. Camera traffic stays on one switch; recordings are written to the capture host's corpus disk, where the reference and compile steps also run.
 #+ATTR_LATEX: :width \linewidth :placement [htbp]
 #+RESULTS:
 [[file:figures/capture.pdf]]
@@ -214,7 +220,7 @@ the camera and depth is stored losslessly (Table [[tab:capture]]).
 | Color              | 1280\times720 at 30 fps; H.265 encoded on-camera, variable bitrate (20 Mbps cap), keyframe every 30 frames, no B-frames               |
 | Depth              | 640\times400 stereo pair, aligned to the color camera, 640\times360 uint16 millimeters, stored raw with lossless zstd compression           |
 | Exposure           | Manual and locked per lighting preset; target \(\le\) 5--8 ms to limit motion blur; ISO, white balance and focus also locked          |
-| Orientation        | Cameras mounted in portrait; frames stored in native sensor orientation and rotated in software before inference                    |
+| Orientation        | Cameras mounted in portrait; frames stored in native sensor orientation and rotated in software before inference; the rotation direction of each camera is recorded in the session manifest                    |
 | Per-frame record   | Device sequence number, device timestamp, host-synchronized timestamp, encoded frame size and type                                     |
 | Per-session record | Factory calibration (intrinsics/extrinsics), capture parameters, software versions, clock-sync state, lighting preset and lux readings |
 | Usable data        | Begins at the later of the two cameras' first color keyframe; earlier frames are discarded                                             |
@@ -234,6 +240,10 @@ compression serves as the control. Two additional model scales (YOLOv8n-pose,
 YOLOv8m-pose) are compiled at two fixed settings each --- the level-0 control and the
 best-performing configuration from the primary sweep --- to test whether findings
 generalize across model capacity. All models use a fixed 640\times640 letterboxed input.
+The stock Model Zoo recipe for YOLOv8-pose is not uniform 8-bit: it raises the final
+convolution of each keypoint branch to 16-bit activations and weights and enables
+fine-tuning. The exact compiler script is reported with every result, so "INT8" is never
+ambiguous.
 
 #+NAME: tab:sweep
 #+CAPTION: Compilation plan (nineteen compilations).
@@ -309,8 +319,11 @@ on single-camera evaluation if this phase is not reached.
 *Compiler GPU requirement (primary).* The optimization stage of the Dataflow Compiler
 requires a supported NVIDIA GPU; without one it reduces to optimization level 0, defeating
 the compression study. The lab GPU (RTX 5070 Ti, Blackwell) is not supported by the
-compiler's CUDA stack, so the compiler currently runs CPU-only. Whether explicit levels 1--4
-complete on CPU is tested before the sweep is fixed. Mitigations, in order: an Ada-class
+compiler's CUDA stack: on 10 November 2026 stock TensorFlow 2.18, the compiler's backend, was
+verified to detect the GPU but fail at the first kernel launch, including with forced PTX
+compilation. The compiler therefore runs CPU-only. Whether explicit levels 1--4
+complete on CPU is tested before the sweep is fixed. Mitigations, in order: the university
+research cluster (access request in progress; GPU architecture to be confirmed), an Ada-class
 GPU workstation reached through a small compile service, departmental GPU-lab access, or
 short-term rental of an Ampere-class cloud instance for the optimize step only. The
 compiled =.hef= binary is portable and deploys to the edge target regardless of where it
@@ -360,19 +373,19 @@ claimed.
 :PROPERTIES:
 :CUSTOM_ID: current-status
 :END:
-As of 3 November 2026:
+As of 10 November 2026:
 
 #+ATTR_LATEX: :environment tabularx :width \textwidth :align l>{\raggedright\arraybackslash}X :booktabs t
 | Area             | Status                                                                                                                                                                                  |
 |------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| Lab environment  | Hypervisor, capture/compile VM and edge-proxy VM built and documented; isolated camera network operational                                                                             |
+| Lab environment  | Hypervisor, capture/compile/reference VM and edge-proxy VM built and documented; isolated camera network operational; RTX 5070 Ti attached to the workstation VM and held a 30-minute full-load test without errors                                                                             |
 | Accelerator      | Hailo-8 passed through to the edge proxy; end-to-end pipeline validated (MobileNetV2: compile \to =.hef= \to 1,739 FPS, 2.13 ms, chip-level 2.46 W)                                     |
-| Compiler         | DFC 3.34.0 installed (CPU-only); optimization levels above 0 not yet verified                                                                                                          |
-| Capture rig      | Both cameras on static addresses; recorder validated --- 5-minute dual-camera take, about 9,000 frames per stream, zero sequence gaps on all four streams, all color files decode cleanly |
+| Compiler         | DFC 3.34.0 installed (CPU-only; the 5070 Ti is unusable by its TensorFlow backend); Model Zoo tag v2.20.0 in use; the stock YOLOv8s-pose parses for Hailo-8; optimization levels above 0 not yet verified                                                                                                          |
+| Capture rig      | Both cameras on static addresses; recorder validated --- 5-minute dual-camera take, about 9,000 frames per stream, zero sequence gaps on all four streams, all color files decode cleanly; pilot recordings of capture validation, exposure bracket and lighting tests stored (no subject in frame yet) |
 | Throughput       | Raw dual 720p + depth limited to about 580 Mbps on the 1 GbE path (single camera about 430 Mbps); on-camera encoding adopted                                                           |
 | Encoder          | Constant bitrate found to pad frames and starve keyframes; switched to variable bitrate                                                                                                |
-| Lighting         | Room light forced 30 ms exposures at maximum gain; two-light kit and lux meter ordered; flicker, stability and matching tests planned on arrival                                       |
-| Pending          | Edge board bring-up; compiler optimization-level test; lighting acceptance; motion-blur bracket with a moving subject; IRB/department confirmation                                      |
+| Lighting         | Room light forced 30 ms exposures at maximum gain; two-light kit installed; flicker, stability and matching acceptance tests pending                                       |
+| Pending          | Pose-model selection; edge board bring-up; compiler optimization-level test; calibration pipeline on pilot data; lighting acceptance; motion-blur bracket with a moving subject; IRB/department confirmation                                      |
 
 #+PRINT_BIBLIOGRAPHY:
 
@@ -383,7 +396,8 @@ Changes relative to the submitted .docx (correct later as needed):
   the MS-01. TODO: confirm with advisor that this scope change is acceptable.
 - Compile host: GPU path rewritten (5070 Ti unsupported by DFC 3.34 → CPU-only; Ada laptop
   via compile broker added as first mitigation).
-- FP32 reference platform: TODO decide Mac Studio (MPS) vs VM 102 (CUDA); use one for all.
+- FP32 reference platform: decided, VM 102 (CUDA, RTX 5070 Ti). Mac Studio removed from the system
+  table, capture figure and caption.
 - Proposal said VM CPU "host-passthrough"; edge proxy now uses custom edge-goldmont model.
 - OpenVINO on N4200 (SSE4.2, no AVX): TODO verify the CPU plugin supports it.
 - Added capture protocol, codec controls, limitations, current status.
@@ -391,3 +405,14 @@ Changes relative to the submitted .docx (correct later as needed):
 - Bibliography: Maji 2022, Jocher 2023, Jiang 2023 added. TODO verify Lechner & Jantsch
   2025 details (IEEE Access 13, 189358–189371) against the source.
 - Empty headings from the .docx removed.
+- Added 10 Nov: calibration preprocessing and pilot-data policy (Phase 1), stock-recipe note
+  (Phase 2), tested GPU result and cluster mitigation (Risks), refreshed Current Status.
+  Details: pilot_data_and_calibration.org.
+- PENDING model decision, NOT applied: (1) heel and toe (foot direction) keypoints are not in
+  COCO-17; candidates are RTMPose Halpe-26, RTMW/DWPose 133-point, ViTPose-S (zoo, COCO-17), or
+  a fine-tuned YOLOv8s-pose with foot keypoints; RTMPose is top-down (detector plus pose, two
+  networks) and had Hailo parse failures reported; (2) YOLOv8n-pose has no stock zoo config in
+  v2.20.0, so the compile table would go from 19 to 17 if n is dropped; (3) a variant forcing
+  the keypoint outputs to 8 bits is a candidate arm; (4) optional hands group; (5) step-level
+  utility for dance learning. Abstract, pipeline figure, Phase 2 table, metrics and success
+  criteria follow once decided.
