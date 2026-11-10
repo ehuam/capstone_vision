@@ -44,7 +44,7 @@ DST ended on 2026-11-01 (it was +4 h before). Verify with =date= on both before 
 | Guest power management | RTD3 off, persistence on | Defaults (DynamicPowerManagement=3, power/control=auto) were genuine misconfigurations found during the incident, though not the cause | Card or driver changes |
 | Host-side guards | power/control on along the path, reset_method flr, vfio_pci disable_idle_d3=Y | Carried over from the incident as insurance. Not proven necessary for the 5070 Ti | Minimal set is determined (open item) |
 | No link capping | No setpci, no bwctrl Gen3 cap | setpci is blocked by lockdown; bwctrl gave unreliable results | Lockdown policy changes |
-| DFC | CPU-only; optimization levels above 0 need an external GPU | DFC 3.34 uses TF 2.18 with CUDA 12.5.1, which cannot target Blackwell sm_120 | A DFC release supports sm_120, or a supported cluster GPU is confirmed |
+| DFC | CPU-only; optimization levels above 0 need an external GPU | DFC 3.34 uses TF 2.18 with CUDA 12.5.1. Tested 2026-11-10 in a throwaway env: stock TF 2.18 with CUDA pip libraries sees the 5070 Ti but the first kernel launch fails (CUDA_ERROR_INVALID_HANDLE), also with CUDA_FORCE_PTX_JIT=1, so it cannot compute on sm_120 (exact cause not isolated) | A DFC release supports sm_120, or a supported cluster GPU is confirmed |
 | Environments | Four separate uv envs (see Software Environments) | capture stays frozen for provenance; DFC pins its own dependencies; torch needs cu128 | Environments drift or merge needs arise |
 | Hailo model zoo | Worktree on tag v2.20.0, not a branch | Tag is immutable; the v2.x line targets Hailo-8 with DFC 3.x; master is the 5.x line | A newer 2.x tag matches a newer DFC |
 | Mac Studio | Not part of the pipeline | One reference platform (VM 102) for FP32 reference and analysis | A need for Apple-silicon runs appears |
@@ -232,7 +232,7 @@ qm start 102
 * Software Environments and Repositories
 | Env (uv) | Python | Role | Notes |
 |----------+--------+------+-------|
-| hailo-dfc | 3.10.12 | Hailo Dataflow Compiler 3.34.0: parse, optimize, compile, emulator, hailomz. Also the ONNX split and parity checks | TF 2.18.0, onnx 1.16.0, onnxruntime 1.18.0, numpy 1.26.4. Freeze before and after installing anything (the zoo's requirements could move TF, numpy, onnx or protobuf) |
+| hailo-dfc | 3.10.12 | Hailo Dataflow Compiler 3.34.0: parse, optimize, compile, emulator, hailomz. Also the ONNX split and parity checks | TF 2.18.0, onnx 1.16.0, onnxruntime 1.18.0, numpy 1.26.4. Freeze before and after installing anything (the zoo's requirements could move TF, numpy, onnx or protobuf). Zoo v2.20.0 additions on 2026-11-10 (installed under a constraints file of the existing pins, so nothing moved): omegaconf 2.3.0, opencv-python-headless 4.11.0.86, numba 0.59.0, imageio 2.36.1, motmetrics 1.4.0, detection-tools 0.3, scikit-image 0.24.0, pyquaternion 0.9.9, shapely, pycocotools, cython, scikit-learn, and nuscenes-devkit 1.2.0 with --no-deps (plus small helpers). Pillow stays 12.3.0 although the zoo asks for <=11.2.1. Run the zoo as =python -m hailo_model_zoo.main= from the worktree root; no hailomz install |
 | capture | 3.11 | OAK-D recorder. Frozen for corpus provenance | depthai 3.11.0, rtmlib 0.0.16, onnx 1.23.2, onnxruntime 1.31.1; three OpenCV wheels at mixed versions (opencv-python, -contrib-python, -python-headless) can overwrite each other's cv2 |
 | onnx-tools | 3.11 (confirm) | Checkpoint downloads (rtmlib, huggingface_hub), hashing, FP32 reference runs | Contents to confirm |
 | torch-cuda | confirm | PyTorch FP32 reference on the 5070 Ti; Ultralytics if a fine-tune is needed | torch 2.11.0+cu128, CUDA 12.8, compute capability (12, 0) |
@@ -241,6 +241,11 @@ qm start 102
 |------------+-------|
 | ~/scripts/hailo_model_zoo | Main checkout on master, which is the 5.x line (DFC 5.5.0) for Hailo-10/15. Do not build Hailo-8 models from it |
 | ~/capstone/hailo_mz_v2.20.0 | Worktree at tag v2.20.0, commit 4a189d6ee6c99bdb19a70d998b49a86d25ac61c7. README badges say DFC 3.34.0 and HailoRT 4.24.0 |
+
+| Model artifact | Source and state | SHA-256 |
+|----------------+------------------+---------|
+| yolov8s_pose.onnx | Hailo zoo S3, PoseEstimation/yolov8/yolov8s/pretrained/2023-06-11, cached in ~/.hailomz/data/models_files/; AGPL-3.0, COCO-17 | a717661f682d4c4746fe5baff9ef73d651472e62ae13ed825bb1194d7db9965f |
+| yolov8s_pose.har (parsed, hailo8, DFC 3.34.0, zoo v2.20.0) | ~/capstone/artifacts/yolov8s_pose/; 2026-11-10; output_layer3/6/9 are the 51-channel keypoint convs (conv45, conv59, conv72) that the zoo .alls sets to a16_w16 | 39b589b6857ed457b360f3f3f1fafdb58bdff358ad6b7113f7ef44d6f63c0404 |
 
 Provenance policy: freeze each env into the artifacts folder, record each model's source URL,
 download date and SHA-256, and record the zoo commit hash. Keep HailoRT on the edge at 4.24.0
@@ -276,7 +281,7 @@ for e in hailo-dfc onnx-tools torch-cuda capture; do
 | nvidia-smi fails in the guest after a VM start | Check =dkms status=, =lsmod grep nvidia=, and dmesg for Xid or NVRM lines. Then use the recovery procedure in egpu.org |
 | Xid 79 or "fallen off the bus" | Stop; shut the VM down; enclosure power cycle; follow egpu.org |
 | =ssh ws= fails inside the VM | The alias is client-side only |
-| DFC prints "No GPU chosen and no suitable GPU found" | Expected for DFC. The line on 2026-11-10 was seen with the eGPU off (open item) |
+| DFC prints "No GPU chosen" or "no suitable GPU found" | Informational. With the eGPU off it said "no suitable GPU found"; with it on, "Selected GPU 0", which is only device selection. TensorFlow in the DFC env still lists no GPU (no CUDA libraries, and TF 2.18 cannot launch kernels on sm_120 anyway) |
 | Bridge window "cannot fit" lines in the host journal at hot-plug | Kernel hotplug sizing of the 64-bit prefetchable window (448 MB assigned vs 768 MB requested). Did not block the GPU; likely limits the host-visible BAR size, not compute |
 
 * Open Items
@@ -287,7 +292,7 @@ for e in hailo-dfc onnx-tools torch-cuda capture; do
 - [ ] 3 of 3 cold power-cycle runs clean. (Deferred.)
 - [ ] Snapshot VM 102 in the working 5070 Ti state; PBS backup when the NAS is on. (Deferred.)
 - [ ] Re-run the 192.168.60.10 isolation test from VM 102 with the NAS on.
-- [ ] Confirm DFC behavior with the 5070 Ti attached (expected: no suitable GPU; the observed message was with the eGPU off).
+- [X] Confirm DFC behavior with the 5070 Ti attached (2026-11-10): DFC selects GPU 0 but TF has no usable GPU; a TF 2.18 probe with CUDA libraries failed at the first kernel launch. DFC optimization stays CPU-only here.
 - [ ] Get the cluster GPU details (=nvidia-smi --query-gpu=name,driver_version,compute_cap --format=csv=) and container policy; DFC optimization above level 0 depends on a DFC-supported GPU.
 - [ ] Confirm the onnx-tools and torch-cuda env contents and Python versions; dedupe OpenCV in new envs.
 - [ ] Documentation drift: topology.org (VLAN 86, cisco gi14, VLAN 85 trunks), firewall.org (stale Venus i9-12900H section), inventory.org (VM 102 entry, Hailo-DFC-Node label), and removal of the Mac Studio from any pipeline description.
@@ -314,5 +319,7 @@ for e in hailo-dfc onnx-tools torch-cuda capture; do
 | 2026-11-10 | Guest sees the 5070 Ti; torch cu128 sees it; load test started | Replacement card bring-up | Verification |
 | 2026-11-10 | 30 min load test passed; snapshot and cold power-cycle testing deferred (frozen) | Load test complete; further power testing paused by decision | Verification Checklist |
 | 2026-11-10 | vfio-egpu.conf: IDs already 10de:2c05,10de:22e9; softdep typo (vfio-pc) fixed; initramfs rebuilt and both ESPs synced | Stale-ID note was wrong; typo made the snd_hda_intel ordering rule ineffective | A.1 |
+| 2026-11-10 | TF 2.18 GPU probe on the 5070 Ti (throwaway env tf-gpu-probe) failed at the first kernel launch | Tested the sm_120 assumption behind CPU-only DFC | Design Choices |
+| 2026-11-10 | hailo-dfc env: zoo v2.20.0 dependencies added under constraints; yolov8s_pose parse for hailo8 passed (first model gate) | Needed to run the zoo's parse; no DFC pins changed | Software Environments |
 | 2026-11-10 | Clock offset note corrected to +5 h | DST ended 2026-11-01 | header |
 | 2026-11-10 | Runbook and incident report split into separate files | One file per purpose | this file, [[file:egpu.org]] |
