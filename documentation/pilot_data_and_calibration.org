@@ -1,0 +1,203 @@
+#+TITLE: Pilot Data, Calibration-Set Specification and Harness Sketch
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-11-10 Tue>
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+Purpose: say exactly what a recording contains on disk, which files a quantization
+calibration set needs, how the pilot (beta) recordings are used before the real corpus
+exists, and what a structured data harness should store. Capture-host validation is in
+[[file:pilote_recording_validation.org]]; camera bring-up in [[file:oak-poe-dual_setup.org]];
+lighting in [[file:lighting_acceptance_tests.org]]; the VM in
+[[file:capstone_workstation_runbook.org]].
+Status: draft. The harness (Part 6) is a design sketch and is not built.
+Conventions: "(confirm)" marks something reconstructed or not yet verified on the system.
+Times are UTC unless marked.
+
+* 1. Role of the pilot data
+The pilot is a beta test before the real corpus:
+1. Prove the capture path, codec, exposure and lighting (done in part; see the validation doc).
+2. Fix the on-disk contract that any later tooling, including the harness, must ingest.
+3. Exercise the calibration path end to end on a throwaway set (frame extraction,
+   preprocessing, compiler timing).
+4. Record one investigator take to check FP32 keypoint behavior, especially feet, on the
+   real camera geometry, before any model is converted for Hailo.
+
+Rule: pilot recordings never feed the final calibration set or the evaluation set. Those are
+recorded in dedicated sessions (proposal, Phase 1). Pilot-derived sets are labeled
+=throwaway= and are not reported as results.
+
+* 2. Pilot inventory (as of 2026-11-10)
+All under =/data/corpus/pilot/=. No subject appears in any of these recordings (static
+scenes, lighting and exposure tests), so none is usable for foot or pose checks.
+| Session | Kind | UTC start | Size | Notes |
+|---------+------+-----------+------+-------|
+| T000 | test | 2026-11-03 05:01:15 | 211M | Single camera (front), 20 s requested, about 31 s recorded (timer bug, fixed) |
+| T000 | test | 2026-11-03 05:03:10 | 211M | Verification re-run, single camera |
+| T001 | test | 2026-11-03 05:17:42 | 788M | Dual camera, 60 s |
+| T002 | test | 2026-11-03 05:20:39 | 3.9G | Dual camera, 300 s, zero RGB gaps |
+| T003 | test | 2026-11-03 06:03:47 | 567M | Dual camera, 60 s; subject code P01, lighting room, exposure 2000 us, ISO 800, focus 130, WB 4500 |
+| T004A | bracket | 2026-11-03 06:29:13 | 196M | Exposure bracket |
+| T004B | bracket | 2026-11-03 06:29:43 | 185M | Exposure bracket |
+| T004C | bracket | 2026-11-03 06:30:13 | 171M | Exposure bracket |
+| T005 | lighting_test | 2026-11-10 04:48:23 | 52K | No video (failed or empty take) |
+| T005 | lighting_test | 2026-11-10 04:54:41 | 168M | Lighting test |
+Counts seen with =find=: 16 =.h265=, 16 =.zst=, 32 =.csv=, 28 =.json= files. That matches 7
+dual-camera recordings plus 2 single-camera ones (confirm with the inventory script in Part 5).
+Session and kind come from the folder name =<session>_<kind>_<UTC start>=.
+
+* 3. On-disk contract for one recording
+#+begin_src text
+/data/corpus/pilot/<session>_<kind>_<UTCstart>/
+  manifest.json
+  front/   rgb.h265  rgb.csv  depth.u16.zst  depth.csv  calib.json
+  side/    rgb.h265  rgb.csv  depth.u16.zst  depth.csv  calib.json
+#+end_src
+| File | Content | Needed for calibration | Needed for evaluation |
+|------+---------+------------------------+-----------------------|
+| rgb.h265 | Raw HEVC Main elementary stream, 1280x720, 30 fps, GOP 30, no B-frames, VBR about 20 Mbps | yes (frames come from here) | yes |
+| rgb.csv | Per frame: idx, seq, ts_host, ts_dev, bytes, frame_type | yes (frame index, keyframe trim, labels) | yes (timestamps for the temporal metric) |
+| depth.u16.zst | Raw concatenated uint16 millimeter frames, 640x360, zstd | no (2D model) | yes (3D fusion) |
+| depth.csv | Per depth frame: idx, seq, ts_host, ts_dev | no | yes |
+| calib.json | Factory intrinsics and extrinsics for that camera | no | yes (projection to 3D) |
+| manifest.json | Session metadata and per-camera capture summary | yes (condition labels for stratified sampling) | yes |
+
+** Indexing rules
+- =rgb.csv= row =idx= equals the decoded frame number =n= of =rgb.h265=. Frames before the
+  first keyframe are not written (=rgb_skipped_to_I= in the manifest), so =idx 0= can have
+  a nonzero =seq= (T003 front starts at seq 30).
+- Check before use: the decoded frame count equals the =rgb.csv= row count and the manifest
+  =rgb_frames=:
+#+begin_src sh
+ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames \
+  -of csv=p=0 /data/corpus/pilot/T003_test_20261103T060347Z/front/rgb.h265
+wc -l < /data/corpus/pilot/T003_test_20261103T060347Z/front/rgb.csv     # rows + 1 header
+#+end_src
+- =ts_host= is CLOCK_MONOTONIC. =mono_to_utc_offset_s= in the manifest converts it to UTC.
+- Startup trim rule (from the validation doc): usable paired data begins at the later of the
+  two cameras' first RGB I-frame. For single-frame calibration a per-camera trim is enough.
+
+** Manifest fields
+| Field | Meaning |
+|-------+---------|
+| session, kind, subject, move | Session id, folder kind, subject code (P01), move name |
+| lighting, orientation | Lighting preset label; dancer orientation (not the camera's rotation) |
+| seconds, cam, cameras | Requested duration; "both" or one camera; camera names |
+| exposure_us, iso, focus, wb, kbps | Locked capture parameters |
+| utc_start, utc_end, mono_to_utc_offset_s, chrony | Timing and clock-sync state |
+| rgb, depth | Encoder settings; depth size, stereo input, alignment, format |
+| depthai, code_version | Software versions (T003 has code_version "unknown") |
+| summary.<cam> | ip, mxid, rgb_frames, depth_frames, rgb_gaps, depth_gaps, rgb_skipped_to_I, error |
+Gaps in the contract to close: the camera rotation is not recorded (cameras are mounted in
+portrait; frames are stored in native sensor orientation); =code_version= is not captured;
+there is no field saying whether a subject is in the frame.
+
+* 4. Calibration-set specification
+1. Source: dedicated calibration sessions only, disjoint from evaluation sessions. Pilot
+   frames are for throwaway timing sets (64 to 120 frames).
+2. Size and spread: about 1,500 frames for the real set (proposal), sampled sparsely across
+   many short takes, stratified over move, lighting preset, dancer orientation and camera.
+3. Sampling: a fixed frame stride within each take, starting after the first keyframe, with a
+   cap per take. Record the stride and the cap.
+4. Preprocessing must equal deployment preprocessing. For the Hailo model zoo =yolov8_pose=
+   path (v2.20.0): decode, rotate upright, letterbox to 640x640 with padding value 114,
+   centered (=base.yaml= has =centered: true=, not overridden for YOLOv8). Keep pixel values
+   0 to 255; the model script's normalization layer divides by 255. Store as lossless PNG.
+5. Camera rotation: cameras are in portrait. The direction (clockwise or counter-clockwise)
+   per camera is determined with a person in frame (Part 5) and then recorded in the
+   manifest. Never calibrate on frames of a sideways subject.
+6. Subject split: until a second dancer is recorded, calibration and evaluation are separated
+   by session only, not by person. State this as a limitation.
+7. Derived set layout (proposed): =/data/corpus/derived/calib/<set_id>/= holding the PNGs and
+   a =calib_set.json= listing, for every frame, session, camera, =idx=, =seq=, =ts_host=,
+   rotation, stride, preprocessing parameters, extractor commit and a SHA-256 of the set.
+8. Each compile records the calibration set id, so a result can always be traced to its frames.
+
+** Extraction recipe (throwaway set)
+Landscape or portrait, the letterbox filter is the same; insert the rotation first once known
+(=transpose=1= is clockwise, =transpose=2= is counter-clockwise).
+#+begin_src sh
+mkdir -p ~/capstone/calib_pilot
+for d in /data/corpus/pilot/T00[0-3]_test_*; do
+  r=$(basename "$d")
+  for cam in front side; do
+    [ -f "$d/$cam/rgb.h265" ] || continue
+    ffmpeg -loglevel error -y -i "$d/$cam/rgb.h265" \
+      -vf "select='not(mod(n,90))',scale=640:640:force_original_aspect_ratio=decrease,pad=640:640:(ow-iw)/2:(oh-ih)/2:color=0x727272" \
+      -vsync vfr -frames:v 12 ~/capstone/calib_pilot/${r}_${cam}_%03d.png
+  done
+done
+#+end_src
+This is a throwaway set because the pilot scenes contain no subject; it serves timing only.
+
+* 5. Beta protocol: investigator take and checks
+** 5.1 Investigator take (to record next)
+About 30 s, both cameras, full body including feet in frame, in this order:
+1. Stand still, both feet flat, facing the front camera.
+2. Rise onto the toes, hold, lower; repeat once.
+3. Turn one foot outward, then inward.
+4. Shift weight to a heel-forward position.
+5. A few seconds of a basic step.
+These are the foot states the study must separate: flat versus tiptoe, heel up versus down,
+and foot direction. Use subject code P01 and a distinct kind, for example =beta_feet=.
+
+** 5.2 FP32 foot check (before any Hailo conversion of a foot model)
+Run RTMPose Halpe-26 (rtmlib =BodyWithFeet=, CPU) on frames from the take, with the raw
+frame and both 90-degree rotations. Score as follows:
+| Check | Reading |
+|-------+---------|
+| Rotation | The variant with the clearly highest mean body confidence is the correct rotation |
+| Body confidence | On a real subject, well above 0.5 (heuristic; empty-scene noise was 0.10 to 0.20 on 2026-11-10) |
+| Foot points | Mean confidence over Halpe-26 indices 20 to 25 (toes and heels) near the body score |
+| Visual | Heel and toe points sit on the heel and toes in flat, tiptoe and turned frames |
+2026-11-10: the tooling ran end to end on CPU (YOLOX-m detector plus RTMPose-m Halpe-26);
+the pilot frames contain nobody, so no model conclusion was possible.
+
+** 5.3 Inventory script (run before using any recording)
+#+begin_src sh
+python - <<'EOF'
+import json, glob, os
+for m in sorted(glob.glob("/data/corpus/pilot/*/manifest.json")):
+    j = json.load(open(m)); s = j.get("summary", {})
+    row = {c: (v.get("rgb_frames"), v.get("rgb_gaps"), v.get("depth_gaps"), v.get("error")) for c, v in s.items()}
+    print(os.path.basename(os.path.dirname(m)), j.get("seconds"), row)
+EOF
+#+end_src
+Directories without a =manifest.json= are not recordings (or are failed takes) and are listed
+separately.
+
+* 6. Harness sketch (not built)
+Goal: replace folder conventions with queryable records so every result traces to its
+inputs. Files stay on disk, immutable and hashed. A document store holds metadata and
+provenance only. It runs on a VM; the choice of store is open.
+| Collection | Key | Holds |
+|------------+-----+-------|
+| sessions | session id | The manifest, condition labels (lighting preset, lux readings), subject code, rotation per camera |
+| streams | session, camera | File paths, SHA-256, frame counts, gaps, trim point, subject-present flag |
+| frames (derived, optional) | session, camera, idx | seq, ts_host, ts_dev, frame_type, flags |
+| calib_sets | set id | Source frame list, preprocessing, extractor commit, set hash |
+| model_artifacts | artifact id | Source URL, SHA-256, license, framework |
+| compile_runs | run id | Model, HAR and HEF hashes, .alls hash, DFC version, zoo commit, calibration set, optimization level, compression ratio, wall time |
+| eval_runs | run id | Compile run, platform (FP32, edge CPU, Hailo-8), evaluation sessions, metrics |
+Principles:
+- Ingestion is idempotent: re-reading a manifest updates, never duplicates.
+- A result row is invalid without the hashes of its model, calibration set and evaluation data.
+- Evaluation sessions and calibration sessions carry a role field; the harness refuses to
+  put a session in both.
+Open choices: document store versus embedded SQLite with JSON columns; where the VM lives;
+whether ingestion runs at session end or on demand.
+
+* Open Items
+- [ ] Record the investigator take (5.1) and run the FP32 foot check (5.2); record the rotation per camera.
+- [ ] Add =rotation=, =code_version= and a subject-present flag to the manifest writer.
+- [ ] Run the inventory script and mark empty or failed takes (T005 first folder).
+- [ ] Decide the throwaway-set size and run the compiler timing gate on it.
+- [ ] Decide the harness store and VM; write the ingestion for the contract in Part 3.
+- [ ] Confirm with the advisor and the department when a second subject is recorded (IRB/department confirmation is a gate for anyone other than the investigator).
+- [ ] Update the validation doc: its decision "Mac Studio = analysis and preview only" is superseded (Mac Studio is out of the design), and its data table lists only T000 to T002.
+
+* Activity Log
+| Date | Entry |
+|------+-------|
+| 2026-11-10 | Document created from the pilot folder listing, T003 manifest and CSV headers, and the zoo v2.20.0 preprocessing check |
+| 2026-11-10 | Pilot frames confirmed empty of subjects; tooling check of rtmlib BodyWithFeet passed; orientation still undetermined |
