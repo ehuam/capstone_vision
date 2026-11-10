@@ -62,18 +62,17 @@ DST ended on 2026-11-01 (it was +4 h before). Verify with =date= on both before 
 ** A.1 Passthrough configuration files
 | File | Purpose |
 |------+---------|
-| /etc/modprobe.d/vfio-egpu.conf | vfio-pci ids. May still list the 4070 Ti SUPER IDs (10de:2705, 10de:22bb); the 5070 Ti is 10de:2c05 and 10de:22e9 (open item) |
+| /etc/modprobe.d/vfio-egpu.conf | vfio-pci ids 10de:2c05,10de:22e9 (the 5070 Ti and its audio function) plus softdeps so nouveau, nvidiafb and snd_hda_intel load after vfio-pci. Checked 2026-11-10: IDs already correct; a typo in the last softdep (vfio-pc) was fixed. Backup: /root/vfio-egpu.conf.bak-2026-11-10 |
 | /etc/modprobe.d/blacklist-egpu.conf | Blacklists nouveau and nvidiafb |
 | /etc/modules-load.d/vfio.conf | vfio, vfio_iommu_type1, vfio_pci |
 | initramfs | Rebuilt and synced to both ESPs (E3C3-0DC9, E3C3-9E88) |
 | /etc/udev/rules.d/90-hailo8-noreset.rules | Pre-existing (2026-10-27): disables resets for the Hailo-8 passthrough |
 
 #+begin_src sh
-cat /etc/modprobe.d/vfio-egpu.conf
-# intended content for the 5070 Ti (confirm the file's current format first):
-# options vfio-pci ids=10de:2c05,10de:22e9
-update-initramfs -u -k all        # (confirm the command used)
-proxmox-boot-tool refresh         # syncs both ESPs (confirm)
+cat /etc/modprobe.d/vfio-egpu.conf     # expect options vfio-pci ids=10de:2c05,10de:22e9
+update-initramfs -u -k all             # run after any change to this file
+proxmox-boot-tool refresh              # syncs both ESPs
+modprobe -c | grep -E 'options vfio.pci'   # effective config (kmod prints vfio_pci)
 # reboot, then verify both functions are bound to vfio-pci
 lspci -nnk -s 05:00
 #+end_src
@@ -281,7 +280,7 @@ for e in hailo-dfc onnx-tools torch-cuda capture; do
 | Bridge window "cannot fit" lines in the host journal at hot-plug | Kernel hotplug sizing of the 64-bit prefetchable window (448 MB assigned vs 768 MB requested). Did not block the GPU; likely limits the host-visible BAR size, not compute |
 
 * Open Items
-- [ ] Update vfio-egpu.conf to the 5070 Ti IDs (10de:2c05, 10de:22e9); rebuild initramfs; sync both ESPs; reboot; confirm both functions bind to vfio-pci.
+- [ ] Confirm at the next host reboot that both functions bind to vfio-pci with the VM stopped (=lspci -nnk -s 05:00= shows =Kernel driver in use: vfio-pci=). Config and initramfs were updated on 2026-11-10; the reboot is deferred with the other power testing.
 - [X] 30 min load test finished 2026-11-10: 1800 s, Gen4 x4 under load, 2.82 GiB/s host to device, no Xid, AER counters 0 (see Verification Checklist). nvidia-smi reports no replay counters on this driver.
 - [ ] Date the slot-port sticky bits (RxErr+ Rollover+ Timeout+) with the four-read protocol across the 3 cold cycles. Escalate if BadTLP+, CmpltTO+, speed or width drops, a link-down line, or an Xid appears. (Deferred: power-cycle testing is frozen as of 2026-11-10.)
 - [ ] Decide which guards the 5070 Ti actually needs; then persist them in one udev rule (TB authorization by unique_id, power/control, reset_method). (Deferred.)
@@ -313,5 +312,7 @@ for e in hailo-dfc onnx-tools torch-cuda capture; do
 | 2026-11-10 | Hailo model zoo worktree created at tag v2.20.0 (4a189d6e) | Matches DFC 3.34.0 and the Hailo-8 line; master is 5.x | Software Environments |
 | 2026-11-10 | Enclosure powered on; 0-1 authorized; guards re-applied (defaults were auto, flr bus, disable_idle_d3 N); VM started | Runtime settings reset on power-on | Routine bring-up |
 | 2026-11-10 | Guest sees the 5070 Ti; torch cu128 sees it; load test started | Replacement card bring-up | Verification |
+| 2026-11-10 | 30 min load test passed; snapshot and cold power-cycle testing deferred (frozen) | Load test complete; further power testing paused by decision | Verification Checklist |
+| 2026-11-10 | vfio-egpu.conf: IDs already 10de:2c05,10de:22e9; softdep typo (vfio-pc) fixed; initramfs rebuilt and both ESPs synced | Stale-ID note was wrong; typo made the snd_hda_intel ordering rule ineffective | A.1 |
 | 2026-11-10 | Clock offset note corrected to +5 h | DST ended 2026-11-01 | header |
 | 2026-11-10 | Runbook and incident report split into separate files | One file per purpose | this file, [[file:egpu.org]] |
