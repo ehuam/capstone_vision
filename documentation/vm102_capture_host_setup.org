@@ -30,14 +30,18 @@ the same switch as the cameras, avoiding the MoCA path that capped the Mac Studi
 
 ** Data path
 #+begin_example
-OAK-D S1 (.101) ── gi15 ┐
-                        ├─ cisco-1st-floor ── gi14 (1 GbE, trunk 85/86, native 4000)
-OAK-D S2 (.102) ── gi16 ┘                        │
-                                     prod-node1 enp90s0 → vmbr1 (vids 85 86)
-                                                 │
-                                     VM 102 net1 (tag 85) enp6s19 192.168.85.20/24
-                                                 │
-                                     /data (800 GB ext4, scsi1) ← record.py
+** Data path
+#+begin_example
+OAK-D S1 (.101) ── tp-link 1/0/2 ┐
+OAK-D S2 (.102) ── tp-link 1/0/1 ┼─ tp-link 1/0/24 ── cisco gi16 (trunk 10/85/86)
+OAK-D S2 (.103) ── tp-link 1/0/3 ┘                           │
+                                            cisco gi14 (trunk 85/86, native 4000)
+                                                             │
+                                            prod-node1 enp90s0 → vmbr1 (vids 85 86)
+                                                             │
+                                            VM 102 net1 (tag 85) enp6s19 192.168.85.20/24
+                                                             │
+                                            /data (800 GB ext4, scsi1) ← record.py
 #+end_example
 
 * Prerequisites
@@ -354,3 +358,6 @@ print(f'valid {v.size/f.size:.0%}  median {np.median(v):.0f} mm  p5 {np.percenti
 - 2026-11-03: =capture= env (Py 3.11.18, depthai 3.11.0); ffmpeg installed.
 - 2026-11-03: capstone_tools ported to Linux (config, network_probe, dhcp_bootstrap, stream_test).
 - 2026-11-03: record.py written and validated (T000, T001, T002).
+- 2026-11-09: Updated capture topology for TP-Link TL-SG2428P downstream aggregator.
+  - Uplink path: TP-Link port 1/0/24 -> cisco-1st-floor gi16 -> gi14 -> vmbr1 -> enp6s19.
+  - Added OAK-D S2 (.103) endpoint to config.py.

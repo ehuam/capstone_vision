@@ -44,7 +44,7 @@ Camera ↔ VM traffic stays local on cisco-1st-floor. Mac Studio traffic crosses
 | (reserved) | —                        | —                   |   192.168.85.1 | Cameras' flashed gateway; nothing answers. Never assign          |
 | OAK-D S1   | tp-link port 1/0/2 (PoE) | =44:a9:2c:3e:35:1c= | 192.168.85.101 | MxId 1944301031E1211300; factory bootloader 0.0.19 (see Issue 3) |
 | OAK-D S2   | tp-link port 1/0/3 (PoE) | =44:a9:2c:3f:30:8f= | 192.168.85.102 | MxId 19443010F1A7EF8B00; bootloader 0.0.28                       |
-| OAK-D S2   | tp-link port 1/0/2 (PoE) | =44-A9-2C-3E-FD-AD= | 192.168.85.103 |                                                                  |
+| OAK-D S2   | tp-link port 1/0/2 (PoE) | =44-A9-2C-3E-FD-AD= | 192.168.85.103 | MxId 1944301091F1812600; bootloader  0.0.28                      |
 | Mac Studio | =vlan0= (en0 parent)     | (masked by macOS)   |  192.168.85.10 | Analysis + live preview. venv capstone-vision                    |
 | VM 102     | vmbr1 tag 85             | BC:24:11:3E:E7:54   |  192.168.85.20 | Active. enp6s19. Designated capture host                         |
 | VM 103     | vmbr1 tag 85             | BC:24:11:41:29:8D   |  192.168.85.30 | Active. enp6s19                                                  |
@@ -230,3 +230,8 @@ Under load, in a second terminal: =ping -i 0.1 -c 600 192.168.85.101 | tail -3=
   link-limited at ~390 Mbps aggregate via MoCA.
 - 2026-11-01: S1 bootloader update refused (factory BL). Left as-is.
 - 2026-11-01: Decision — capture on VM 102; RGB encoded on-device; Mac for analysis/preview.
+- 2026-11-09: Re-homed camera rig to TP-Link TL-SG2428P; integrated 3rd OAK-D camera.
+  - OAK-D S1 moved to port 1/0/2 (.101); OAK-D S2 moved to port 1/0/1 (.102).
+  - Bootstrapped and flashed new OAK-D S2 unit (`44:a9:2c:3e:fd:ad`, MxId `1944301091F1812600`)
+    on port 1/0/3 to static IP 192.168.85.103.
+  - Added missing `sys` import to `dhcp_bootstrap.py`.
