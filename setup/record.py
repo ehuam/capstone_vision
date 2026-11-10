@@ -154,7 +154,7 @@ def main():
       print(f"[!] Warning: Camera key '{k}' not found in config.py. Skipping.")
       continue
     ip = CAMERAS[k].target_ip
-     res = subprocess.run(["ping", "-c", "1", "-W", "1", ip], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    res = subprocess.run(["ping", "-c", "1", "-W", "1", ip], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if res.returncode == 0:
       keys.append(k)
     else:
