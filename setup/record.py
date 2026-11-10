@@ -152,16 +152,16 @@ def main():
   for k in requested_keys:
     if k not in CAMERAS:
       print(f"[!] Warning: Camera key '{k}' not found in config.py. Skipping.")
-        continue
-      ip = CAMERAS[k].target_ip
-      res = subprocess.run(["ping", "-c", "1", "-W", "1", ip], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+      continue
+    ip = CAMERAS[k].target_ip
+     res = subprocess.run(["ping", "-c", "1", "-W", "1", ip], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if res.returncode == 0:
       keys.append(k)
     else:
       print(f"[!] Warning: Camera '{k}' ({ip}) is offline/unreachable. Skipping.")
 
-      if not keys:
-        raise SystemExit("[ERROR] No requested cameras are online.")
+  if not keys:
+    raise SystemExit("[ERROR] No requested cameras are online.")
 
   print(f"[*] Active cameras for capture: {keys}")
   start = dt.datetime.now(dt.timezone.utc)
