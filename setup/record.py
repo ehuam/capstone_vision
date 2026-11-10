@@ -132,7 +132,7 @@ def main():
   ap.add_argument("--lighting", required=True)
   ap.add_argument("--orientation", required=True)
   ap.add_argument("--seconds", type=int, default=60)
-  ap.add_argument("--cam", choices=["front", "side", "both"], default="both")
+  ap.add_argument("--cam", default="both", help="front, side, side2, both, or comma-separated list (e.g. side,side2)")
   ap.add_argument("--exposure-us", type=int, default=4_500)
   ap.add_argument("--iso", type=int, default=100)
   ap.add_argument("--focus", type=int, default=118)
@@ -141,7 +141,29 @@ def main():
   ap.add_argument("--root", default="/data/corpus")
   a = ap.parse_args()
 
-  keys = list(CAMERAS) if a.cam == "both" else [a.cam]
+  if a.cam == "both":
+    requested_keys = list(CAMERAS.keys())
+  elif "," in a.cam:
+    requested_keys = [k.strip() for k in a.cam.split(",")]
+  else:
+    requested_keys = [a.cam]
+
+  keys = []
+  for k in requested_keys:
+    if k not in CAMERAS:
+      print(f"[!] Warning: Camera key '{k}' not found in config.py. Skipping.")
+        continue
+      ip = CAMERAS[k].target_ip
+      res = subprocess.run(["ping", "-c", "1", "-W", "1", ip], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if res.returncode == 0:
+      keys.append(k)
+    else:
+      print(f"[!] Warning: Camera '{k}' ({ip}) is offline/unreachable. Skipping.")
+
+      if not keys:
+        raise SystemExit("[ERROR] No requested cameras are online.")
+
+  print(f"[*] Active cameras for capture: {keys}")
   start = dt.datetime.now(dt.timezone.utc)
   outdir = Path(a.root) / a.kind / f"{a.session}_{a.move}_{start:%Y%m%dT%H%M%SZ}"
   outdir.mkdir(parents=True)
