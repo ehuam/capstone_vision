@@ -5,6 +5,7 @@ cameras boot unconfigured in factory DHCP mode. Correctly assigns offered IP
 into yiaddr (bytes 16..20) and binds to Darwin IP_BOUND_IF.
 """
 
+import sys
 import socket
 import struct
 import time
