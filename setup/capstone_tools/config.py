@@ -47,7 +47,7 @@ CAMERAS: Dict[str, CameraEndpoint] = {
         target_ip="192.168.85.101",
         mac_bytes=b"\x44\xa9\x2c\x3e\x35\x1c",
         mac_str="44:a9:2c:3e:35:1c",
-        switch_port="1/0/2,
+        switch_port="1/0/2",
     ),
     "side": CameraEndpoint(
         name="OAK-D Side (S2)",
