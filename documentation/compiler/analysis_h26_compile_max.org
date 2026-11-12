@@ -1,0 +1,99 @@
+#+TITLE: Analysis — Halpe26 Backbone, Compiler Level max vs default (Hailo-8)
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-11-12 Thu>
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+Analysis of the first =compiler_optimization_level=max= compile of the RTMPose-m Halpe26
+backbone, compared with the default compile from the same optimized HAR.
+Source runs: [[file:dfc_compile_log_rtmpose.org]] (sections 6–7).
+
+* Question
+Does spending more compiler effort change how the Halpe26 backbone maps onto the Hailo-8,
+and is the extra compile time worth it for the experiments?
+
+* Setup (held constant)
+| Item               | Value                                                     |
+|--------------------+-----------------------------------------------------------|
+| Model              | RTMPose-m Halpe26, backbone only (end node Conv_205)       |
+| Input              | 256×192×3 (uint8, normalization on chip)                  |
+| Optimized HAR      | h26_backbone_L0.har (optimization level 0, 64 calib entries) |
+| DFC                | 3.34.0, CPU only, VM 102                                  |
+| Target             | hailo8                                                    |
+| Only variable      | compiler level: default vs =performance_param(compiler_optimization_level=max)= |
+
+* Results
+| Metric                     | Default             | max                   | Change            |
+|----------------------------+---------------------+-----------------------+-------------------|
+| Contexts                   | 3                   | *1*                   | 3 → 1             |
+| Single-context attempt     | failed (recoverable)| *succeeded*           |                   |
+| Throughput (profiler est.) | N/A                 | 724.20 FPS            | —                 |
+| Latency (profiler est.)    | N/A                 | 10.47 ms              | —                 |
+| Ops/s                      | N/A                 | 2785.56 GOP/s         |                   |
+| MACs/s                     | N/A                 | 1396.56 GMAC/s        |                   |
+| Input bandwidth            | N/A                 | 101.84 MB/s           |                   |
+| Output bandwidth           | N/A                 | 882.62 KB/s           |                   |
+| Ops / frame                | 3.85 GOPs           | 3.85 GOPs             | same              |
+| Parameters (profiler)      | 13.92 M             | 13.25 M               | −0.67 M (−4.8%) ⚠ |
+| Compile wall time          | ~10 min (+ killed first attempt) | ____          | ____              |
+| HEF size / sha256          | 12.4 MB / ____      | ____ / ____           |                   |
+
+* Sanity Checks
+- Input bandwidth = FPS × input bytes: 724.20 × (256·192·3 = 147,456 B) = 106.8 MB ≈ 101.8 MiB/s ✓
+- Output bandwidth = FPS × output bytes: 724.20 × (8·6·26 = 1,248 B INT8) = 903.8 KB ≈ 882.6 KiB/s ✓
+- Ops/s ÷ ops/frame = 2785.56 / 3.85 ≈ 723.5 FPS ✓
+→ the estimate is self-consistent for this graph (single input, single 8×6×26 output).
+
+* Interpretation
+1. *Compiler effort alone removed context switching.* The default flow gave up on single-context
+   quickly and fell back to multi-context with 60% per-resource caps; max searched harder and
+   found a placement that keeps all weights resident.
+2. *Throughput headroom is large.* Two cameras at 30 fps need 60 inferences/s; the estimate is
+   724 FPS → ~12× headroom. That headroom is room for RTMW, a person detector, or
+   batching both camera crops.
+3. *Latency is the relevant figure for the edge pipeline.* 724 FPS is a pipelined rate; one
+   frame's on-chip latency is ~10.5 ms.
+4. *Chip utilization is modest.* 2.79 TOPS achieved vs Hailo-8's nominal 26 TOPS ≈ 11%.
+   Expected for a small model with depthwise/SiLU-heavy layers and an 8×6 output — the
+   bottleneck is dataflow/placement, not raw compute. (Nominal TOPS and profiler op counting
+   may differ; treat as an order of magnitude.)
+
+* Edge Latency Budget (per camera frame, to be measured)
+| Component                         | Estimate        | Source                     |
+|-----------------------------------+-----------------+----------------------------|
+| Frame period @30 fps              | 33.3 ms         | capture                    |
+| Preprocess (letterbox, RGB)       | ____ ms         | measure on VM 103          |
+| Hailo backbone                    | ~10.5 ms        | profiler (verify on HW)    |
+| Host tail (ONNX, ~18 M MACs)      | ____ ms         | measure on VM 103          |
+| SimCC decode + rotate back        | ____ ms         | measure on VM 103          |
+| Two cameras, sequential on chip   | ~21 ms chip time per frame pair | if not batched |
+- Target: end-to-end per frame pair < 33.3 ms → real-time for both cameras.
+
+* Caveats
+- Profiler numbers are *estimates* from the compiled model, not hardware measurements.
+  Default compile has no estimate at all (multi-context) → only hardware can compare them.
+- Parameter count differs (13.92 M vs 13.25 M) from the *same* optimized HAR. Likely a
+  different layer fusion/folding in the max flow, but must be confirmed:
+  - compare layer lists of both compiled HARs;
+  - emulator / hardware outputs of both HEFs vs FP32 on identical frames.
+- Same optimized HAR (L0) → no accuracy difference expected from the compiler level alone;
+  verify anyway (if accuracy differs, compile is not purely a mapping step for this model).
+
+* Decision
+- Use =compiler_optimization_level=max= for all final HEFs.
+- Keep the default compile of each optimized HAR as a comparison row (contexts, compile time, HW fps).
+- Record compile wall time for every max run (cost side of the trade-off).
+
+* Next Verifications
+- [ ] Fill compile wall time, HEF size and sha256 for the max run.
+- [ ] VM 103: =hailortcli benchmark= for =h26_backbone_L0.hef= (3 ctx) and =h26_backbone_L0_max.hef= (1 ctx).
+- [ ] VM 103: measure preprocess, tail, decode times → complete the latency budget.
+- [ ] Layer-list diff between default and max compiled HARs (explain parameter count).
+- [ ] Accuracy check: default vs max vs FP32 on P000 frames (expected identical between HEFs).
+- [ ] Repeat default vs max for RTMW once compiled (does max reduce its context count too?).
+
+* Write-up Statement (draft)
+"With identical quantization (level 0), increasing DFC compiler effort reduced the RTMPose-m
+Halpe26 backbone from three contexts to a single context on Hailo-8, with an estimated
+throughput of 724 FPS and 10.5 ms on-chip latency — about twelve times the inference rate
+required for two 30 fps cameras. Hardware measurements are pending."
