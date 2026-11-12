@@ -6,7 +6,7 @@ per-frame CSVs (seq + host-synced + device timestamps), factory calibration JSON
 Per session: manifest.json. Pair RGB<->depth offline by ts_dev.
 ts_host is host CLOCK_MONOTONIC; utc ~= ts_host + manifest.mono_to_utc_offset_s.
 """
-import argparse, csv, json, subprocess, threading, time, datetime as dt
+import argparse, csv, hashlib, json, subprocess, threading, time, datetime as dt
 from pathlib import Path
 
 import depthai as dai
@@ -57,6 +57,13 @@ def ts(f):
 def gaps(seqs):
   return sum(b - a - 1 for a, b in zip(seqs, seqs[1:]) if b - a > 1)
 
+
+def sha256(path, bufsize=1 << 20):
+  h = hashlib.sha256()
+  with open(path, "rb") as f:
+    while chunk := f.read(bufsize):
+      h.update(chunk)
+  return h.hexdigest()
 
 def run_camera(key, outdir, a, barrier, stop, summary):
   cam = CAMERAS[key]
@@ -133,6 +140,10 @@ def main():
   ap.add_argument("--orientation", required=True)
   ap.add_argument("--seconds", type=int, default=60)
   ap.add_argument("--cam", default="both", help="front, side, side2, both, or comma-separated list (e.g. side,side2)")
+  ap.add_argument("--take", type=int, default=1)
+  ap.add_argument("--bpm", type=int, help="track/metronome tempo, for beat-aligned segmentation")
+  ap.add_argument("--lux", type=float, help="Sekonic reading at subject position")
+  ap.add_argument("--notes", default="")
   ap.add_argument("--exposure-us", type=int, default=4_500)
   ap.add_argument("--iso", type=int, default=100)
   ap.add_argument("--focus", type=int, default=118)
@@ -165,7 +176,7 @@ def main():
 
   print(f"[*] Active cameras for capture: {keys}")
   start = dt.datetime.now(dt.timezone.utc)
-  outdir = Path(a.root) / a.kind / f"{a.session}_{a.move}_{start:%Y%m%dT%H%M%SZ}"
+  outdir = Path(a.root) / a.kind / f"{a.session}_T{a.take:02d}_{a.move}_{start:%Y%m%dT%H%M%SZ}"
   outdir.mkdir(parents=True)
 
   version = Path(__file__).with_name("VERSION")
@@ -198,6 +209,9 @@ def main():
   manifest["utc_end"] = dt.datetime.now(dt.timezone.utc).isoformat()
   manifest["summary"] = summary
   (outdir / "manifest.json").write_text(json.dumps(manifest, indent=2))
+  manifest["files"] = {str(f.relative_to(outdir)): {"bytes": f.stat().st_size, "sha256": sha256(f)}
+                       for f in sorted(outdir.rglob("*")) if f.is_file()}
+
 
   print(f"\n{outdir}")
   for k, s in summary.items():
