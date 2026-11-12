@@ -65,6 +65,16 @@ def sha256(path, bufsize=1 << 20):
       h.update(chunk)
   return h.hexdigest()
 
+def wait_online(ip, timeout_s=30):
+  """OAK PoE devices reboot to the bootloader after a session closes (~5-15 s offline)."""
+  t0 = time.monotonic()
+  while time.monotonic() - t0 < timeout_s:
+    if subprocess.run(["ping", "-c", "1", "-W", "1", ip],
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+      return True
+    time.sleep(0.5)
+  return False
+
 def run_camera(key, outdir, a, barrier, stop, summary):
   cam = CAMERAS[key]
   d = outdir / key
@@ -144,8 +154,8 @@ def main():
   ap.add_argument("--bpm", type=int, help="track/metronome tempo, for beat-aligned segmentation")
   ap.add_argument("--lux", type=float, help="Sekonic reading at subject position")
   ap.add_argument("--notes", default="")
-  ap.add_argument("--exposure-us", type=int, default=4_500)
-  ap.add_argument("--iso", type=int, default=100)
+  ap.add_argument("--exposure-us", type=int, default=5_000)
+  ap.add_argument("--iso", type=int, default=200)
   ap.add_argument("--focus", type=int, default=118)
   ap.add_argument("--wb", type=int, default=5600)
   ap.add_argument("--kbps", type=int, default=20000)
@@ -166,10 +176,10 @@ def main():
       continue
     ip = CAMERAS[k].target_ip
     res = subprocess.run(["ping", "-c", "1", "-W", "1", ip], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    if res.returncode == 0:
+    if wait_online(ip):
       keys.append(k)
     else:
-      print(f"[!] Warning: Camera '{k}' ({ip}) is offline/unreachable. Skipping.")
+      print(f"[!] Warning: Camera '{k}' ({ip}) still offline after 30 s. Skipping.")
 
   if not keys:
     raise SystemExit("[ERROR] No requested cameras are online.")
