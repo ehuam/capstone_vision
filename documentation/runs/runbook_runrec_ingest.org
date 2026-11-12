@@ -1,0 +1,277 @@
+#+TITLE: Runbook — runrec.py (capture every run) & ingest.py (load runs into Postgres)
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-11-13 Fri>
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+How to record every pipeline step (parse, optimize, compile, profile, benchmark, eval) with
+=runrec.py= and load the results into Postgres on VM 104 with =ingest.py=.
+Principle: *files first, database second*. A run is complete when its directory has =DONE=;
+the database can always be rebuilt from the run directories.
+Related: [[file:results_schema_design.org]] (future full schema) · [[file:dfc_compile_log_rtmpose.org]]
+
+* 1. What each script does
+| Script      | Runs on               | Does                                                                                   | Needs                   |
+|-------------+-----------------------+----------------------------------------------------------------------------------------+-------------------------|
+| runrec.py   | VM 102, VM 103 (any host running a step) | wraps a command; tees stdout/stderr; times it; hashes =--in=/=--out= files; copies the portion of DFC side logs written during the run; writes =record.json= + =DONE= | Python 3 stdlib only; the wrapped tool's env active |
+| ingest.py   | VM 102 (one place only) | scans =RUNS_ROOT/*/DONE=; upserts runs, artifacts, links; regex-parses =.txt/.log= for known metrics; marks every file parsed / no_match / skipped | =psycopg= (v3), network access to VM 104 |
+
+Run directory written by runrec.py:
+#+begin_src
+$RUNS_ROOT/<UTC>_<stage>_<model>_<rand6>/
+  record.json   # ids, stage, model, params, cmd, cwd, host, versions, inputs/outputs (+sha256), status, exit_code, wall_s
+  stdout.txt    # full output of the command
+  tool/         # DFC side logs, only the bytes appended during this run
+  DONE          # written last
+#+end_src
+
+* 2. One-time setup
+** 2.1 Install the scripts
+#+begin_src bash
+cd ~/scripts/capstone_vision/setup
+mkdir -p tools            # put runrec.py and ingest.py here, then commit
+chmod +x tools/runrec.py tools/ingest.py
+git add tools/runrec.py tools/ingest.py && git commit -m "runrec + ingest"
+#+end_src
+
+** 2.2 Choose RUNS_ROOT (shared between VM 102 and VM 103)
+- Use a path on the NAS export that both VMs mount, so benchmark runs on VM 103 land in the same
+  tree as compile runs on VM 102.
+#+begin_src bash
+# add to ~/.bashrc on VM 102 and VM 103 (same value)
+export RUNS_ROOT=/data/runs          # replace with the shared NAS mount path
+export PATH="$HOME/scripts/capstone_vision/setup/tools:$PATH"
+#+end_src
+- Check: =ls -ld $RUNS_ROOT= on both VMs, writable by =max=.
+
+** 2.3 Postgres on VM 104 (once)
+Create a role for ingestion (as the postgres superuser on VM 104):
+#+begin_src sql
+create role ingest login password 'CHANGE_ME';
+grant connect, create on database capstone to ingest;   -- use your existing DB name
+#+end_src
+Allow VM 102 in =pg_hba.conf= (VM 104), then reload:
+#+begin_src
+host  capstone  ingest  <VM102_IP>/32  scram-sha-256
+#+end_src
+#+begin_src bash
+sudo systemctl reload postgresql
+#+end_src
+- =postgresql.conf=: =listen_addresses= must include VM 104's address on that network.
+- Firewall: allow VM 102 → VM 104 TCP 5432 only.
+
+** 2.4 Client side (VM 102)
+#+begin_src bash
+workon-capture                       # or a small dedicated venv
+pip install "psycopg[binary]"        # egress toggle on
+#+end_src
+Password file (keeps it out of shell history and env):
+#+begin_src bash
+echo '<VM104_IP>:5432:capstone:ingest:CHANGE_ME' >> ~/.pgpass
+chmod 600 ~/.pgpass
+echo 'export PG_DSN="host=<VM104_IP> dbname=capstone user=ingest"' >> ~/.bashrc
+#+end_src
+Test:
+#+begin_src bash
+python3 -c "import os, psycopg; c=psycopg.connect(os.environ['PG_DSN']); print(c.execute('select version()').fetchone()[0])"
+#+end_src
+
+** 2.5 First ingest (creates schema =runlog=)
+#+begin_src bash
+ingest.py          # with no runs yet it just creates the tables
+#+end_src
+
+* 3. Conventions (keep consistent — they become query keys)
+** Stages (=--stage=)
+| Stage     | Wraps                                              |
+|-----------+----------------------------------------------------|
+| parse     | =hailo parser= / =hailomz parse=                     |
+| optimize  | =hailo optimize= / =hailomz optimize=                |
+| compile   | =hailo compiler= / =hailomz compile=                 |
+| profile   | =hailo profiler=                                     |
+| benchmark | =hailortcli benchmark= / =run= (VM 103)              |
+| eval      | accuracy scripts (COCO mAP, dance agreement)       |
+| capture   | =record.py= (optional; it already writes a manifest) |
+
+** Models (=--model=)
+| Model id           | What                                   |
+|--------------------+----------------------------------------|
+| yolov8n_pose       | YOLOv8n-pose                           |
+| yolov8s_pose       | YOLOv8s-pose (primary)                 |
+| yolov8m_pose       | YOLOv8m-pose                           |
+| yolov8n_det        | YOLOv8n detector (person boxes for RTMPose) |
+| rtmpose_m_halpe26  | RTMPose-m Halpe26 backbone (+ host tail) |
+| rtmw_l             | RTMW-l backbone (stretch)              |
+| det_rtmpose_m      | two-stage pipeline: yolov8n_det → rtmpose_m_halpe26 (eval/benchmark) |
+
+** Params (=--param key=value=, repeatable)
+| Key               | Values                          | Used in                    |
+|-------------------+---------------------------------+----------------------------|
+| hw_arch           | hailo8                          | parse/optimize/compile     |
+| opt_level         | 0, 1, 2, 3, 4                   | optimize, compile, eval    |
+| compression_level | 0 … (if used)                   | optimize                   |
+| calib_set         | coco1024@v1, dance1024@v1, pilot480@v1 | optimize            |
+| compiler_level    | default, max                    | compile                    |
+| hef               | file name                        | benchmark, eval            |
+| dataset           | coco_val2017, dance_P01@v1      | eval                       |
+| camera            | side, side2                     | eval                       |
+| where             | vm102, aws_g6, hofstra          | optimize (where it ran)    |
+
+** Rules
+- Always pass =--in= for every input file and =--out= globs for every produced file
+  (hashes are the link between steps).
+- Run =runrec.py= *from the directory where the tool writes its outputs and side logs*
+  (DFC writes =hailo_sdk.*.log= to the current directory).
+- Rename outputs *after* the run if you like; the sha256 in =record.json= still identifies them.
+- Long runs: inside =tmux= on the VM (never directly in an SSH session).
+
+* 4. Recording runs — examples
+Activate the right env first (=workon-hailo= for DFC, the HailoRT env on VM 103), then wrap.
+
+** Parse
+#+begin_src bash
+runrec.py --stage parse --model yolov8s_pose --param hw_arch=hailo8 \
+  --in yolov8s_pose.onnx --out 'yolov8s_pose*.har' -- \
+  hailo parser onnx yolov8s_pose.onnx --hw-arch hailo8
+#+end_src
+
+** Optimize (VM 102, CPU)
+#+begin_src bash
+runrec.py --stage optimize --model yolov8s_pose --param opt_level=0 --param calib_set=coco1024@v1 --param where=vm102 \
+  --in yolov8s_pose.har --in calib_coco1024_640.npy --in yolov8s_pose.alls --out '*_optimized.har' -- \
+  hailo optimize yolov8s_pose.har --hw-arch hailo8 --calib-set-path calib_coco1024_640.npy --model-script yolov8s_pose.alls
+#+end_src
+
+** Compile (default and max)
+#+begin_src bash
+runrec.py --stage compile --model yolov8s_pose --param opt_level=0 --param compiler_level=default \
+  --in yolov8s_pose_L0.har --out '*.hef' --out '*_compiled.har' -- \
+  hailo compiler yolov8s_pose_L0.har --hw-arch hailo8
+#+end_src
+#+begin_src bash
+runrec.py --stage compile --model yolov8s_pose --param opt_level=0 --param compiler_level=max \
+  --in yolov8s_pose_L0.har --in perf_max.alls --out '*.hef' --out '*_compiled.har' -- \
+  hailo compiler yolov8s_pose_L0.har --hw-arch hailo8 --model-script perf_max.alls
+#+end_src
+=perf_max.alls=:
+#+begin_src
+performance_param(compiler_optimization_level=max)
+#+end_src
+
+** Profile
+#+begin_src bash
+runrec.py --stage profile --model yolov8s_pose --param opt_level=0 --param compiler_level=max \
+  --in yolov8s_pose_L0_max_compiled.har --out '*.html' -- \
+  hailo profiler yolov8s_pose_L0_max_compiled.har
+#+end_src
+
+** Benchmark (VM 103)
+#+begin_src bash
+runrec.py --stage benchmark --model yolov8s_pose --param opt_level=0 --param compiler_level=max \
+  --param hef=yolov8s_pose_L0_max.hef --in yolov8s_pose_L0_max.hef -- \
+  hailortcli benchmark yolov8s_pose_L0_max.hef
+#+end_src
+
+** Eval (any script that prints its metrics)
+#+begin_src bash
+runrec.py --stage eval --model yolov8s_pose --param opt_level=0 --param dataset=coco_val2017 \
+  --in yolov8s_pose_L0_max.hef --out 'eval_*.csv' -- \
+  python3 eval_coco.py --hef yolov8s_pose_L0_max.hef
+#+end_src
+- Tip: make eval scripts print one line per metric as =METRIC name=value unit= — add a matching
+  rule to =ingest.py= once, then every eval is parsed automatically.
+
+* 5. Ingesting
+** When
+- After a batch of runs, or at the end of each work session. It is idempotent — run it as often as you like.
+#+begin_src bash
+workon-capture
+ingest.py
+#+end_src
+Output: =ok <run_id>= per run, =FAIL <run_id> <error>= if one run could not be loaded
+(others still load; each run is its own transaction).
+
+** Verify
+#+begin_src sql
+-- latest runs
+select run_id, stage, model, status, wall_s from runlog.runs order by started_utc desc limit 20;
+
+-- compile/profile summary
+select r.model, r.params->>'opt_level' opt, r.params->>'compiler_level' comp, r.stage, r.wall_s,
+       max(m.value) filter (where m.name='contexts')            contexts,
+       max(m.value) filter (where m.name='throughput_fps_est')  fps_est,
+       max(m.value) filter (where m.name='latency_ms_est')      lat_est,
+       max(m.value) filter (where m.name='allocation_s')        alloc_s
+from runlog.runs r left join runlog.metrics m using (run_id)
+where r.stage in ('compile','profile')
+group by 1,2,3,4,5 order by 1,2,3,4;
+
+-- hardware results
+select r.model, r.params->>'hef' hef,
+       max(m.value) filter (where m.name='fps_hw_only')   fps_hw,
+       max(m.value) filter (where m.name='fps_streaming') fps_stream,
+       max(m.value) filter (where m.name='latency_hw_ms') lat_ms
+from runlog.runs r join runlog.metrics m using (run_id)
+where r.stage='benchmark' group by 1,2 order by 1,2;
+
+-- fall-through backlog: files nothing could parse yet
+select r.stage, f.rel_path, count(*) from runlog.raw_files f join runlog.runs r using (run_id)
+where f.parse_status='no_match' group by 1,2 order by 3 desc;
+
+-- trace an artifact: which run produced this HEF and from which inputs
+select r.run_id, r.stage, ra.direction, ra.path
+from runlog.run_artifacts ra join runlog.runs r using (run_id)
+where ra.sha256 = '<hef sha256>';
+#+end_src
+
+** pandas
+#+begin_src python
+import os, psycopg, pandas as pd
+with psycopg.connect(os.environ["PG_DSN"]) as c:
+    df = pd.read_sql("select * from runlog.metrics join runlog.runs using (run_id)", c)
+#+end_src
+
+* 6. Improving parsers later (the fall-through loop)
+1. Find a =no_match= file or a missing metric (query above); open its =stdout.txt= / =tool/*.log=.
+2. Add a rule to =RULES= in =ingest.py= (=name, regex, unit, cast=).
+3. Bump =PARSER_VERSION= (e.g. =stdout-regex/2=).
+4. Run =ingest.py= — all runs are re-parsed from their files; old rows for that parser version
+   are replaced; nothing is lost because the raw files never change.
+5. Commit the parser change (the version string ties DB rows to code).
+
+* 7. Troubleshooting
+| Symptom                                         | Cause / fix                                                                 |
+|-------------------------------------------------+-----------------------------------------------------------------------------|
+| Run dir has =record.json= with =status: running= and no =DONE= | Process was killed (SSH drop, reboot). Not ingested. Rerun inside tmux; delete or keep the stub for the record. |
+| =outputs: []= in record.json                    | =--out= glob didn't match, or files weren't newer than the run start. Check cwd and glob quoting (=--out '*.hef'=). |
+| =tool/= empty                                   | Tool wrote side logs elsewhere (different cwd) or the tool has none. =stdout.txt= still has everything. |
+| =ingest.py= FAIL "connection refused"           | VM 104 down, =listen_addresses=, =pg_hba=, or firewall. Runs are safe on disk; ingest later. |
+| FAIL "permission denied for database"           | =grant create on database … to ingest= missing (needed once to create schema). |
+| Metric missing but visible in stdout            | No rule yet → section 6.                                                    |
+| Same run appears twice                          | Can't by design (=run_id= is the key); two runs = two directories.          |
+| versions.dfc / hailort = null                   | Tool not in the active env; activate the right venv before =runrec.py=.     |
+| =hailo= runs with GPU errors                    | DFC can't use the RTX 5070 Ti; prefix the command with =CUDA_VISIBLE_DEVICES== (empty) |
+
+* 8. Off-site runs (AWS / Hofstra)
+- Use the same =runrec.py= there with =RUNS_ROOT= pointing to a local folder.
+- Copy finished run directories (with =DONE=) back into the NAS =RUNS_ROOT=, then =ingest.py=.
+- Add =--param where=aws_g6= (or =hofstra=) so runs are distinguishable.
+#+begin_src bash
+# from VM 102, pulling an AWS run folder back (example)
+aws s3 sync s3://<bucket>/runs/ "$RUNS_ROOT"/ --exclude '*' --include '*/record.json' --include '*/stdout.txt' --include '*/tool/*' --include '*/DONE'
+#+end_src
+(Large outputs — optimized HARs — copy separately to the model directory; their sha256 is already in =record.json=.)
+
+* 9. Housekeeping
+- Backups: VM 104 dumps via the existing TrueNAS pull; =RUNS_ROOT= is on the NAS (snapshots).
+- Disk: run dirs are small (logs); big artifacts live in the model directories, linked by sha256.
+- Never edit files inside a finished run dir; corrections are new runs.
+- Weekly: =select count(*) from runlog.raw_files where parse_status='no_match';= → parser to-dos.
+
+* 10. Checklist per session
+- [ ] =tmux new -s work= (or attach) on the VM
+- [ ] correct venv active
+- [ ] =cd= to the model directory
+- [ ] every step wrapped with =runrec.py= (=--stage=, =--model=, =--param=s, =--in=, =--out=)
+- [ ] =ingest.py= at the end
+- [ ] spot-check the summary queries
