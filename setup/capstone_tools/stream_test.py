@@ -34,7 +34,7 @@ class StreamResult:
 
 def _build_pipeline(p, dai, rgb_size, fps, depth, encoded=False, kbps=20000):
   cam = p.create(dai.node.Camera).build(dai.CameraBoardSocket.CAM_A)
-+  if encoded:
+  if encoded:
     # Mirror record.py: on-device H.265, VBR, 1 s GOP, no B-frames
     rgb = cam.requestOutput(rgb_size, dai.ImgFrame.Type.NV12, fps=fps)
     enc = p.create(dai.node.VideoEncoder).build(
