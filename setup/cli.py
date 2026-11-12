@@ -232,7 +232,11 @@ def cmd_stream(args):
   from capstone_tools.config import CAMERAS
   from capstone_tools.stream_test import run_concurrent
 
-  keys = list(CAMERAS) if args.cam == "both" else [args.cam]
+  keys = (list(CAMERAS) if args.cam == "both"
+          else [k.strip() for k in args.cam.split(",")])
+  missing = [k for k in keys if k not in CAMERAS]
+  if missing:
+    raise SystemExit(f"Unknown camera key(s): {missing}")
   w, h = (int(x) for x in args.rgb.lower().split("x"))
   depth = not args.no_depth
 
@@ -352,7 +356,8 @@ def main():
   p_stream = subparsers.add_parser(
       "stream", help="Concurrent live-pipeline test: fps, drops, bandwidth."
   )
-  p_stream.add_argument("--cam", choices=["front", "side", "both"], default="both")
+  p_stream.add_argument("--cam", default="side,side2",
+                        help="both (all configured), or comma list, e.g. side,side2")
   p_stream.add_argument("--seconds", type=int, default=10)
   p_stream.add_argument("--rgb", type=str, default="1280x720",
                         help="RGB resolution WxH (default: 1280x720).")

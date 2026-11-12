@@ -139,7 +139,7 @@ def main():
   ap.add_argument("--lighting", required=True)
   ap.add_argument("--orientation", required=True)
   ap.add_argument("--seconds", type=int, default=60)
-  ap.add_argument("--cam", default="both", help="front, side, side2, both, or comma-separated list (e.g. side,side2)")
+  ap.add_argument("--cam", default="side,side2", help="front, side, side2, both, or comma-separated list (e.g. side,side2)")
   ap.add_argument("--take", type=int, default=1)
   ap.add_argument("--bpm", type=int, help="track/metronome tempo, for beat-aligned segmentation")
   ap.add_argument("--lux", type=float, help="Sekonic reading at subject position")
