@@ -1,0 +1,393 @@
+#+TITLE: Results Schema Design — Runs, Timing, Metrics & Raw-File Fallback (VM 104)
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-11-12 Thu>
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+Schema for capturing every pipeline run with its timing, metrics, environment and artifacts in
+Postgres (VM 104), plus a file-based fallback so nothing is lost when parsing fails or the DB is
+unreachable — raw outputs are kept and can be re-parsed later with improved parsers.
+Supersedes the schema sketch in [[file:pipeline_orchestration_plan.org]].
+
+* Requirements
+1. *Timing at several granularities*: whole job, stage phases (allocation, kernel compile, …),
+   per-frame pipeline steps (capture → preprocess → Hailo → tail → decode).
+2. *Clock awareness*: host monotonic, device (OAK) timestamps, UTC; each timing says which clock.
+3. *Flexible metrics*: new metrics without migrations; typed values with units and scope
+   (run / context / layer / frame / keypoint).
+4. *Raw first*: every worker writes its raw outputs to files *before* anything is parsed; DB
+   ingestion is a separate step that can fail, be retried, or be re-run with a newer parser.
+5. *Provenance*: each derived row knows which raw file and which parser version produced it.
+6. *Large per-frame data stays in files* (Parquet); DB holds summaries plus pointers.
+7. *Idempotent ingestion*: re-ingesting the same raw files never duplicates rows.
+
+* Data Flow (three layers)
+| Layer    | Where                         | Content                                                     | Mutability            |
+|----------+-------------------------------+-------------------------------------------------------------+-----------------------|
+| Raw      | NAS: =runs/<run_id>/=          | record.json, stdout/stderr, DFC logs, profiler HTML, timing JSONL, keypoint Parquet, artifacts | immutable after run end |
+| Staging  | Postgres =raw= schema          | one row per raw file (hash, kind, parse status, parser version) | append / status updates |
+| Curated  | Postgres =core= + =metrics= schemas | runs, spans, metrics, compile details, frame timing summaries | rebuilt from raw by parser version |
+- Parsers are versioned; curated rows carry =parser_version=; re-parse = delete rows for
+  (run_id, parser) and insert new ones in one transaction.
+- Analysis uses =views= that pick the latest parser version per run.
+
+* Run Directory Contract (written by every worker)
+#+begin_src
+runs/<run_id>/
+  record.json          # envelope: ids, stage, params, env, status, top-level metrics (may be partial)
+  spans.jsonl          # one line per timed phase: name, parent, start/end (clock), attrs
+  events.jsonl         # captured log records (level, logger, msg, ts) — from logging handler
+  stdout.txt           # full stdout/stderr (tee) — always kept
+  tool/                # tool-native outputs: *.log, profiler *.html, hailortcli output, etc.
+  frames/              # per-frame data (eval/benchmark): timing.parquet, keypoints.parquet
+  outputs/             # produced artifacts (or links to artifact store by sha256)
+  MANIFEST.sha256      # sha256 of every file above
+  DONE                 # written last; absence = incomplete run
+#+end_src
+- Worker writes =record.json= with whatever it knows even on failure (=status: failed=, =error=).
+- =DONE= + =MANIFEST.sha256= let the ingester trust the directory.
+- If VM 104 is down, nothing changes for the worker: ingestion catches up later from the NAS.
+- Off-site (AWS/Hofstra) bundles return the same directory structure.
+
+* Clocks & Timing Conventions
+| Clock id     | Meaning                                         | Unit       |
+|--------------+-------------------------------------------------+------------|
+| utc          | wall clock (chrony-synced)                      | timestamptz |
+| host_mono    | host CLOCK_MONOTONIC (per host, per boot)       | seconds    |
+| oak_dev      | OAK device timestamp (=getTimestampDevice=)      | seconds    |
+| hailo_hw     | HailoRT-reported times (if available)           | ms         |
+- Spans store =start=/=end= in their clock plus =duration_s=; conversion to UTC via the run's
+  =mono_to_utc_offset_s= (same idea as =record.py= manifest).
+- Every timing row names its clock; no mixing clocks in one column.
+
+* Schemas & Tables
+** =core= — identity, provenance, runs
+#+begin_src sql
+create schema if not exists core;
+
+create table core.artifacts (
+  sha256      text primary key,
+  kind        text not null,          -- take, onnx, har, hef, npy, alls, log, html, parquet, video
+  bytes       bigint,
+  location    text not null,          -- nas:/…, s3://…
+  created     timestamptz default now()
+);
+
+create table core.experiments (
+  id          text primary key,
+  spec        jsonb not null,
+  created     timestamptz default now()
+);
+
+create table core.jobs (
+  job_key     text primary key,
+  experiment  text references core.experiments,
+  stage       text not null,
+  stage_version text not null,
+  params      jsonb not null,
+  input_shas  text[] not null default '{}',
+  depends_on  text[] not null default '{}',
+  capability  text not null,
+  status      text not null default 'queued',  -- blocked|queued|claimed|running|exported|done|failed|cancelled
+  claimed_by  text, claimed_at timestamptz, heartbeat timestamptz,
+  attempts    int not null default 0,
+  bundle_id   text,
+  created     timestamptz default now()
+);
+
+create table core.runs (
+  run_id      text primary key,
+  job_key     text references core.jobs,
+  stage       text not null,
+  model       text,
+  status      text not null,                   -- ok | failed | partial
+  params      jsonb not null default '{}',
+  env         jsonb not null default '{}',     -- host, worker, image digest, dfc/hailort/fw versions, git commit
+  started_utc timestamptz,
+  ended_utc   timestamptz,
+  wall_s      double precision,
+  mono_to_utc_offset_s double precision,
+  run_dir     text not null,                   -- nas path of the raw run directory
+  record      jsonb not null,                  -- record.json as written by the worker
+  ingested    timestamptz default now()
+);
+
+create table core.run_artifacts (
+  run_id      text references core.runs,
+  sha256      text references core.artifacts,
+  role        text not null,                   -- input/output role name
+  direction   text not null check (direction in ('in','out')),
+  primary key (run_id, sha256, role, direction)
+);
+#+end_src
+
+** =raw= — staging & fallback ledger
+#+begin_src sql
+create schema if not exists raw;
+
+create table raw.files (
+  run_id        text not null,                 -- from the directory name (run may not be in core yet)
+  rel_path      text not null,                 -- path inside runs/<run_id>/
+  sha256        text not null,
+  kind          text not null,                 -- record, spans, events, stdout, dfc_log, profiler_html, hailortcli, timing_parquet, keypoints_parquet, other
+  bytes         bigint,
+  discovered    timestamptz default now(),
+  parse_status  text not null default 'pending',  -- pending | parsed | partial | failed | skipped | unsupported
+  parser        text,                          -- e.g. profiler_html
+  parser_version text,
+  parse_error   text,
+  parsed_at     timestamptz,
+  primary key (run_id, rel_path, sha256)
+);
+create index on raw.files (parse_status, kind);
+
+create table raw.unparsed_fields (                -- things a parser saw but could not map yet
+  run_id        text, rel_path text, parser text, parser_version text,
+  key           text, value text,
+  noted         timestamptz default now()
+);
+#+end_src
+- =raw.files= is the fallback ledger: every file is recorded even if no parser exists for it
+  (=unsupported=). Writing a parser later = query =unsupported/failed= rows and process them.
+- =raw.unparsed_fields= captures stray key/values (e.g. a new profiler row) so improvements to
+  parsers are driven by what was actually seen.
+
+** =metrics= — timing and measurements
+#+begin_src sql
+create schema if not exists metrics;
+
+-- Timed phases (tree): job → stage phases → sub-phases
+create table metrics.spans (
+  run_id      text references core.runs,
+  span_id     text not null,
+  parent_id   text,
+  name        text not null,                   -- e.g. compile, compile.single_context_attempt, compile.allocation, compile.kernels.ctx0
+  clock       text not null,                   -- utc | host_mono | oak_dev | hailo_hw
+  start_t     double precision,                -- seconds in clock (utc stored as epoch seconds)
+  end_t       double precision,
+  duration_s  double precision,
+  attrs       jsonb not null default '{}',
+  source      text not null,                   -- api_timer | log_event | parsed_text | hailortcli
+  parser_version text,
+  primary key (run_id, span_id)
+);
+
+-- Typed, scoped metrics (long format)
+create table metrics.values (
+  run_id      text references core.runs,
+  name        text not null,                   -- fps, latency_ms, contexts, params_m, gops_per_frame, joint_err_px, pck_0.1, foot_angle_err_deg, jitter_px …
+  value       double precision,
+  value_text  text,                            -- for non-numeric (e.g. "single_context_failed")
+  unit        text,
+  scope       text not null default 'run',     -- run | context | layer | camera | clip | keypoint | frame_agg
+  scope_key   text not null default '',        -- e.g. context index, layer name, keypoint name, clip sha
+  stat        text not null default 'value',   -- value | mean | median | p95 | std | min | max | count
+  source      text not null,                   -- profiler | hailortcli | api | analyze | parsed_text
+  estimate    boolean not null default false,  -- profiler estimates vs measurements
+  parser_version text,
+  primary key (run_id, name, scope, scope_key, stat, source)
+);
+create index on metrics.values (name, scope);
+
+-- Captured log events (structured), for warnings and phase boundaries
+create table metrics.events (
+  run_id      text references core.runs,
+  seq         int not null,
+  t_utc       timestamptz,
+  level       text,
+  logger      text,
+  message     text,
+  fields      jsonb not null default '{}',     -- parsed bits, e.g. {"reduced_opt_level": 0, "reason": "no_gpu"}
+  primary key (run_id, seq)
+);
+#+end_src
+
+** =hailo= — compile/benchmark detail
+#+begin_src sql
+create schema if not exists hailo;
+
+create table hailo.compile (
+  run_id            text primary key references core.runs,
+  hw_arch           text,
+  opt_level         int,
+  compiler_level    text,                      -- default | max | …
+  single_context_ok boolean,
+  contexts          int,
+  allocation_s      double precision,
+  params_m          double precision,
+  gops_per_frame    double precision,
+  hef_sha256        text references core.artifacts,
+  compiled_har_sha256 text references core.artifacts,
+  parser_version    text
+);
+
+create table hailo.context_util (                -- per-context resource use (from profiler/allocation table)
+  run_id      text references core.runs,
+  context_idx int,
+  resource    text,                            -- control | compute | compute_16bit | memory | input_aligner | apu
+  util_pct    double precision,
+  cap_pct     double precision,                -- e.g. 60 in multi-context flow
+  primary key (run_id, context_idx, resource)
+);
+
+create table hailo.profile (
+  run_id            text primary key references core.runs,
+  mode              text,                      -- compiled | runtime_data
+  throughput_fps    double precision,
+  latency_ms        double precision,
+  gop_s             double precision,
+  gmac_s            double precision,
+  input_bw_mb_s     double precision,
+  output_bw_kb_s    double precision,
+  estimate          boolean not null,
+  html_sha256       text references core.artifacts,
+  parser_version    text
+);
+
+create table hailo.benchmark (
+  run_id            text primary key references core.runs,
+  hef_sha256        text references core.artifacts,
+  hailort_version   text,
+  fw_version        text,
+  pcie              text,                      -- gen/lanes
+  fps_hw_only       double precision,
+  fps_streaming     double precision,
+  latency_ms        double precision,
+  power_w           double precision,
+  raw_output_sha256 text references core.artifacts,
+  parser_version    text
+);
+#+end_src
+
+** =eval= — per-frame summaries (details in Parquet)
+#+begin_src sql
+create schema if not exists eval;
+
+create table eval.frame_timing_summary (         -- aggregated from frames/timing.parquet
+  run_id      text references core.runs,
+  camera      text,
+  step        text,                             -- capture_to_host | preprocess | hailo | tail | decode | end_to_end
+  clock       text,
+  n_frames    int,
+  mean_ms     double precision, median_ms double precision,
+  p95_ms      double precision, p99_ms double precision, max_ms double precision,
+  primary key (run_id, camera, step)
+);
+
+create table eval.keypoint_summary (              -- aggregated vs FP32 reference
+  run_id      text references core.runs,
+  ref_run_id  text references core.runs,        -- FP32 run on the same clip
+  clip_sha256 text references core.artifacts,
+  camera      text,
+  keypoint    text,
+  err_px_mean double precision, err_px_p95 double precision,
+  err_norm_mean double precision,
+  jitter_px   double precision,
+  dropout_pct double precision,
+  primary key (run_id, clip_sha256, camera, keypoint)
+);
+#+end_src
+- Per-frame timing and keypoints stay in =frames/*.parquet= (registered as artifacts);
+  pandas reads them directly when detail is needed.
+
+** =subjects= / =capture= (for dancer study)
+#+begin_src sql
+create schema if not exists capture;
+
+create table capture.subjects (
+  subject_code  text primary key,               -- P01, P02 …
+  level         text, years_dancing int, primary_style text,
+  footwear      text, height_cm int,
+  consent_tier  text not null                   -- A | B | C
+);
+
+create table capture.takes (
+  run_id        text primary key references core.runs,   -- capture stage run
+  subject_code  text references capture.subjects,
+  session       text, take int, move text, bpm int,
+  lighting_preset text, capture_preset text, lux double precision,
+  cameras       text[],
+  manifest_sha256 text references core.artifacts
+);
+#+end_src
+- Withdrawal: delete by =subject_code= cascades to takes → derived runs (via provenance) →
+  artifacts flagged for deletion on NAS.
+
+* Ingestion Process
+1. *Discover*: scan =runs/*/DONE= (and incomplete dirs older than N hours) → insert every file
+   into =raw.files= (=ON CONFLICT DO NOTHING=).
+2. *Core*: parse =record.json= → =core.runs=, =core.run_artifacts=, =core.artifacts=.
+   If =record.json= is missing/invalid → run row with =status='partial'= from directory name +
+   =stdout.txt= kept; raw.files row =failed= with error.
+3. *Parsers by kind* (each versioned, each idempotent):
+| Parser          | Input kind          | Writes                                        |
+|-----------------+---------------------+-----------------------------------------------|
+| spans_jsonl     | spans               | metrics.spans                                 |
+| events_jsonl    | events              | metrics.events (+ fields)                      |
+| dfc_text_log    | dfc_log / stdout    | metrics.events, metrics.spans (allocation, contexts) — fallback when no JSONL |
+| profiler_html   | profiler_html       | hailo.profile, hailo.context_util, metrics.values |
+| hailortcli      | hailortcli          | hailo.benchmark, metrics.values               |
+| timing_parquet  | timing_parquet      | eval.frame_timing_summary                     |
+| keypoints_parquet | keypoints_parquet | eval.keypoint_summary (needs ref run)         |
+4. *Mark*: =raw.files.parse_status= = parsed/partial/failed/unsupported + =parser_version=.
+5. *Reprocess*: =ingest --reparse --parser profiler_html --since 2026-11-12= deletes that
+   parser's rows for affected runs and re-inserts (single transaction per run).
+
+* Fallback Rules (never lose information)
+- Workers *always* tee stdout/stderr to =stdout.txt= and copy tool-native logs/reports into =tool/=,
+  even when structured capture works.
+- Structured capture (API values, timers, log handler) is preferred; text parsing is the fallback.
+- A metric present only in text gets =source='parsed_text'= — easy to find and replace later.
+- Unknown files → =raw.files.kind='other'=, =parse_status='unsupported'= → visible backlog.
+- DB unreachable → worker unaffected (files on NAS); ingestion is pull-based and catches up.
+- Off-site bundles → imported as run directories → same ingestion path.
+
+* Views for Analysis
+#+begin_src sql
+create view metrics.latest_values as
+select distinct on (run_id, name, scope, scope_key, stat) *
+from metrics.values
+order by run_id, name, scope, scope_key, stat, parser_version desc;
+
+create view hailo.compile_summary as
+select r.model, c.opt_level, c.compiler_level, c.contexts, c.single_context_ok,
+       r.wall_s as compile_s, p.throughput_fps, p.latency_ms, p.estimate, c.params_m, r.run_id
+from hailo.compile c
+join core.runs r using (run_id)
+left join hailo.profile p on p.run_id = r.run_id;
+#+end_src
+- Example: the max-vs-default comparison = =select * from hailo.compile_summary where model='rtmpose_m_halpe26';=
+
+* Mapping Today's Runs (backfill test)
+| Run                         | Raw files available                         | Expected rows                                   |
+|-----------------------------+---------------------------------------------+-------------------------------------------------|
+| parse h26 / rtmw            | parse_*.log                                 | core.runs, events (end nodes)                   |
+| optimize h26 L0             | optimize_h26.log                            | events (reduced_opt_level=0, reason), spans (stats collector) |
+| compile h26 default         | compile_h26_L0.log, profiler html           | hailo.compile (contexts=3), hailo.profile (N/A, estimate) |
+| compile h26 max             | compile_h26_L0_max.log, profiler html       | hailo.compile (contexts=1), hailo.profile (724 FPS est.) |
+- These text-only runs exercise the =dfc_text_log= and =profiler_html= fallback parsers first.
+
+* VM 104 Sizing (with this schema)
+| Resource | Value     | Note                                         |
+|----------+-----------+----------------------------------------------|
+| vCPU     | 2–4       | ingestion parsers + Postgres                  |
+| RAM      | 8 GB      | Postgres + pandas-free ingestion             |
+| Disk     | 80 GB     | DB + WAL + dumps; raw files stay on NAS      |
+- Postgres extensions: none required; =pg_stat_statements= optional.
+- Backups: existing TrueNAS pull of dumps over SSH.
+
+* Phases
+| Phase | Scope                                                             | Done when                                         |
+|-------+-------------------------------------------------------------------+---------------------------------------------------|
+| 1     | Run directory contract + raw.files ledger + core.runs from record.json | today's runs registered (backfilled dirs)      |
+| 2     | Text fallback parsers: dfc_text_log, profiler_html                | compile_summary shows default (3 ctx) vs max (1 ctx) |
+| 3     | Structured capture in workers (spans.jsonl, events.jsonl)         | new runs no longer depend on text parsing         |
+| 4     | hailortcli + per-frame timing parquet → benchmark + frame_timing_summary | latency budget filled from VM 103           |
+| 5     | keypoint summaries vs FP32; capture.subjects/takes                | accuracy tables per variant/subject               |
+
+* Open Questions
+- [ ] Run id format (UTC timestamp + stage + short job_key?) — must be unique across workers.
+- [ ] Store UTC spans as epoch seconds (one column type) vs timestamptz (separate columns).
+- [ ] Parquet schema for frames/timing and keypoints (shared with visualization spec).
+- [ ] Retention of =stdout.txt= and large compiled HARs (~270 MB each).
+- [ ] Whether =metrics.values= primary key needs =clip/camera= dimensions or those go into =scope_key=.
