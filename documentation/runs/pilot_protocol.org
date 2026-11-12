@@ -1,0 +1,30 @@
+* Recording protocol (pilot)
+** Framing checklist (before every sitting)
+- Full body plus about 10% margin below the feet in every view, including during turns
+  - Feet sharp at the dancer's position: check focus (--focus 118) on a still frame and zoom into the heel
+    - Turn off room ambient lights; Halo 300x pair only; record the Sekonic reading at subject chest height (--lux)
+      - Run =./oak probe= then =./oak stream --cam both --seconds 10=, and continue only if PASS
+
+	** Take timeline
+	| t (s)        | action                         |
+|--------------+--------------------------------|
+| 0-3          | A-pose, still                  |
+| ~3           | clap + heel stomp (sync mark)  |
+| 4 to end-3   | N full 8-counts at fixed BPM   |
+| last 3       | still                          |
+
+** Blocks
+| block | purpose          | cams | move           | variable               | len  | takes |
+|-------+------------------+------+----------------+------------------------+------+-------|
+| P000  | ONNX smoke       | 1    | stand/walk     | none                   | 15 s | 1     |
+| A     | rig soak         | all  | walk/basic     | none                   | 120s | 1     |
+| B     | exposure vs blur | all  | bachata_basic  | exposure 2000 vs 4500  | 30 s | 3+3   |
+| C     | orientation      | all  | bachata_basic  | facing front/45/side   | 30 s | 3 each|
+| D     | moves            | all  | bachata_basic, salsa_on2_basic, suzy_q | best B/C settings | 30 s | 3 each |
+
+** Accept a take only if
+- rgb_gaps = 0 and depth_gaps = 0 for every camera
+  - skipped-to-I <= 30 (at most one GOP)
+    - rgb and depth frame counts within about 1% of each other
+      - Feet visible in all frames (spot-check the mp4)
+	- Otherwise retake immediately and note the reason in --notes
