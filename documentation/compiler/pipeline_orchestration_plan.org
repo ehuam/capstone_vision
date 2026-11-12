@@ -1,0 +1,299 @@
+#+TITLE: Experiment Pipeline — Specs, Queue, Workers & Results (Plan)
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-11-12 Thu>
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+Plan for turning today's manual steps (capture → calibration → parse → optimize → compile →
+benchmark → eval) into declared, queued, reproducible runs whose results land in Postgres
+(VM 104). Test-run evidence: [[file:dfc_compile_log_rtmpose.org]],
+[[file:session_2026-11-12_capture_dfc.org]].
+
+* Goals
+1. Declare an experiment once (models × lighting × calibration set × optimization level ×
+   compiler level …) and let the system expand it into jobs.
+2. Queue jobs; let the right worker run each one (VM 102, VM 103, AWS, Hofstra cluster).
+3. Know at any moment what is queued, running, exported, done, failed — and never rerun
+   something already completed with identical inputs.
+4. Every result is a structured run record (JSON) linked to its input/output artifacts by sha256.
+5. Analysis straight from SQL / pandas; raw logs kept as artifacts, never scraped for core metrics.
+
+* Non-goals (for the capstone timeline)
+- No general-purpose workflow engine (Airflow, Prefect, …). Small, purpose-built Python + Postgres.
+- No inbound access to the home network from AWS / Hofstra. Exchange via bundles.
+- No artifact bytes in Postgres. Large files live on the NAS export (and S3 for AWS); the DB holds
+  metadata and hashes.
+
+* Design Principles
+- *Content-addressed*: artifacts identified by sha256; jobs identified by a hash of
+  (normalized spec + input artifact hashes) → idempotent enqueue, automatic dedupe.
+- *Frozen records*: a finished run record is immutable; corrections are new runs.
+- *Stage contracts*: each stage has declared inputs, params, outputs and metrics; workers only
+  implement the contract.
+- *Same environment everywhere*: one container image per tool stack (DFC, HailoRT, capture);
+  the image digest is recorded in every run.
+- *Raw logs kept, not parsed*: metrics come from APIs, timers and captured log records;
+  text logs are stored as artifacts for audit.
+
+* Concepts
+| Concept         | What it is                                                                 | Example                                   |
+|-----------------+----------------------------------------------------------------------------+-------------------------------------------|
+| Artifact        | Any file, identified by sha256                                             | h26_backbone_L0.hef, calib_h26_256x192.npy |
+| Preset          | Named, versioned parameter set reused across experiments                   | lighting =halo2x_100_5600K_2m@v1=, capture =pilot@v1= |
+| Experiment spec | Declarative grid of factors + fixed params + stages to run                 | =exp_h26_quant_v1.toml=                    |
+| Job             | One stage execution with concrete params and input hashes                  | compile(h26, L0, max)                     |
+| Run record      | JSON result of one job execution (metrics, env, outputs, warnings)         | see schema below                          |
+| Worker          | Process that claims jobs of the stages/capabilities it supports            | vm102-dfc-cpu, aws-dfc-gpu, vm103-hailo8  |
+| Bundle          | Tarball/S3 prefix of job specs + input artifacts (out) or records + outputs (in) | =bundle_out_aws_20261115.tar=        |
+
+* Stages (DAG)
+| Stage      | Inputs                               | Key params                                   | Outputs                         | Worker capability   |
+|------------+--------------------------------------+----------------------------------------------+---------------------------------+---------------------|
+| capture    | capture preset, lighting preset      | session, take, move, exposure, ISO, cams     | take folder + manifest.json     | vm102 + cameras     |
+| calibset   | list of take artifacts               | size, sampling, resolution, model input      | calib .npy                      | any CPU             |
+| prepare    | source ONNX                          | static dims, onnxsim                         | *_sim.onnx                      | any CPU             |
+| split      | *_sim.onnx                           | end nodes / cut tensors                      | backbone.onnx, tail.onnx + equivalence metrics | any CPU |
+| parse      | *_sim.onnx                           | hw_arch, end nodes                           | .har                            | dfc                 |
+| optimize   | .har, calib .npy, model script       | optimization level, normalization            | optimized .har                  | dfc (L0–1 CPU), dfc-gpu (L2+) |
+| compile    | optimized .har                       | compiler level, performance params           | .hef, compiled .har, contexts   | dfc (CPU)           |
+| emulate    | optimized .har, tail.onnx, eval clips | —                                           | keypoints CSV, error metrics    | dfc (CPU/GPU)       |
+| benchmark  | .hef                                 | batch, duration                              | fps, latency, (power)           | hailo8 (VM 103)     |
+| eval       | .hef, tail.onnx, eval clips          | preprocessing contract                       | keypoints CSV, accuracy + timing | hailo8 (VM 103)    |
+| analyze    | eval/emulate outputs                 | metric set                                   | tables/plots                    | any CPU             |
+
+* Experiment Spec (TOML — stdlib =tomllib=, no dependency)
+#+begin_src toml
+# exp_h26_quant_v1.toml
+[experiment]
+id          = "exp_h26_quant_v1"
+description = "Halpe26: optimization level x compiler level on pilot takes"
+stages      = ["calibset", "parse", "optimize", "compile", "emulate", "benchmark", "eval"]
+
+[fixed]
+model         = "rtmpose_m_halpe26"
+source_onnx   = "sha256:…"                 # rtmpose_m_halpe26_256x192_sim.onnx
+end_nodes     = ["Conv_205"]
+hw_arch       = "hailo8"
+normalization = { mean = [123.675, 116.28, 103.53], std = [58.395, 57.12, 57.375] }
+eval_takes    = ["sha256:…", "sha256:…"]   # take manifests
+
+[factors]                                   # full cross product unless [[exclude]] says otherwise
+lighting_preset = ["halo2x_100_5600K_2m@v1"]
+calib_set       = ["pilot_mixed_480@v1", "locked_dance_1024@v1"]
+opt_level       = [0, 1, 2]
+compiler_level  = ["default", "max"]
+
+[[exclude]]                                 # L2 needs >=1024 images
+calib_set = "pilot_mixed_480@v1"
+opt_level = 2
+
+[routing]                                   # which capability may run which stage/params
+optimize = [{ when = "opt_level <= 1", capability = "dfc" },
+            { when = "opt_level >= 2", capability = "dfc-gpu" }]
+#+end_src
+- =capq plan exp.toml= expands the grid → shows N jobs per stage, dedupes against completed jobs,
+  prints what is new. =capq enqueue= inserts them.
+- Presets live in their own versioned files (=presets/lighting/halo2x_100_5600K_2m@v1.toml=);
+  changing a preset means a new version, never an edit.
+
+* Job Identity
+- =job_key = sha256(stage + canonical_json(params) + sorted(input artifact hashes) + stage_version)=.
+- Enqueue is =INSERT … ON CONFLICT (job_key) DO NOTHING= → identical work is never queued twice.
+- If a job's inputs come from an upstream job not yet done, it waits in =blocked= until those
+  outputs exist (dependency by job, resolved to artifact hashes on completion).
+
+* Run Record (worker output, one JSON per job execution)
+#+begin_src json
+{
+  "schema": "run_record/v1",
+  "job_key": "…", "run_id": "…", "experiment": "exp_h26_quant_v1",
+  "stage": "compile", "stage_version": "compile@1",
+  "params": {"hw_arch": "hailo8", "opt_level": 0, "compiler_level": "max"},
+  "inputs":  [{"role": "optimized_har", "sha256": "…"}],
+  "outputs": [{"role": "hef", "sha256": "…", "bytes": 12407820, "path": "artifacts/…"},
+              {"role": "log", "sha256": "…"}],
+  "metrics": {"contexts": 1, "single_context": true, "allocation_s": 2210.4, "wall_s": 2405.0},
+  "warnings": ["…captured WARNING records…"],
+  "env": {"worker": "vm102-dfc-cpu", "host": "capstone-ws", "image": "dfc:3.34.0@sha256:…",
+          "dfc": "3.34.0", "gpu": null, "git_commit": "0528de2"},
+  "status": "ok", "error": null,
+  "started": "…", "ended": "…"
+}
+#+end_src
+- Metrics come from API return values, own timers and a =logging= handler that captures DFC log
+  records; text logs stored as artifacts only.
+- Capture's existing =manifest.json= becomes the =capture= stage's record (same envelope, its
+  current fields under =params=/=metrics=).
+
+* VM 104 — Control Plane (resized)
+** Role change
+- Was: minimal receive-only results DB.
+- Now: Postgres = queue + ledger + results; small API/CLI host for planning, status, import/export.
+- Still: artifacts on NAS (and S3 for AWS); DB holds metadata only. TrueNAS pulls DB dumps over SSH
+  (existing decision) — keep.
+** Sizing (starting point)
+| Resource | Value        | Why                                                  |
+|----------+--------------+------------------------------------------------------|
+| vCPU     | 2–4          | Postgres + light Python services                     |
+| RAM      | 4–8 GB       | Postgres shared buffers + pandas on query results    |
+| Disk     | 40–80 GB     | DB + WAL + dumps; artifacts are elsewhere            |
+| Network  | capstone VLAN reachable from VM 102 / VM 103; no inbound from internet |
+** Access
+| Client          | How                                | Rights                                 |
+|-----------------+------------------------------------+----------------------------------------|
+| VM 102, VM 103 workers | Postgres role =worker=      | claim/update jobs, insert records       |
+| Planner CLI (=capq=)   | Postgres role =planner=     | experiments, enqueue, export/import     |
+| Analysis (Jupyter)     | Postgres role =reader=      | read-only                               |
+| AWS / Hofstra          | *none* — bundles only       | —                                       |
+
+* Database Schema (sketch)
+#+begin_src sql
+create table artifacts (
+  sha256   text primary key,
+  kind     text not null,              -- take, onnx, har, hef, npy, alls, log, csv, video
+  bytes    bigint,
+  location text,                       -- nas:/…, s3://…
+  created  timestamptz default now()
+);
+
+create table presets (
+  name     text, version int, kind text,   -- lighting | capture | calib | compile
+  body     jsonb not null,
+  primary key (name, version)
+);
+
+create table experiments (
+  id       text primary key,
+  spec     jsonb not null,              -- parsed TOML, frozen
+  created  timestamptz default now()
+);
+
+create table jobs (
+  job_key      text primary key,
+  experiment   text references experiments,
+  stage        text not null,
+  stage_version text not null,
+  params       jsonb not null,
+  input_shas   text[] not null default '{}',
+  depends_on   text[] not null default '{}',     -- upstream job_keys
+  capability   text not null,                    -- dfc | dfc-gpu | hailo8 | capture | cpu
+  status       text not null default 'queued',   -- blocked|queued|claimed|running|exported|done|failed|cancelled
+  claimed_by   text, claimed_at timestamptz, heartbeat timestamptz,
+  attempts     int not null default 0,
+  bundle_id    text,                              -- set when exported off-site
+  created      timestamptz default now()
+);
+create index on jobs (status, capability);
+
+create table runs (
+  run_id   text primary key,
+  job_key  text references jobs,
+  stage    text, status text,
+  params   jsonb, metrics jsonb, env jsonb, warnings jsonb,
+  started  timestamptz, ended timestamptz,
+  record   jsonb not null                -- full run record as received
+);
+
+create table run_artifacts (
+  run_id text references runs, sha256 text references artifacts, role text, direction text,  -- in|out
+  primary key (run_id, sha256, role, direction)
+);
+
+create table bundles (
+  bundle_id text primary key, target text,         -- aws | hofstra
+  direction text, created timestamptz default now(), job_keys text[], location text,
+  status text                                       -- exported | returned | imported
+);
+#+end_src
+** Claiming a job (local workers)
+#+begin_src sql
+update jobs set status='claimed', claimed_by=$1, claimed_at=now(), heartbeat=now(), attempts=attempts+1
+where job_key = (
+  select job_key from jobs
+  where status='queued' and capability = any($2)
+  order by created
+  for update skip locked
+  limit 1)
+returning *;
+#+end_src
+- Heartbeat every ~30 s while running; a reaper requeues =claimed/running= jobs with stale
+  heartbeat (e.g. > 10 min) — covers SSH drops / VM shutdowns.
+- One-VM-at-a-time is natural: VM 103 jobs (=hailo8=) just stay =queued= until VM 103 is up.
+
+* Off-site Execution (AWS, Hofstra cluster)
+** Export
+1. =capq export --target aws --capability dfc-gpu --limit N= selects queued jobs, marks them
+   =exported= with =bundle_id=.
+2. Bundle contains: job specs (JSON), input artifacts (by sha256), worker entrypoint version.
+   AWS → uploaded to =s3://…/bundles/<bundle_id>/in/=. Hofstra → tarball copied to cluster storage.
+** Run
+- Same worker code, same container image (Docker on AWS; Apptainer/Singularity on the cluster).
+- Worker reads specs from the bundle, writes run records + outputs to =…/out/=.
+- AWS: g6.xlarge (L4, Ada) spot; user-data runs bundle then shuts down.
+- Hofstra: Slurm array job, one task per job spec (verify GPU types, CUDA versions, DFC licensing
+  terms, container support, storage quotas with research computing).
+** Import
+1. =capq import <bundle>= verifies every output sha256, registers artifacts, inserts run records,
+   sets jobs =done=/=failed=, marks bundle =imported=.
+2. Exported-but-never-returned jobs are visible (=status='exported'= + bundle age) and can be
+   re-exported or reclaimed locally.
+
+* Workers & Capabilities
+| Worker id        | Host         | Capabilities               | Notes                                     |
+|------------------+--------------+----------------------------+-------------------------------------------|
+| vm102-capture    | VM 102       | capture                    | needs cameras + lights; operator present  |
+| vm102-dfc-cpu    | VM 102       | dfc, cpu                   | parse, optimize L0–1, compile, emulate     |
+| vm103-hailo8     | VM 103       | hailo8, cpu                | benchmark, eval; restricted CPU = edge proxy |
+| aws-dfc-gpu      | AWS g6       | dfc-gpu, dfc               | optimize L2+ (bundle)                      |
+| hofstra-dfc-gpu  | cluster      | dfc-gpu, dfc               | optimize L2+ (bundle), if allowed          |
+- Run long workers under tmux/systemd on the VM, never tied to an SSH session.
+
+* Code Restructure (separation of concerns)
+| Package / module                | Responsibility                                         | From today's code                    |
+|---------------------------------+--------------------------------------------------------+--------------------------------------|
+| =capstone_tools/= (keep)        | camera network, EEPROM, DHCP, probe, stream test       | cli.py, config.py, network_probe.py … |
+| =capture/=                      | recorder library (pipelines, writers) + manifest       | record.py split into lib + thin CLI   |
+| =pipeline/spec.py=              | load TOML, presets, grid expansion, job_key            | new                                   |
+| =pipeline/artifacts.py=         | hashing, registration, locations (NAS/S3)              | sha256 helper in record.py            |
+| =pipeline/record.py=            | run-record envelope, log capture handler, timers, env  | new                                   |
+| =pipeline/stages/*.py=          | one module per stage implementing the contract         | DFC commands, pose_smoke.py, calib script, split scripts |
+| =pipeline/worker.py=            | claim → run stage → heartbeat → submit record          | new                                   |
+| =pipeline/db.py=                | queue/ledger SQL (psycopg)                             | new                                   |
+| =pipeline/bundles.py=           | export/import                                          | new                                   |
+| =capq= CLI                      | plan, enqueue, status, work, export, import, reap      | new                                   |
+- Each stage module is runnable standalone (=python -m pipeline.stages.compile spec.json=) so it
+  can be tested without the queue.
+- Stage modules must not import each other; shared helpers go in =pipeline/=.
+
+* Phases
+| Phase | Scope                                                                         | Done when                                              |
+|-------+-------------------------------------------------------------------------------+--------------------------------------------------------|
+| 0     | Run record + compile stage harness (ClientRunner + log capture), loader to VM 104 | today's default and max compiles reproduced as records |
+| 1     | Schema on resized VM 104; artifacts registry; =capq status=                     | records + artifacts queryable from Jupyter             |
+| 2     | Specs + grid expansion + enqueue + local worker (VM 102)                        | Halpe26 L0 × {default, max} runs from a spec unattended |
+| 3     | VM 103 worker: benchmark + eval stages                                          | fps/latency + accuracy rows for each HEF               |
+| 4     | Bundles: export/import; AWS template (AMI/container, S3, user-data)             | one L2 optimize done on AWS and imported               |
+| 5     | Capture as a stage (manifest → record), lighting/capture presets                | a take's lighting preset is queryable alongside model results |
+| 6     | Hofstra cluster worker (if permitted)                                           | same bundle runs on Slurm                               |
+- Order fits the deadline: phases 0–3 give the core results; 4–6 scale them.
+
+* Example Queries (target)
+#+begin_src sql
+-- compile results by optimization/compiler level
+select params->>'opt_level' opt, params->>'compiler_level' comp,
+       metrics->>'contexts' contexts, metrics->>'wall_s' secs
+from runs where stage='compile' and status='ok' order by 1,2;
+
+-- what's still outstanding for an experiment
+select stage, status, count(*) from jobs where experiment='exp_h26_quant_v1'
+group by 1,2 order by 1,2;
+#+end_src
+
+* Open Questions
+- [ ] TOML vs YAML for specs (TOML: stdlib in Python 3.11; YAML: needs PyYAML) — leaning TOML.
+- [ ] Artifact storage path convention on NAS (=artifacts/ab/cd/<sha256>= vs human names + symlinks).
+- [ ] How eval clips are chosen and frozen (eval set as a versioned preset).
+- [ ] Hofstra cluster: GPU types, container runtime, DFC license terms, data policy (video of people).
+- [ ] DFC/HailoRT version pinning across VM 102, VM 103, AWS image, cluster image.
+- [ ] Postgres auth: per-role passwords vs client certs; firewall rules VM 102/103 → VM 104 only.
+- [ ] Retention: which intermediate artifacts (optimized HARs ~260 MB each) to keep long-term.
