@@ -51,7 +51,6 @@ def cmd_probe(args):
   )
   print(f"{Style.DIM}Host Interface: {LOCAL_IP} on {VLAN_INTERFACE}{Style.RESET}\n")
 
-  arp_table = get_arp_table(VLAN_INTERFACE)
   header = (
       f"{'Device Name':<22} | {'Switch Port':<11} | {'Target IP':<15} |"
       f" {'State':<9} | {'Latency':<9} | {'ARP Resolution':<18}"
@@ -64,7 +63,7 @@ def cmd_probe(args):
     online, rtt, loss = ping(cam.target_ip, count=2, timeout_sec=1)
     if not online:
       all_online = False
-    resolved_mac = arp_table.get(cam.target_ip, "unresolved")
+    resolved_mac = get_arp_table(VLAN_INTERFACE).get(cam.target_ip, "unresolved")
     mac_display = (
         resolved_mac
         if resolved_mac != "unresolved"
