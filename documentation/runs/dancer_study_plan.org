@@ -1,0 +1,154 @@
+#+TITLE: Dancer Study Plan — Recruitment, Protocol & Data Handling
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-11-12 Thu>
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+Plan for recording multiple dancers performing designated moves under locked capture settings,
+to (a) reduce subject-specific noise in the quantization study and (b) sample across dance
+levels. P01 (self) remains the pilot/tuning subject.
+Related: [[file:session_2026-11-12_capture_dfc.org]] · [[file:pipeline_orchestration_plan.org]] ·
+[[file:visualization_overlay_spec.org]] · [[file:lighting_equipment.org]]
+
+* Goals
+1. Same moves, same settings, multiple bodies → quantization error measured across people, not one.
+2. Cover dance levels (beginner → advanced) → test whether accuracy loss depends on movement
+   quality/speed (cleaner technique vs. noisier footwork).
+3. Every take reproducible: identical lighting preset, capture preset, mark, music/BPM, instructions.
+4. Minimum identifiable data: pseudonymous IDs; skeleton-only views for anyone but P01 unless
+   explicitly consented.
+
+* 1. Gate: Ethics / IRB (before recruiting anyone)
+- [ ] Ask advisor whether this needs Hofstra IRB review, an exemption, or a course-project
+      "not human subjects research" determination. Video of identifiable people + storage beyond
+      the course usually triggers at least an exemption review.
+- [ ] Prepare: purpose, procedures, risks (physical exertion, identifiable video), data handling,
+      consent form, recruitment text, retention period.
+- [ ] Get the determination *in writing*; file it with the study docs.
+- Timeline risk: review can take weeks. If not approved in time for the Nov 25 target:
+  fallback = P01-only corpus (multiple sessions/days) + state multi-dancer study as future work.
+
+* 2. Sample Design
+** Levels (self-report + quick observed check at session start)
+| Level        | Criteria (draft)                                                   | Target n |
+|--------------+--------------------------------------------------------------------+----------|
+| Beginner     | < 1 year, social classes; knows basics, inconsistent timing        | 2        |
+| Intermediate | 1–3 years; confident basics and styling, regular social dancing    | 2        |
+| Advanced     | 3+ years, or teaches / performs                                    | 2        |
+| Pilot        | P01 (self) — tuning, protocol checks; analyzed separately or flagged | 1      |
+- Target: *6 dancers* + P01. Minimum viable: 1 per level (3).
+- Adults only (18+).
+- Aim for spread in height / build and attire; note it, but don't collect more than needed.
+
+** Recorded attributes (non-identifying, in a separate subjects table)
+| Field          | Example     | Why                                        |
+|----------------+-------------+--------------------------------------------|
+| subject_code   | P02         | key used everywhere (filenames, DB)        |
+| level          | intermediate| analysis factor                            |
+| years_dancing  | 2           | finer-grained factor                       |
+| primary_style  | bachata     | moves familiarity                          |
+| height_cm      | 170 (optional) | framing/scale sanity; only if consented |
+| footwear       | dance shoe, black / sneaker, white | foot keypoint visibility factor |
+| consent_tier   | B           | controls what may be shown (see §5)        |
+- No names, contact info or birthdates in the capture system. Those live only with signed
+  consent forms, stored separately.
+
+* 3. Moves (solo footwork; partner work out of scope)
+| Move id          | Style   | BPM (fixed) | 8-counts per take | Focus                               |
+|------------------+---------+-------------+-------------------+-------------------------------------|
+| bachata_basic    | bachata | 130         | 6                 | side-to-side, hip, tap (foot lift)   |
+| salsa_on2_basic  | salsa   | 180         | 8                 | forward/back breaks, timing          |
+| suzy_q           | salsa   | 180         | 6                 | heel/toe pivots → foot direction     |
+| (optional) turn  | either  | per style   | 4                 | rotation / self-occlusion stress     |
+- Same track (or metronome) per move for every dancer; track file hash logged.
+- Each take follows the protocol timeline: 3 s still → clap+stomp → count-in → N 8-counts → 3 s still.
+- Demonstration video (P01, skeleton overlay) shown before recording, so everyone performs the
+  same variant of each move.
+
+* 4. Session Protocol (per dancer, ~45–60 min)
+| Step | Time   | Action                                                                     |
+|------+--------+----------------------------------------------------------------------------|
+| 1    | 5 min  | Welcome, consent form, consent tier chosen, questions                      |
+| 2    | 5 min  | Attire check (fitted clothing; shoes visible; no floor-length skirts/wide pants), level questions |
+| 3    | 5 min  | Warm-up, demo of moves, mark on floor, practice once to the music          |
+| 4    | 2 min  | Framing check take (still, arms raised) — both cameras, full body in frame |
+| 5    | 25 min | Recorded takes: 3 moves × 3 takes × 30 s, order counterbalanced, 1 min rest between takes |
+| 6    | 3 min  | Soak / free-dance take (optional, 60 s)                                    |
+| 7    | 5 min  | Debrief; confirm consent tier; note anything unusual                       |
+- Counterbalancing: rotate move order across dancers (Latin-square over 3 moves) to spread
+  fatigue/learning effects.
+- Retake rule: a take fails acceptance (gaps, feet out of frame, wrong move, stumbled count) →
+  redo immediately; note reason in =--notes=.
+- Operator checklist before each dancer: lights 100%/5600K at taped positions, settings
+  5000 µs / ISO 200 / WB 5600, =./oak stream --encoded= PASS, room lights off, music level.
+
+* 5. Consent Tiers (what may be shown)
+| Tier | Data use in analysis | Skeleton/anonymized views in presentations | Identifiable footage in presentations |
+|------+----------------------+--------------------------------------------+---------------------------------------|
+| A    | yes                  | no                                         | no                                    |
+| B    | yes                  | yes                                        | no                                    |
+| C    | yes                  | yes                                        | yes                                   |
+- Tier stored per subject; the renderer's views must respect it (anonymized view only for A/B;
+  A excluded from any visual).
+- Right to withdraw: delete that subject's takes + derived tracks; pipeline must support
+  "delete by subject_code" across NAS artifacts and DB rows.
+
+* 6. Capture Settings (locked for all dancers)
+| Parameter     | Value                                               |
+|---------------+-----------------------------------------------------|
+| Cameras       | side (.102), side2 (.103), portrait, corner layout   |
+| Exposure/ISO  | 5000 µs / ISO 200, WB 5600, focus 118 (verify at mark) |
+| Lights        | Halo 300x ×2, 100%, 5600K, taped positions (~2 m)   |
+| Room          | room lights off, blinds closed                       |
+| Recorder      | =record.py --kind evaluation --subject PXX --move … --take N --bpm …= |
+| Lighting preset | =halo2x_100_5600K_2m@v1= (lux reading per session)  |
+- Any deviation → new preset version, logged; never silent changes mid-study.
+
+* 7. Data Volume & Time Budget
+| Item                     | Per dancer                    | 6 dancers         |
+|--------------------------+-------------------------------+-------------------|
+| Recorded takes           | 9 × 30 s (+ framing, soak)    | ~54 takes         |
+| Raw storage (2 cams)     | ~4–5 GB                       | ~25–30 GB         |
+| Session time             | 45–60 min                     | 5–6 h of sessions |
+| Pipeline: eval per take  | per HEF variant (VM 103)      | scales with #HEFs × 54 |
+
+* 8. Data Handling
+- Corpus path: =/data/corpus/evaluation/PXX_…= (pseudonymous only).
+- Consent forms: paper or encrypted file *outside* the capture/NAS corpus.
+- Access: corpus readable only by your accounts; no cloud export of identifiable video.
+  Bundles sent to AWS / Hofstra cluster contain HARs, calibration arrays, keypoint tracks — not
+  raw footage of non-consenting tiers. (Calibration arrays are image crops → treat as
+  identifiable; build calibration sets from P01 + tier C subjects only, or confirm with IRB.)
+- Retention: per IRB determination; default = delete raw video after the capstone + revisions,
+  keep keypoint tracks and metrics.
+
+* 9. Analysis Plan Hooks
+- Factors: subject (random), level (fixed), move, take, camera, model variant (FP32/L0/L1/L2, compiler level).
+- Primary outcomes: normalized joint error vs FP32, foot direction error, jitter on still segments.
+- Questions:
+  1. Does quantization error differ by level? (faster/cleaner footwork vs noisier)
+  2. Which moves stress feet most (suzy_q pivots expected)?
+  3. Is error consistent across subjects, or driven by a few (attire, footwear)?
+- Report per-level summaries with spread (median, IQR); n is small → descriptive, not inferential.
+
+* 10. Recruitment
+- Sources: local bachata/salsa classes and socials, instructors (advanced tier), Hofstra dance clubs.
+- Recruitment text (draft, pending IRB): purpose, time (≤ 1 h), what's recorded, how it's
+  used/shown (tiers), voluntary, can withdraw, contact.
+- Scheduling: block sessions back-to-back on one or two days so the rig stays untouched between dancers.
+- Thank-you: per IRB guidance (if any compensation).
+
+* 11. Pre-study Work (P01, before other dancers)
+- [ ] Final camera layout + framing at the mark; tape mark and light positions.
+- [ ] Demo video of each move (also used as instruction).
+- [ ] Choose music tracks / metronome per move; log hashes.
+- [ ] Dry-run full session on yourself, timed; fix protocol friction.
+- [ ] Verify record.py fields for evaluation kind (=--subject=, =--bpm=, =--take=, notes); wait_online fix in.
+- [ ] Subjects table + consent-tier field in VM 104 schema.
+
+* Open Questions
+- [ ] IRB path and timing (determines whether multi-dancer data is in scope for Nov 25).
+- [ ] Final move list (add a turn? drop salsa if bachata-only is cleaner?).
+- [ ] Footwear policy: allow own dance shoes (realistic) vs request contrasting shoes (better feet).
+- [ ] Height measurement: useful for normalization sanity, but is it necessary data?
+- [ ] Whether P01 data is pooled with others or reported separately (operator-as-subject bias).
