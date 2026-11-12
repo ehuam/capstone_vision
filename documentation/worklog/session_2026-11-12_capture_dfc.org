@@ -1,0 +1,432 @@
+#+TITLE: Session Log — Pilot Capture Bring-up, Network Throughput, RTMPose FP32 & DFC Feasibility
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-11-12 Thu>
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+Session spanning the evening of 2026-11-11 into the early morning of 2026-11-12 on VM 102
+(capstone-ws). Goal: record usable video before the results DB (VM 104) exists, to (a) test an
+RTMPose ONNX model and (b) start pilot testing. Ended with both RTMPose candidates parsed for
+Hailo-8 and a first level-0 optimized HAR.
+
+Related: [[file:lighting_investigation_log.org]] · [[file:lighting_equipment.org]] ·
+[[file:lighting_acceptance_tests.org]] · [[file:pilot_recording_validation.org]]
+
+* Summary
+- Recording works without the DB: =record.py= writes a frozen, self-describing folder per take
+  (manifest, per-frame CSVs, calib JSON); the DB can ingest these later.
+- Rig reduced to the two OAK-D S2 PoE cameras (=side= .102, =side2= .103), mounted portrait.
+  S1 (.101) is offline and parked until later.
+- Raw (uncompressed) dual streaming cannot reach 30 fps on one 1 GbE host link. Root cause
+  traced to burst drops at TP-Link port 1/0/24; flow control raised the ceiling from ~630 to
+  ~772 Mbps, but raw RGB+depth for two cameras (~880 Mbps) does not fit. The real capture
+  workload (H.265 RGB + raw depth, ~245 Mbps) passes at 30.0 fps with 0 drops.
+- Pilot capture settings locked: 5000 µs, ISO 200, WB 5600, Halo 300x ×2 at 100% / 5600K, ~2 m.
+  Both cameras YAVG 108–115. T-L1 flicker test passed (CV 0.02%).
+- RTMPose-m Halpe26 and RTMW-l run correctly in FP32 on the P000 clips; both locate heel and
+  toes, so heel + foot direction is available without fine-tuning.
+- Neither model's head is parseable on Hailo-8 (DFC 3.34.0). Both were split into a Hailo
+  backbone and a host CPU tail; the splits are numerically exact (0.0 difference).
+- First Halpe26 backbone optimized at *optimization level 0* (CPU only, no usable GPU, < 1024
+  calibration images) → naive PTQ baseline.
+
+* 1. Recording Protocol (pilot) — designed this session
+** Take timeline
+| t (s)        | Action                              | Purpose                                         |
+|--------------+-------------------------------------+-------------------------------------------------|
+| 0–3          | A-pose, still                       | Static reference frames; depth sanity           |
+| ~3           | One sharp clap + heel stomp         | Visual cross-camera sync check (no HW sync yet) |
+| 4 → end−3    | Whole number of 8-counts at fixed BPM | Beat-aligned segmentation later               |
+| last 3       | Still                               | Clean end; drift check vs. opening pose         |
+
+- 8-count durations: bachata ~130 BPM → ~3.7 s; salsa ~180 BPM → ~2.7 s.
+- Lengths: 30 s pilot takes; 10–15 s smoke clip; 120 s soak (once per sitting); 3 takes per condition.
+
+** Blocks
+| Block | Purpose          | Cams | Move                                  | Variable              | Len  | Takes  |
+|-------+------------------+------+---------------------------------------+-----------------------+------+--------|
+| P000  | ONNX smoke       | 1–2  | stand/walk                            | none                  | 15 s | 1      |
+| 0     | Framing check    | 2    | still, arms raised                    | none                  | 5 s  | 1      |
+| A     | Rig soak         | 2    | walk/basic                            | none                  | 120 s| 1      |
+| B     | Exposure vs blur | 2    | bachata_basic                         | exposure              | 30 s | 3 each |
+| C     | Orientation      | 2    | bachata_basic                         | facing front/45/side  | 30 s | 3 each |
+| D     | Moves            | 2    | bachata_basic, salsa_on2_basic, suzy_q | best B/C settings    | 30 s | 3 each |
+
+** Acceptance per take
+- rgb_gaps = 0 and depth_gaps = 0 on every camera.
+- skipped-to-I ≤ 30 (≤ one GOP).
+- RGB and depth frame counts within ~1% (depth starts before the first I-frame; pair by =ts_dev=).
+- Feet visible for the whole take.
+
+** Data volume (estimate)
+| Stream          | Per camera                         |
+|-----------------+------------------------------------|
+| H.265 RGB 20 Mbps | ~150 MB/min                      |
+| Raw depth (zstd-3) | ~3–5 MB/s                       |
+| Total            | ~0.4 GB/min/camera; ~0.8 GB/min for 2 cams |
+
+* 2. record.py / capstone_tools Changes
+| Change                                                      | File(s)            | Status            |
+|-------------------------------------------------------------+--------------------+-------------------|
+| =--take=, =--bpm=, =--lux=, =--notes= args                   | record.py          | applied (T## in folder names confirms) |
+| Folder name =SESSION_T##_move_UTC=                            | record.py          | applied           |
+| =manifest["files"]= = per-file bytes + sha256 (for DB linking) | record.py        | applied — verify  |
+| =--cam= default =side,side2=                                  | record.py, cli.py  | committed 0528de2 |
+| =./oak stream= accepts comma list; unknown keys rejected      | cli.py             | committed 0528de2 |
+| =probe=: read ARP after each ping (was read before pings)     | cli.py             | committed d6b9148 |
+| =./oak stream --encoded [--kbps]= mirrors record.py H.265     | stream_test.py, cli.py | committed 2fe7021 |
+| Defaults =--exposure-us 5000=, =--iso 200=                    | record.py          | TODO              |
+| =wait_online()= retry loop (device reboots after a session)   | record.py          | TODO              |
+| =pose_smoke.py=: choose foot keypoints by K (26 vs 133)       | pose_smoke.py      | TODO              |
+
+** Git
+- VM 102 and laptop diverged (VM: 38308cf "adding s1 optional"; remote: 2fe7021 "adding encoding").
+- Three-dot diff showed non-overlapping edits → =git pull --rebase= → VM commit replayed as 0528de2.
+- Set =git config pull.rebase true= on VM 102 (verify).
+- Repo: github.com:ehuam/capstone_vision; code edited on VM 102 and laptop, synced via git.
+
+* 3. Room Geometry & Camera Placement
+** Room
+- ~9 ft (x, width) × 11 ft (y, depth); origin top-left, x right, y down.
+- Measured: top camera (6.0, 1.5) ft; bottom camera reported (1.5, 6.5) ft.
+- Discrepancy: bottom camera measured "3.5 ft from bottom wall" → y = 7.5, not 6.5. Re-tape.
+
+** Measured optics (factory calibration, 1280×720, both S2 identical)
+| HFOV  | VFOV  |
+|-------+-------|
+| 66.7° | 40.6° |
+
+| Distance | Landscape vertical coverage | Portrait vertical coverage |
+|----------+-----------------------------+----------------------------|
+| 1.37 m   | 1.01 m                      | 1.80 m                     |
+| 1.52 m   | 1.12 m                      | 2.00 m                     |
+| 1.95 m   | 1.44 m                      | 2.57 m                     |
+- Need ≈ 2.0 m (1.7 m dancer + margin). Current spots (1.37–1.52 m) are too tight even in portrait.
+- Cameras are mounted portrait (confirmed). Intrinsics don't change with mounting; portrait column applies.
+
+** Recommended layout (not yet executed)
+| Camera | Position (ft) | Aim                | Distance to mark | Note                   |
+|--------+---------------+--------------------+------------------+------------------------|
+| side   | (0.5, 0.5)    | dancer mark (4.5, 5.5) | 6.4 ft / 1.95 m | 77° apart from side2 |
+| side2  | (8.5, 0.5)    | dancer mark (4.5, 5.5) | 6.4 ft / 1.95 m |                      |
+- Lens height ~1.0 m, near level. Tape floor mark at (4.5, 5.5). Lights beside/behind cameras.
+- Extrinsics for the write-up must come from a ChArUco =--kind calibration= session, not tape.
+
+** Framing observations (T200 side frame)
+- Head ~40 px from top edge → tilt up slightly.
+- ~23% floor below feet → too much; same tilt fixes it.
+- Body in right third → center on the mark.
+- Black shoes: edges visible at bright settings; consider white tape on heel/toe for the pilot.
+
+** Rotation
+- side: =transpose=1= gives upright. side2: verify (=transpose=1= or =2=).
+- Depth stays in sensor orientation: infer on upright RGB, rotate keypoints back before sampling depth (×0.5).
+
+* 4. Hardware / Network Topology (as found)
+| Hop                     | Detail                                                               |
+|-------------------------+----------------------------------------------------------------------|
+| side (S2) .102          | MxId 19443010F1A7EF8B00, MAC 44:a9:2c:3f:30:8f, TP-Link 1/0/1          |
+| side2 (S2-New) .103     | MxId 1944301091F1812600, MAC 44:a9:2c:3e:fd:ad, TP-Link 1/0/3          |
+| front (S1) .101         | MAC 44:a9:2c:3e:35:1c, TP-Link 1/0/2 — OFFLINE (no ping, not in scan) |
+| TP-Link TL-SG2428P      | HW 4.0, FW 4.0.1 Build 20211105; jumbo disabled; uplink 1/0/24        |
+| Cisco "cisco-1st-floor" | gi16 TRUNK_TO_TPLINK_SG2428P_PORT24; gi14 PROXMOX_CAPSTONE_VMBR1      |
+| prod-node1              | vmbr1 (VLAN-aware, vids 85 86) on enp90s0, 1000/Full                  |
+| VM 102 net0             | virtio BC:24:11:6A:C5:CF, vmbr1 tag 86 → enp6s18 (192.168.86.20)      |
+| VM 102 net1             | virtio BC:24:11:3E:E7:54, vmbr1 tag 85 → enp6s19 (192.168.85.20)      |
+- All links negotiated 1000/Full; flow control off on Cisco gi14/gi16.
+- Camera bootloader 0.0.28; 0.0.29 available (optional) → flash all units once before pilot.
+
+* 5. Incident: VM 102 had no internet / DNS (VLAN 86)
+** Findings
+| Check                                  | Result                                                   |
+|----------------------------------------+----------------------------------------------------------|
+| Default route                           | via 192.168.86.1 on enp6s18 ✓                           |
+| ping 1.1.1.1 / 192.168.86.1             | both fail                                                |
+| ARP for 86.1                            | 00:90:0b:8c:d8:36 (Lanner/Netgate) STALE → L2 OK        |
+| DHCP lease                              | valid_lft counting down → SG-5100 DHCP answering        |
+| DNS server (link)                       | originally 192.168.99.1 (secure.lan), later 192.168.86.1 |
+
+** VLAN 86 rules on SG-5100 (top → bottom, as found)
+| # | Proto   | Destination                    | Port | Description                              |
+|---+---------+--------------------------------+------+------------------------------------------|
+| 1 | UDP     | VLAN86 address                 | 123  | CAPSTONE_NTP (survives air-gap)          |
+| 2 | *       | This Firewall (self)           | *    | WEBUI_PROTECTION (block)                 |
+| 3 | TCP/UDP | 192.168.99.1                   | 53   | DNS_VIA_SG6100 (toggle 1/2)              |
+| 4 | *       | RFC1918                        | *    | LAB_ISOLATION                            |
+| 5 | *       | *                              | *    | CAPSTONE_INTERNET_TOGGLE (toggle 2/2)    |
+
+** Diagnosis
+- Original design (DHCP DNS = 99.1, toggle 1/2 passes DNS, toggle 2/2 passes internet) is coherent;
+  failures were the toggles being off.
+- DHCP DNS later became 86.1 (field changed or blank → pfSense hands out its own IP). Rule 2
+  (WEBUI_PROTECTION) blocks everything to self, so DNS to 86.1 is refused ("Connection refused").
+- Temporary fix proven: =sudo resolvectl dns enp6s18 192.168.99.1= → github.com resolved in 9 ms.
+
+** Open
+- [ ] Set *Services → DHCP Server → VLAN86 → DNS Servers* = 192.168.99.1 (and domain secure.lan).
+- [ ] Turn both toggles off after use.
+- [ ] Optional: ICMP echo to VLAN86 address above WEBUI_PROTECTION (diagnostics).
+- Note: SG-5100 gets DNS from SG-6100; firewall managed from Mac Studio (laptop has no access).
+
+* 6. Investigation: raw dual-stream throughput ceiling
+** Load model (raw =./oak stream=)
+| Stream             | Per frame | @30 fps    |
+|--------------------+-----------+------------|
+| RGB 1280×720 NV12  | 1.38 MB   | ~330 Mbps  |
+| Depth 640×360 u16  | 0.46 MB   | ~110 Mbps  |
+| Per camera         | 1.84 MB   | ~440 Mbps  |
+| Two cameras        |           | ~880 Mbps  |
+
+** Tests
+| Test                                     | Result                                                  | Conclusion                         |
+|------------------------------------------+---------------------------------------------------------+------------------------------------|
+| Dual raw, 10 s                           | 21.4 / 21.2 fps, 86 / 88 dropped, 317 / 314 Mbps (630)  | ceiling ~630 Mbps                  |
+| Single camera raw (side)                 | 28.9 fps, 11 dropped, 427 Mbps                          | one camera nearly fits             |
+| Two separate processes                   | 20.7 / 20.8 fps, ~93 dropped, 307 / 308 Mbps            | not the Python GIL                 |
+| VM 102 CPU during stream                 | softirq 1–2%, ~95% idle                                 | not the VM                         |
+| prod-node1 vhost thread                  | ~9% CPU                                                 | not the host                       |
+| enp90s0                                  | 1000/Full, zero drop/err/pause counters before & under load | host NIC clean                 |
+| nstat on VM (30 s dual)                  | TcpExtTCPOFOQueue 9036, TCPFastRetrans 309              | upstream packet loss               |
+| TP-Link counters (since boot, 58 min)    | Rx 1/0/1 + 1/0/3 = 14,001,322 pkts; Tx 1/0/24 = 13,986,892 | ~14,430 pkts (~16.1 MB) dropped at 1/0/24 egress |
+
+- "Sent Jumbo 93,736" on 1/0/24 = near-full frames exceeding 1518 B after the 802.1Q tag; not real jumbo.
+- Root cause: two bursty 1 Gbps senders merge into one 1 Gbps egress (1/0/24) with small buffers →
+  drops → TCP backoff.
+
+** Fix applied
+- TP-Link: =flow-control= ON for 1/0/1 and 1/0/3.
+- Result (30 s dual raw): 26.1 / 26.2 fps, 117 / 113 dropped, 385 / 387 Mbps (~772), OFO 0, FastRetrans 82.
+- Remaining limit is bandwidth: ~880 Mbps payload needed vs ≲ 940 Mbps theoretical TCP payload on 1 GbE.
+  Raw dual RGB+depth @30 fps does not fit a single 1 GbE host link. Not needed for capture.
+
+** Real workload (=./oak stream --seconds 30 --encoded=)
+| Camera | FPS  | Dropped | Mbps |
+|--------+------+---------+------|
+| side   | 30.0 | 0       | 121  |
+| side2  | 30.0 | 0       | 123  |
+- Aggregate 245 Mbps → *PASS*.
+- Encoder log: "settings coherency check changed 1 additional parameter besides level" — verified
+  harmless (GOP/B-frame check below).
+
+** Follow-ups
+- [ ] Keep flow control on 1/0/1, 1/0/3; document in switch config.
+- [ ] TP-Link has Telnet enabled, SSH disabled → enable SSH, disable Telnet.
+
+* 7. Device behavior: cameras reboot after each session
+- After a session closes, each OAK PoE reboots to its bootloader (~5–15 s offline).
+- Back-to-back =record.py= runs in a loop failed ("offline/unreachable") because the pre-flight
+  is a single 1 s ping.
+- Fix (TODO): =wait_online(ip, timeout_s=30)= retry loop; workaround =sleep 20= between takes.
+
+* 8. P000 Recordings
+** P000_T01_stand_walk_20261112T060639Z (30 s, side + side2)
+- Settings: 4500 µs, ISO 100, lights ~50%, farther than final distance.
+| Camera | RGB | gaps | skipped-to-I | Depth | gaps |
+|--------+-----+------+--------------+-------+------|
+| side   | 885 | 0    | 15           | 900   | 0    |
+| side2  | 894 | 0    | 6            | 900   | 0    |
+- GOP check (=ffprobe pict_type=): =I= + 29 =P= repeating, no =B= ✓.
+- Decoded frames = =rgb.csv= rows (885 = 885) ✓.
+- Mean YAVG (side, all frames) = 52.8 → ~2–3 stops under target.
+
+** P000_T200_iso_sweep_20261112T062219Z (5 s, side + side2)
+- Settings: 5000 µs, ISO 200, WB 5600, Halos 100% / 5600K, ~2 m (no lux reading).
+| Camera | RGB | gaps | skipped-to-I | Depth | gaps | Mean YAVG |
+|--------+-----+------+--------------+-------+------+-----------|
+| side   | 134 | 0    | 15           | 149   | 0    | 115.1     |
+| side2  | 150 | 0    | 0            | 150   | 0    | 108.2     |
+- T400 / T800 not recorded (camera reboot race). Not needed — ISO 200 meets target.
+
+** Brightness reasoning (T01 → T200)
+| Factor           | T01      | T200     | Gain        |
+|------------------+----------+----------+-------------|
+| Light intensity  | 50%      | 100%     | +1 stop     |
+| Distance         | farther  | ~2 m     | ≈ +½–1 stop |
+| ISO              | 100      | 200      | +1 stop     |
+| Exposure         | 4.5 ms   | 5.0 ms   | +0.15 stop  |
+| Mean YAVG        | 53       | 108–115  |             |
+- Intensity % = output level (100% = max); CCT (K) = color, must match =--wb=.
+
+** LOCKED pilot capture settings
+| Parameter | Value                          |
+|-----------+--------------------------------|
+| Exposure  | 5000 µs                        |
+| ISO       | 200                            |
+| WB        | 5600 K                         |
+| Focus     | 118 (verify sharpness at mark) |
+| Lights    | Halo 300x ×2, 100%, 5600K, ~2 m |
+| Room      | room lights off                |
+
+* 9. Lighting acceptance — T-L1 flicker (=flicker_probe.py=, 300 frames raw NV12)
+| Camera      | Exp / ISO   | Luma  | CV %  | Range       | Peak Hz | Gaps | Result                          |
+|-------------+-------------+-------+-------+-------------+---------+------+---------------------------------|
+| side (.102) | 5000 / 200  | 212.8 | 0.01  | 212.7–212.8 | 0.10    | 0    | discarded (luma > 150, clipping) |
+| side (.102) | 5000 / 100  | 119.3 | 0.02  | 119.2–119.3 | 0.10    | 0    | PASS                            |
+| side2 (.103)| 5000 / 100  | 92.2  | 0.02  | 92.0–92.2   | 0.10    | 0    | PASS                            |
+- Both lights, 100%, 5600K, static scene. 0.10 Hz = lowest FFT bin (drift), not flicker.
+- [ ] Update lighting_acceptance_tests.org table (A+B rows) and IP .101 → .102 in procedure.
+- [ ] Update lighting_equipment.org register: Light A → side (.102), Light B → side2 (.103).
+- Open: individual A/B rows at 25/50/100%, T-L6 (room lights).
+
+* 10. RTMPose FP32 Smoke Test
+** Models (downloaded to =~/capstone/models/rtmpose/=, OpenMMLab onnx_sdk)
+| Model             | Keypoints        | Input   | Feet                       | Hands | Source zip                                                        |
+|-------------------+------------------+---------+----------------------------+-------+-------------------------------------------------------------------|
+| RTMPose-m Halpe26 | 26               | 256×192 | big toe, small toe, heel   | —     | rtmpose-m_simcc-body7_pt-body7-halpe26_700e-256x192-4d3e73dd_20230605 |
+| RTMW-l            | 133 (wholebody)  | 384×288 | same                       | 21/hand | rtmw-dw-x-l_simcc-cocktail14_270e-384x288_20231122              |
+- Only other ONNX on VM: =~/.hailomz/.../yolov8s_pose.onnx= (COCO-17, no feet — ruled out).
+
+** ONNX I/O
+| Model   | Input               | simcc_x            | simcc_y            |
+|---------+---------------------+--------------------+--------------------|
+| Halpe26 | [batch,3,256,192]   | [batch,K,384]      | [batch,K,512]      |
+| RTMW-l  | [batch,3,384,288]   | [batch,K,576]      | [batch,K,768]      |
+- SimCC split ratio 2.0 → coordinate = argmax / 2. Score = min(max_x, max_y).
+- Preprocessing (not in ONNX): RGB; mean [123.675, 116.28, 103.53]; std [58.395, 57.12, 57.375];
+  letterbox full frame to model 3:4 (smoke test uses whole frame as bbox).
+
+** Script: =~/scripts/capstone_vision/setup/pose_smoke.py MODEL VIDEO OUT_PREFIX=
+- Writes annotated mp4 + CSV (frame, kpt, x, y, score); feet drawn yellow.
+- Bug found: FEET index set is model-specific (Halpe26 20–25; COCO-WholeBody 17–22); running
+  Halpe26 with RTMW indices highlighted head/neck/hip. Fix (TODO): select by K.
+
+** Results
+- T01 (dark): Halpe26 places heels and toes correctly on both shoes; heel→toe vectors match walking direction.
+- T200 (bright): Halpe26 and RTMW both correct on feet; RTMW adds face (68) and hands.
+
+*** Halpe26 per-keypoint mean score, T01 (885 frames)
+| kpt   | mean  | | kpt    | mean  | | kpt     | mean  |
+|-------+-------| |--------+-------| |---------+-------|
+| nose  | 0.999 | | l_wri  | 0.844 | | head    | 0.950 |
+| l_eye | 1.040 | | r_wri  | 0.583 | | neck    | 0.949 |
+| r_eye | 0.986 | | l_hip  | 0.746 | | hip     | 0.853 |
+| l_ear | 0.953 | | r_hip  | 0.713 | | l_btoe  | 0.770 |
+| r_ear | 0.749 | | l_knee | 0.766 | | r_btoe  | 0.677 |
+| l_sho | 0.885 | | r_knee | 0.749 | | l_stoe  | 0.765 |
+| r_sho | 0.823 | | l_ank  | 0.786 | | r_stoe  | 0.609 |
+| l_elb | 0.867 | | r_ank  | 0.747 | | l_heel  | 0.738 |
+| r_elb | 0.685 | |        |       | | r_heel  | 0.659 |
+- frac(score > 0.3) = 1.0 for all but r_wri (0.995) → threshold uninformative.
+- Near side (left) > far side (right): side-view occlusion; second camera covers it.
+
+*** Foot scores across runs
+| kpt    | T01 dark h26 | T200 bright h26 | T200 bright RTMW |
+|--------+--------------+-----------------+------------------|
+| l_btoe | 0.770        | 0.833           | 6.115            |
+| r_btoe | 0.677        | 0.732           | 5.417            |
+| l_stoe | 0.765        | 0.806           | 5.439            |
+| r_stoe | 0.609        | 0.704           | 4.878            |
+| l_heel | 0.738        | 0.772           | 4.547            |
+| r_heel | 0.659        | 0.716           | 4.451            |
+- Bright > dark on every foot point (indicative only: different clip length/content).
+- RTMW scores are on a different (unnormalized) scale — compare within model only.
+- Decision: real metrics = position agreement + standing-still jitter (px), not score thresholds.
+
+* 11. DFC Feasibility (Hailo DFC 3.34.0, hw-arch hailo8, CPU only)
+** Preparation (env =onnx-tools=)
+1. Static shapes: =onnxruntime.tools.make_dynamic_shape_fixed= on =batch=1= and
+   =MatMulsimcc_x_dim_1= = 26 (Halpe26) / 133 (RTMW).
+2. =onnxsim= → removes Shape/Slice (dynamic flatten).
+| Model   | File                               | MACs  | Size     |
+|---------+------------------------------------+-------+----------|
+| Halpe26 | rtmpose_m_halpe26_256x192_sim.onnx | 1.9 G | 53.1 MiB |
+| RTMW-l  | rtmw_l_384x288_sim.onnx            | 17.6 G| 218.7 MiB|
+
+** Op inventory (key blocks)
+| Ops                                       | Block                         | Hailo-8                 |
+|-------------------------------------------+-------------------------------+-------------------------|
+| Conv + Sigmoid + Mul                      | SiLU, CSPNeXt backbone        | OK                      |
+| GlobalAveragePool + HardSigmoid + Mul     | channel attention             | OK                      |
+| MaxPool, Concat, Add                      | SPPF, CSP merges              | OK                      |
+| Resize, DepthToSpace (RTMW)               | multi-scale fusion            | OK (parsed)             |
+| ReduceSum + Sqrt + Clip + Div             | ScaleNorm (RTMCC head)        | head (host)             |
+| MatMul (7 H26 / 8 RTMW)                   | head Linear, GAU q·kᵀ, attn·v, cls | head (host)        |
+
+** Full-graph parse — FAIL
+- Halpe26: DFC recommended end nodes =Mul_232=, =Mul_249=; retry failed:
+  =UnsupportedModelError: Invalid kernel shape for base conv layer base_conv51 (translated from
+  MatMul_221) … Kernel features: 48 Input features: 26=.
+- Cause: head reshapes each keypoint's H×W map (26×8×6 → 26×48) then applies a Linear over the
+  flattened spatial axis; Hailo maps MatMul to a 1×1 conv over channels (= keypoints) → mismatch.
+- Finding: RTMCC head not translatable on Hailo-8 with DFC 3.34.0 without graph surgery.
+
+** Split: Hailo backbone + host tail
+| Model   | End node(s)        | Cut tensor(s) (NCHW)                       | Tail nodes | Exact (max abs diff) |
+|---------+--------------------+--------------------------------------------+------------+----------------------|
+| Halpe26 | Conv_205           | 625 → 1×26×8×6                             | ~40        | 0.0 / 0.0            |
+| RTMW-l  | Relu_396, Relu_418 | 1248 → 1×133×12×9; 1278 → 1×133×24×18      | 52         | 0.0 / 0.0            |
+- RTMW head is two-scale (stride 32 + 16). First single-cut attempt (Relu_396 only) gave a 453-node
+  tail — boundary search from *all* Reshape inputs found the second branch (Reshape_422 ← Relu_418).
+- =onnx.utils.extract_model= failed checker on RTMW; =onnx.utils.Extractor= without checker works;
+  ORT equivalence is the acceptance test.
+- Halpe26 host tail ≈ 18 M MACs ≈ 1% of model → quantization error confined to backbone.
+- Runtime: Hailo outputs NHWC → transpose to NCHW before tail ONNX.
+
+** Parse commands (env =hailo-dfc=)
+#+begin_src bash
+hailo parser onnx rtmpose_m_halpe26_256x192_sim.onnx --hw-arch hailo8 --end-node-names Conv_205
+hailo parser onnx rtmw_l_384x288_sim.onnx --hw-arch hailo8 --end-node-names Relu_396 Relu_418
+#+end_src
+
+** Calibration set
+- =calib_h26_256x192.npy=: (480, 256, 192, 3) uint8 RGB, letterboxed; 120 evenly spaced frames from
+  each of: T01/side (885), T01/side2 (894), T200/side (134), T200/side2 (150).
+- Caveat: half from dark T01 (YAVG ~53) — rebuild from locked-setting takes for real measurements.
+- Normalization in model script (=h26.alls=), not in the array:
+#+begin_src
+normalization1 = normalization([123.675, 116.28, 103.53], [58.395, 57.12, 57.375])
+#+end_src
+
+** Optimize — Halpe26 backbone
+- Command: =hailo optimize h26_backbone.har --hw-arch hailo8 --calib-set-path calib_h26_256x192.npy --model-script h26.alls=
+- DFC reduced to *optimization level 0*: < 1024 calibration images and no available GPU
+  (RTX 5070 Ti / Blackwell unsupported by DFC; log still says "Selected GPU 0").
+- Used 64 entries for statistics; skipped equalization, bias correction, AdaRound, QAT, noise analysis.
+- Output: =rtmpose_m_halpe26_256x192_sim_optimized.har= → rename =h26_backbone_L0.har=.
+- Interpretation: naive PTQ baseline. Compare later with level 2+ on Ada GPU (laptop broker / AWS),
+  which also needs ≥ 1024 calibration images.
+
+* 12. Artifacts (=~/capstone/models/rtmpose/=)
+| File                                   | What                                     | sha256 |
+|----------------------------------------+------------------------------------------+--------|
+| rtmpose_m_halpe26_256x192_static.onnx  | Halpe26, static shapes                   |        |
+| rtmpose_m_halpe26_256x192_sim.onnx     | + onnxsim                                |        |
+| h26_backbone.onnx / h26_tail.onnx      | FP32 split (exact)                       |        |
+| h26_backbone.har                       | DFC parse, end Conv_205                  |        |
+| h26_backbone_L0.har                    | optimized, level 0                       |        |
+| rtmw_l_384x288_static.onnx / _sim.onnx | RTMW static / simplified                 |        |
+| rtmw_backbone.onnx / rtmw_tail.onnx    | FP32 split (exact)                       |        |
+| rtmw_backbone.har                      | DFC parse, end Relu_396 + Relu_418       |        |
+| calib_h26_256x192.npy                  | 480 frames, P000                         |        |
+| h26.alls                               | normalization model script               |        |
+| parse_*.log, optimize_h26.log          | DFC logs                                 |        |
+- Corpus: =/data/corpus/pilot/P000_T01_stand_walk_20261112T060639Z/=,
+  =/data/corpus/pilot/P000_T200_iso_sweep_20261112T062219Z/=.
+- FP32 outputs (temporary, move into corpus/results): =/tmp/p000_h26.{mp4,csv}=,
+  =/tmp/p000_t200_h26.{mp4,csv}=, =/tmp/p000_rtmw.{mp4,csv}=.
+- Fill sha256 with: =sha256sum *.onnx *.har *.npy *.alls=
+
+* 13. Next Session — Checklist
+** Capture rig
+- [ ] Move cameras to corner layout; tape mark (4.5, 5.5); lens ~1.0 m; tilt up; framing check (Block 0).
+- [ ] Re-tape bottom-camera position (y = 6.5 vs 7.5).
+- [ ] Flash bootloader 0.0.29 on both S2 units (same version for all takes).
+- [ ] Lock mono (stereo) camera exposure; add =--mono-exposure-us/--mono-iso=.
+- [ ] Apply record.py defaults (5000 / 200) and =wait_online()=; commit.
+- [ ] Controlled re-run: locked settings, take timeline, both cameras, lux reading (Sekonic + Lumidisc).
+- [ ] Jitter script: per-keypoint px std over the opening 3 s still segment.
+** DFC
+- [ ] =hailo compiler h26_backbone_L0.har --hw-arch hailo8= → =h26_backbone_L0.hef=; log sha256.
+- [ ] Try =model_optimization_flavor(optimization_level=1)= on CPU (=CUDA_VISIBLE_DEVICES=""=).
+- [ ] Quantized emulator vs FP32 on P000 frames (same host tail) → keypoint error.
+- [ ] RTMW calibration set (384×288) and optimize.
+- [ ] Rebuild calibration set (≥ 1024 frames) from controlled dance takes for level 2+ on Ada GPU.
+** Infra
+- [ ] SG-5100 DHCP DNS for VLAN 86 → 192.168.99.1; toggles off after use.
+- [ ] TP-Link: SSH on, Telnet off; keep flow control on 1/0/1, 1/0/3.
+- [ ] Bring S1 back later (tcpdump for DHCP from its MAC → bootstrap → flash).
+** Docs
+- [ ] lighting_acceptance_tests.org: T-L1 rows; IP .101 → .102.
+- [ ] lighting_equipment.org: Light A/B assignments; condition log row for the locked preset.
+- [ ] DFC compile log: parse findings + split table (Section 11).
+- [ ] IRB / department confirmation before recording anyone other than P01.
