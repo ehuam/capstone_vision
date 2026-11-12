@@ -243,10 +243,13 @@ def cmd_stream(args):
   print(
       f"{Style.DIM}RGB {w}x{h} @ {args.fps} fps | Depth:"
       f" {'aligned, ' + str(w // 2) + 'x' + str(h // 2) if depth else 'off'}"
-      f" | Window: {args.seconds}s (raw frames, uncompressed){Style.RESET}\n"
+      f" | Window: {args.seconds}s"
+      f" ({'H.265 @ ' + str(args.kbps) + ' kbps, depth raw' if args.encoded else 'raw frames, uncompressed'})"
+      f"{Style.RESET}\n"
   )
 
-  results = run_concurrent(keys, args.seconds, (w, h), args.fps, depth)
+  results = run_concurrent(keys, args.seconds, (w, h), args.fps, depth,
+                           encoded=args.encoded, kbps=args.kbps)
 
   header = (
       f"{'Device Name':<22} | {'Target IP':<15} | {'FPS':<6} | {'Dropped':<7} |"
@@ -356,6 +359,10 @@ def main():
   p_stream.add_argument("--fps", type=int, default=30)
   p_stream.add_argument("--no-depth", action="store_true",
                         help="RGB only; skip stereo depth.")
+  p_stream.add_argument("--encoded", action="store_true",
+                        help="H.265 RGB like record.py (real capture load).")
+  p_stream.add_argument("--kbps", type=int, default=20000,
+                        help="H.265 bitrate with --encoded (default: 20000).")
 
   if len(sys.argv) == 1:
     parser.print_help(sys.stderr)

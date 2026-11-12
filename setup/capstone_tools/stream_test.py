@@ -32,9 +32,21 @@ class StreamResult:
   error: Optional[str] = None
 
 
-def _build_pipeline(p, dai, rgb_size, fps, depth):
+def _build_pipeline(p, dai, rgb_size, fps, depth, encoded=False, kbps=20000):
   cam = p.create(dai.node.Camera).build(dai.CameraBoardSocket.CAM_A)
-  rgb_q = cam.requestOutput(rgb_size, fps=fps).createOutputQueue(maxSize=64, blocking=False)
++  if encoded:
+    # Mirror record.py: on-device H.265, VBR, 1 s GOP, no B-frames
+    rgb = cam.requestOutput(rgb_size, dai.ImgFrame.Type.NV12, fps=fps)
+    enc = p.create(dai.node.VideoEncoder).build(
+        rgb, frameRate=fps, profile=dai.VideoEncoderProperties.Profile.H265_MAIN)
+    enc.setBitrateKbps(kbps)
+    enc.setRateControlMode(dai.VideoEncoderProperties.RateControlMode.VBR)
+    enc.setKeyframeFrequency(fps)
+    enc.setNumBFrames(0)
+    rgb_q = enc.out.createOutputQueue(maxSize=64, blocking=False)
+  else:
+    rgb_q = cam.requestOutput(rgb_size, fps=fps).createOutputQueue(maxSize=64, blocking=False)
+ 
 
   depth_q = None
   if depth:
@@ -53,14 +65,15 @@ def _build_pipeline(p, dai, rgb_size, fps, depth):
 
 def run_stream(key: str, cam: CameraEndpoint, seconds: int, rgb_size, fps: int,
                depth: bool, barrier: threading.Barrier,
-               out: Dict[str, StreamResult]) -> None:
+               out: Dict[str, StreamResult],
+               encoded: bool = False, kbps: int = 20000) -> None:
   res = StreamResult(key=key, name=cam.name, ip=cam.target_ip)
   out[key] = res
   try:
     import depthai as dai
 
     with dai.Pipeline(dai.Device(dai.DeviceInfo(cam.target_ip))) as p:
-      rgb_q, depth_q = _build_pipeline(p, dai, rgb_size, fps, depth)
+      rgb_q, depth_q = _build_pipeline(p, dai, rgb_size, fps, depth, encoded, kbps)
       p.start()
 
       for _ in range(WARMUP_FRAMES):
@@ -87,7 +100,7 @@ def run_stream(key: str, cam: CameraEndpoint, seconds: int, rgb_size, fps: int,
           first_seq, first_ts = seq, ts
         last_seq, last_ts = seq, ts
         res.frames += 1
-        res.rgb_shape = (f.getWidth(), f.getHeight())
+        res.rgb_shape = tuple(rgb_size) if encoded else (f.getWidth(), f.getHeight())
         nbytes += f.getData().nbytes
         if depth_q:
           d = depth_q.get()
@@ -109,13 +122,15 @@ def run_stream(key: str, cam: CameraEndpoint, seconds: int, rgb_size, fps: int,
 
 def run_concurrent(keys: List[str], seconds: int = 10,
                    rgb_size=(1280, 720), fps: int = 30,
-                   depth: bool = True) -> List[StreamResult]:
+                   depth: bool = True, encoded: bool = False,
+                   kbps: int = 20000) -> List[StreamResult]:
   results: Dict[str, StreamResult] = {}
   barrier = threading.Barrier(len(keys))
   threads = [
       threading.Thread(
           target=run_stream,
-          args=(k, CAMERAS[k], seconds, rgb_size, fps, depth, barrier, results),
+          args=(k, CAMERAS[k], seconds, rgb_size, fps, depth, barrier, results,
+                encoded, kbps),
           daemon=True,
       )
       for k in keys
