@@ -1,0 +1,9 @@
+#+TITLE: RUNNING LOG OF QUESTIONS
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-11-12 Thu>
+
+
+* Open Questions
+
+1. how are activation ranges seen in models compiled by hailo DFC
+   
