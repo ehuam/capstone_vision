@@ -1,0 +1,347 @@
+#+TITLE: RTMW-l Backbone / Host-Tail Split — Exact Process, Tools & Code
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-11-12 Thu>
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+How RTMW-l (COCO-WholeBody, 133 keypoints, 384×288) was split into a Hailo-8 backbone and an
+ONNX tail that runs on the host, including the two false starts and how they were detected.
+Result: backbone parsed by DFC with two end nodes; ONNX split numerically exact (max abs diff 0.0).
+Related: [[file:dfc_compile_log_rtmpose.org]] · [[file:session_2026-11-12_capture_dfc.org]]
+
+* Why a split was needed
+- Full-graph parse of the RTMPose family fails in the RTMCC head. For Halpe26:
+  =UnsupportedModelError: Invalid kernel shape for base conv layer base_conv51 (translated from MatMul_221).
+  Kernel features: 48 Input features: 26 Groups: 0=
+- Cause: the head flattens each keypoint's H×W feature map (=Reshape=) and applies a Linear
+  (=MatMul=) over the flattened spatial axis. DFC maps MatMul to a 1×1 conv over *channels*
+  (= keypoints) → mismatch. Everything from the flatten onward (ScaleNorm, GAU attention,
+  SimCC classifiers) must run on the host.
+- Goal: cut immediately *before* every head flatten, so the Hailo runs all convolutional work and
+  the host runs only the small head.
+
+* Environment
+| Item            | Value                                                                 |
+|-----------------+-----------------------------------------------------------------------|
+| Host            | VM 102 capstone-ws                                                    |
+| ONNX tooling    | venv =onnx-tools= (=onnx=, =onnxruntime=, =onnxsim=)                    |
+| DFC             | venv =hailo-dfc=, Hailo DFC 3.34.0 (also has =onnx= + =onnxruntime=)    |
+| Working dir     | =~/capstone/models/rtmpose/=                                           |
+| Source model    | =rtmw-dw-x-l_simcc-cocktail14_270e-384x288_20231122/end2end.onnx= (OpenMMLab onnx_sdk) |
+
+* Tools used
+| Tool                                              | Purpose                                         |
+|---------------------------------------------------+-------------------------------------------------|
+| =onnxruntime= (=InferenceSession=)                  | inspect I/O shapes; numeric equivalence test    |
+| =onnxruntime.tools.make_dynamic_shape_fixed=        | pin dynamic dims (batch, keypoint count)        |
+| =onnxsim=                                           | constant-fold the dynamic flatten chain (Shape/Slice) |
+| =onnx= (graph walk, =checker=, =utils.Extractor=)    | op inventory, cut discovery, subgraph extraction |
+| =hailo parser onnx … --end-node-names=              | parse the backbone into a HAR                   |
+
+* Step 1 — Inspect the original model
+#+begin_src bash
+python3 -c "import onnxruntime as ort; s=ort.InferenceSession('./rtmw-dw-x-l_simcc-cocktail14_270e-384x288_20231122/end2end.onnx'); print([(i.name,i.shape) for i in s.get_inputs()]); print([(o.name,o.shape) for o in s.get_outputs()])"
+#+end_src
+Output:
+#+begin_example
+[('input', ['batch', 3, 384, 288])]
+[('simcc_x', ['batch', 'MatMulsimcc_x_dim_1', 576]), ('simcc_y', ['batch', 'MatMulsimcc_x_dim_1', 768])]
+#+end_example
+- Dynamic dims: =batch= and =MatMulsimcc_x_dim_1= (= K = 133).
+- SimCC bins = 2 × pixels (576 = 2·288, 768 = 2·384).
+- ORT warned "Removing initializer '1701' / '1706' / '1709'… not used by any node" — harmless
+  leftovers from export.
+
+* Step 2 — Op inventory
+#+begin_src python
+import glob, collections, onnx
+for path in sorted(glob.glob('**/*.onnx', recursive=True)):
+    m = onnx.load(path)
+    ops = collections.Counter(n.op_type for n in m.graph.node)
+    ins = [(i.name, [d.dim_value or d.dim_param for d in i.type.tensor_type.shape.dim]) for i in m.graph.input]
+    outs = [(o.name, [d.dim_value or d.dim_param for d in o.type.tensor_type.shape.dim]) for o in m.graph.output]
+    print(f"\n{path}\n  opset {m.opset_import[0].version}\n  in  {ins}\n  out {outs}")
+    print("  ops", dict(sorted(ops.items(), key=lambda x: -x[1])))
+#+end_src
+RTMW result (original): opset 11; Mul 133, Conv 122, Sigmoid 116, Add 17, Concat 17, Constant 8,
+MatMul 8, GlobalAveragePool 4, HardSigmoid 4, Relu 4, Div 4, MaxPool 3, ReduceSum 3, Sqrt 3,
+Clip 3, Resize 2, Shape 2, Slice 2, Reshape 2, Split 2, Squeeze 2, DepthToSpace 1, Unsqueeze 1,
+Transpose 1.
+- *Two Reshape nodes* — the first hint that the head has two branches (not noticed until Step 7).
+
+* Step 3 — Static shapes
+#+begin_src bash
+cd ~/capstone/models/rtmpose
+RTMW=rtmw-dw-x-l_simcc-cocktail14_270e-384x288_20231122/end2end.onnx
+python3 -m onnxruntime.tools.make_dynamic_shape_fixed --dim_param batch --dim_value 1 "$RTMW" /tmp/rtmw_b1.onnx
+python3 -m onnxruntime.tools.make_dynamic_shape_fixed --dim_param MatMulsimcc_x_dim_1 --dim_value 133 /tmp/rtmw_b1.onnx rtmw_l_384x288_static.onnx
+#+end_src
+- The tool fixes one =dim_param= per call → two passes.
+
+* Step 4 — Simplify
+#+begin_src bash
+onnxsim rtmw_l_384x288_static.onnx rtmw_l_384x288_sim.onnx
+#+end_src
+| Op / metric   | Original | Simplified |
+|---------------+----------+------------|
+| Shape         | 2        | 0          |
+| Slice         | 2        | 0          |
+| Concat        | 17       | 15         |
+| Constant      | 269      | 264        |
+| Reshape       | 2        | 2          |
+| MACs          | 17.5 G   | 17.6 G     |
+| Model size    | 218.7 MiB| 218.7 MiB  |
+- Dynamic flatten chain removed; both Reshapes remain (they are the real head flattens).
+
+* Step 5 — First cut attempt: producer of the *first* Reshape (FALSE START 1)
+#+begin_src python
+import onnx
+for path in ["rtmpose_m_halpe26_256x192_sim.onnx", "rtmw_l_384x288_sim.onnx"]:
+    m = onnx.load(path)
+    prod = {o: n for n in m.graph.node for o in n.output}
+    r = next(n for n in m.graph.node if n.op_type == "Reshape")
+    p = prod[r.input[0]]
+    print(f"{path}\n  end node : {p.op_type:8} {p.name}  -> {p.output[0]}\n  head from: Reshape  {r.name}")
+#+end_src
+Output (RTMW):
+#+begin_example
+rtmw_l_384x288_sim.onnx
+  end node : Relu     Relu_396  -> 1248
+  head from: Reshape  Reshape_403
+#+end_example
+Parsed with that single end node (=hailo-dfc=):
+#+begin_src bash
+hailo parser onnx rtmw_l_384x288_sim.onnx --hw-arch hailo8 \
+  --end-node-names Relu_396 2>&1 | tee parse_rtmw_backbone.log
+#+end_src
+#+begin_example
+[info] End nodes mapped from original model: 'Relu_396'.
+[info] Translation completed on ONNX model rtmw_l_384x288_sim (completion time: 00:00:02.45)
+[info] Saved HAR to: /home/max/capstone/models/rtmpose/rtmw_l_384x288_sim.har
+#+end_example
+- DFC accepted it — a successful parse does *not* prove the cut is complete for the host side.
+- (Same method was correct for Halpe26: single Reshape, end node =Conv_205=, tensor =625=.)
+
+* Step 6 — Extract backbone/tail ONNX (FALSE START 2: checker failure)
+=onnx-tools=:
+#+begin_src python
+import onnx.utils
+src = "rtmw_l_384x288_sim.onnx"
+onnx.utils.extract_model(src, "rtmw_backbone.onnx", ["input"], ["1248"])
+onnx.utils.extract_model(src, "rtmw_tail.onnx", ["1248"], ["simcc_x", "simcc_y"])
+#+end_src
+#+begin_example
+onnx.onnx_cpp2py_export.checker.ValidationError: Nodes in a graph must be topologically sorted,
+however input 'input' of node:
+name: Conv_0 OpType: Conv
+ is not output of any previous nodes.
+#+end_example
+- =extract_model= runs =onnx.checker= on its output. The failing subgraph referenced the model
+  input =input= without declaring it — a symptom of the *tail* needing nodes that reach back to
+  the model input (diagnosed in Step 7), not a broken source model.
+
+Diagnostic using =Extractor= directly (no automatic checker):
+#+begin_src python
+import onnx
+from onnx.utils import Extractor
+src = "rtmw_l_384x288_sim.onnx"
+try:
+    onnx.checker.check_model(src); print("source passes checker")
+except Exception as e:
+    print("source FAILS checker:", str(e).splitlines()[0])
+e = Extractor(onnx.load(src))
+for name, ins, outs in [("rtmw_backbone.onnx", ["input"], ["1248"]),
+                        ("rtmw_tail.onnx", ["1248"], ["simcc_x", "simcc_y"])]:
+    sub = e.extract_model(ins, outs)
+    onnx.save(sub, name)
+    print(f"{name}: {len(sub.graph.node)} nodes, inputs {[i.name for i in sub.graph.input][:3]}, "
+          f"outputs {[o.name for o in sub.graph.output]}")
+#+end_src
+#+begin_example
+source passes checker
+rtmw_backbone.onnx: 397 nodes, inputs ['input'], outputs ['1248']
+rtmw_tail.onnx: 453 nodes, inputs ['1248'], outputs ['simcc_x', 'simcc_y']
+#+end_example
+- *Red flag*: tail (453) larger than backbone (397). A head-only tail should be tens of nodes
+  (Halpe26 ≈ 40). The tail had pulled in a second backbone path → =1248= is not the only tensor
+  the head consumes.
+- Conclusion: =rtmw_backbone.har= from Step 5 was incomplete for the host side.
+
+* Step 7 — Boundary search
+** 7a. From the first Reshape only (still incomplete)
+Forward closure of everything downstream of =Reshape_403=; any tensor entering that set from a node
+outside it is a boundary tensor.
+#+begin_src python
+import onnx, collections
+m = onnx.load("rtmw_l_384x288_sim.onnx")
+nodes = m.graph.node
+prod = {o: n for n in nodes for o in n.output}
+cons = collections.defaultdict(list)
+for n in nodes:
+    for i in n.input:
+        cons[i].append(n)
+start = next(n for n in nodes if n.name == "Reshape_403")
+desc, stack = set(), [start]
+while stack:                                   # everything downstream of the flatten
+    n = stack.pop()
+    if n.name in desc:
+        continue
+    desc.add(n.name)
+    for o in n.output:
+        stack.extend(cons[o])
+inits = {i.name for i in m.graph.initializer}
+cross = {}
+for n in nodes:
+    if n.name in desc:
+        for i in n.input:
+            p = prod.get(i)
+            if i and i not in inits and p is not None and p.name not in desc and p.op_type != "Constant":
+                cross[i] = p
+print("head nodes:", len(desc))
+for t, p in cross.items():
+    print(f"  boundary tensor {t:8} <- {p.op_type:12} {p.name}")
+#+end_src
+#+begin_example
+head nodes: 39
+  boundary tensor 1248     <- Relu         Relu_396
+  boundary tensor 1300     <- MatMul       MatMul_431
+#+end_example
+- =MatMul_431= is a head op on a *second branch* (not downstream of =Reshape_403=), so it was
+  classified as "backbone side". A MatMul at the boundary is wrong — it would hit the same
+  layout failure on Hailo as =MatMul_221= in Halpe26.
+
+** 7b. From *all* Reshape nodes (correct)
+#+begin_src python
+import onnx, collections
+m = onnx.load("rtmw_l_384x288_sim.onnx")
+nodes = m.graph.node
+prod = {o: n for n in nodes for o in n.output}
+cons = collections.defaultdict(list)
+for n in nodes:
+    for i in n.input:
+        cons[i].append(n)
+starts = [n for n in nodes if n.op_type == "Reshape"]
+print("reshapes:", [(n.name, prod[n.input[0]].name, prod[n.input[0]].op_type) for n in starts])
+desc, stack = set(), list(starts)
+while stack:
+    n = stack.pop()
+    if n.name in desc:
+        continue
+    desc.add(n.name)
+    for o in n.output:
+        stack.extend(cons[o])
+inits = {i.name for i in m.graph.initializer}
+cross = {}
+for n in nodes:
+    if n.name in desc:
+        for i in n.input:
+            p = prod.get(i)
+            if i and i not in inits and p is not None and p.name not in desc and p.op_type != "Constant":
+                cross[i] = p
+print("head nodes:", len(desc))
+for t, p in cross.items():
+    print(f"  boundary tensor {t:8} <- {p.op_type:12} {p.name}")
+#+end_src
+#+begin_example
+reshapes: [('Reshape_403', 'Relu_396', 'Relu'), ('Reshape_422', 'Relu_418', 'Relu')]
+head nodes: 48
+  boundary tensor 1248     <- Relu         Relu_396
+  boundary tensor 1278     <- Relu         Relu_418
+#+end_example
+- Clean boundary: both producers are Relu (convolutional side); the head is 48 nodes.
+- Interpretation: RTMW's head reads two scales — stride 32 (=1248=, 12×9) and stride 16
+  (=1278=, 24×18) — consistent with the =Resize= / =DepthToSpace= multi-scale fusion in the neck.
+
+* Step 8 — Parse the backbone with both end nodes (=hailo-dfc=)
+#+begin_src bash
+hailo parser onnx rtmw_l_384x288_sim.onnx --hw-arch hailo8 \
+  --end-node-names Relu_396 Relu_418 2>&1 | tee parse_rtmw_backbone.log
+mv rtmw_l_384x288_sim.har rtmw_backbone.har
+#+end_src
+#+begin_example
+[info] Start nodes mapped from original model: 'input': 'rtmw_l_384x288_sim/input_layer1'.
+[info] End nodes mapped from original model: 'Relu_396', 'Relu_418'.
+[info] Translation completed on ONNX model rtmw_l_384x288_sim (completion time: 00:00:02.38)
+[info] Saved HAR to: /home/max/capstone/models/rtmpose/rtmw_l_384x288_sim.har
+#+end_example
+- =rtmw_backbone.har= = 229,775,360 bytes (07:29), replacing the single-output HAR from Step 5.
+- If DFC offers its own recommended end nodes, answer *n* (they were wrong for Halpe26).
+
+* Step 9 — Extract backbone and tail ONNX at both tensors
+#+begin_src python
+import onnx
+from onnx.utils import Extractor
+CUT = ["1248", "1278"]
+e = Extractor(onnx.load("rtmw_l_384x288_sim.onnx"))
+for name, ins, outs in [("rtmw_backbone.onnx", ["input"], CUT),
+                        ("rtmw_tail.onnx", CUT, ["simcc_x", "simcc_y"])]:
+    sub = e.extract_model(ins, outs)
+    onnx.save(sub, name)
+    print(f"{name}: {len(sub.graph.node)} nodes")
+#+end_src
+#+begin_example
+rtmw_backbone.onnx: 403 nodes
+rtmw_tail.onnx: 52 nodes
+#+end_example
+- Tail shrank from 453 → 52 nodes (48 head ops + supporting constants/reshape-shape inputs).
+
+* Step 10 — Numeric equivalence (acceptance test)
+#+begin_src python
+import numpy as np, onnxruntime as ort
+x = np.random.randn(1, 3, 384, 288).astype(np.float32)
+full = ort.InferenceSession("rtmw_l_384x288_sim.onnx")
+bb, tail = ort.InferenceSession("rtmw_backbone.onnx"), ort.InferenceSession("rtmw_tail.onnx")
+fx, fy = full.run(None, {"input": x})
+feats = bb.run(None, {"input": x})
+names = [o.name for o in bb.get_outputs()]
+tx, ty = tail.run(None, dict(zip(names, feats)))
+print({n: f.shape for n, f in zip(names, feats)}, " max|dx|", np.abs(fx - tx).max(), " max|dy|", np.abs(fy - ty).max())
+#+end_src
+#+begin_example
+{'1248': (1, 133, 12, 9), '1278': (1, 133, 24, 18)}  max|dx| 0.0  max|dy| 0.0
+#+end_example
+- Backbone + tail reproduces the full model bit-exactly in FP32 → any later accuracy change
+  comes from quantizing the backbone, not from the split.
+- Random input is sufficient here: the test checks graph equivalence, not accuracy.
+
+* Result
+| Item                 | Value                                                    |
+|----------------------+----------------------------------------------------------|
+| Hailo end nodes      | Relu_396, Relu_418                                       |
+| Cut tensors (NCHW)   | 1248 → 1×133×12×9 (stride 32); 1278 → 1×133×24×18 (stride 16) |
+| Backbone             | rtmw_backbone.har (DFC); rtmw_backbone.onnx (403 nodes, FP32 reference) |
+| Host tail            | rtmw_tail.onnx (52 nodes) → simcc_x [1,133,576], simcc_y [1,133,768] |
+| Equivalence          | max abs diff 0.0 / 0.0                                   |
+| Runtime contract     | Hailo outputs NHWC (12×9×133, 24×18×133) → transpose each to NCHW → feed tail by tensor name → SimCC decode (argmax/2) |
+
+* Reusable Procedure (any model with an unsupported head)
+1. Inspect I/O; fix dynamic dims; =onnxsim=.
+2. Op inventory → identify head ops (Reshape → MatMul, normalization by division, act×act MatMul).
+3. Boundary search *from all head entry nodes* (here: every Reshape), not just the first.
+4. Check the boundary: every producer should be a conv-side op (Conv/Relu/…); a MatMul or other
+   head op at the boundary means a missed branch → add its entry node and repeat.
+5. Parse with all boundary producers as =--end-node-names=; decline DFC's own recommendations.
+6. Extract with =onnx.utils.Extractor= (skip =extract_model='s strict checker), sanity-check node
+   counts (tail ≪ backbone).
+7. Equivalence test with ORT → must be 0.0 (or float-epsilon) before using the split.
+
+* Lessons
+- A successful DFC parse only proves the *chip side* is valid; completeness of the cut must be
+  checked on the host side (tail size, boundary producers, equivalence).
+- Node counts are a cheap early warning: a tail larger than the backbone means the cut missed a branch.
+- =onnx.utils.extract_model= failing the checker was a symptom of the incomplete cut, not of a
+  broken model (the source passes the checker).
+- Multi-scale heads (RTMW: strides 32 + 16) need one end node per scale feeding the head.
+
+* Artifacts
+| File                         | Size / nodes          | sha256 |
+|------------------------------+-----------------------+--------|
+| rtmw_l_384x288_static.onnx   | —                     |        |
+| rtmw_l_384x288_sim.onnx      | 218.7 MiB             |        |
+| rtmw_backbone.har            | 229,775,360 B         |        |
+| rtmw_backbone.onnx           | 403 nodes             |        |
+| rtmw_tail.onnx               | 52 nodes              |        |
+| parse_rtmw_backbone.log      | —                     |        |
+#+begin_src bash
+cd ~/capstone/models/rtmpose && sha256sum rtmw_l_384x288_static.onnx rtmw_l_384x288_sim.onnx rtmw_backbone.har rtmw_backbone.onnx rtmw_tail.onnx
+#+end_src
