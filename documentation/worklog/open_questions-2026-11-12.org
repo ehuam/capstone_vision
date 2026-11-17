@@ -7,3 +7,13 @@
 
 1. how are activation ranges seen in models compiled by hailo DFC
    
+
+* documents to read
+
+gemmlowp git repo
+1. doc/design.md
+2. doc/low-precision.md
+3. doc/quantization.md
+4. doc/packing.md
+5. doc/kernel.md
+6. doc/output.md
