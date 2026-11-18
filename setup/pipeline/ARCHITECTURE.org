@@ -1,0 +1,284 @@
+#+TITLE: Model Compiler Pipeline — Architecture & Code Structure
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-11-17 Tue>
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+Technical layout of =model-compiler-pipeline= v0.1.0: what each part does, how data moves,
+which rules the code relies on, and where to make changes. Operating instructions:
+[[file:RUNBOOK.org]].
+
+* Purpose and scope
+Run a declared matrix of Hailo DFC compile jobs (models × optimization level × compression)
+as one long, resumable sweep, on VM 102, AWS or HPC, and keep a reproducible, verifiable
+record of every attempt.
+
+Requirements this design answers:
+| Requirement                                  | How                                                        |
+|----------------------------------------------+------------------------------------------------------------|
+| One failed job must not cost the rest        | Best-effort queue; per-job outcome; 1 automatic retry      |
+| Host-specific paths never in experiment config | =.env= host profile; specs carry only relative paths      |
+| Host decides which permutations it may run   | =ALLOWED_*= filters at =generate=; reasons in =pruned.jsonl= |
+| Re-run failed jobs                           | Spec stored per job; =requeue=; every attempt kept          |
+| Capture runtime facts                        | Closure recorder → JSONL; toolchain snapshot; DFC facts    |
+| Works without the database                   | Bundles are the record; Postgres ingest is a later consumer |
+| DFC and orchestrator in different Pythons    | DFC runs in a child process inside =~/envs/hailo-dfc=      |
+| Detect CPU optimization downgrade            | =mo_flavor= / log check → =effective_opt_level=, =degraded= |
+
+Out of scope (v0.1.0): Postgres queue and ingest, edge benchmarking on VM 103, Slurm arrays.
+
+* System context
+#+begin_src dot :file figures/pipeline_context.pdf
+digraph ctx {
+  graph [rankdir=LR, fontname="Helvetica", fontsize=10, nodesep=0.35, ranksep=0.5];
+  node  [shape=box, style="rounded,filled", fillcolor="#F4F6F8", color="#4A5568",
+         fontname="Helvetica", fontsize=9, margin="0.12,0.06"];
+  edge  [color="#4A5568", fontname="Helvetica", fontsize=8, arrowsize=0.6];
+
+  yaml [label=<<B>sweep YAML</B><BR/>models + matrix>];
+  env  [label=<<B>.env</B><BR/>paths + ALLOWED_*>];
+  gen  [label=<<B>generate</B><BR/>matrix.py>];
+  plan [label=<<B>plan/</B><BR/>jobs.jsonl, pruned.jsonl>];
+  q    [label=<<B>queue/</B><BR/>pending → claimed → done…>];
+  orch [label=<<B>work</B> (orchestrator)<BR/>engine.py, any Python ≥3.10>];
+  dfc  [label=<<B>dfc_worker</B><BR/>~/envs/hailo-dfc, ClientRunner>];
+  bun  [label=<<B>bundles/</B><BR/>one dir per attempt>];
+  pg   [label=<<B>VM 104 Postgres</B><BR/>(future ingest)>, style="rounded,dashed"];
+
+  yaml -> gen; env -> gen; gen -> plan; plan -> q [label=" seed"];
+  q -> orch [label=" claim"]; orch -> dfc [label=" subprocess"];
+  dfc -> orch [label=" result.json"]; orch -> bun [label=" promote"];
+  orch -> q [label=" finish"]; bun -> pg [style=dashed, label=" ingest"];
+}
+#+end_src
+
+* Process and environment boundaries
+| Process        | Python env                 | Imports                         | Lifetime        | Writes (writer tag)               |
+|----------------+----------------------------+---------------------------------+-----------------+-----------------------------------|
+| Orchestrator   | =~/envs/pipeline= (or any) | stdlib + pyyaml                 | whole sweep     | =*.orch.jsonl=, attempt.json, sums |
+| DFC worker     | =~/envs/hailo-dfc= (3.10)  | stdlib + =pipeline.recorder=, =pipeline.backends.base= + =hailo_sdk_client= | one job | =*.dfc.jsonl=, HAR/HEF, result.json |
+
+Why one worker process per job (not in-process, not per step):
+- =CUDA_VISIBLE_DEVICES= must be set before TensorFlow imports; a fresh process guarantees it.
+- TensorFlow memory is released when the process exits; long sweeps do not accumulate it.
+- A DFC crash (OOM, segfault) fails one attempt; the orchestrator records rc + log tail and continues.
+- One =ClientRunner= stays in memory across PARSE → OPTIMIZE → COMPILE, so TF loads once per job.
+
+The worker finds the =pipeline= package through =PYTHONPATH= set by =hailo_dfc.run_worker=
+(=SRC_ROOT= = the directory containing =pipeline/=). It imports nothing that needs pyyaml.
+
+* Source tree
+#+begin_example
+model-compiler-pipeline/
+├── pyproject.toml              console script `pipeline` -> pipeline.cli:main
+├── .env.example                host profile template
+├── configs/
+│   ├── default_sweep.yaml      real sweep definition
+│   └── simulate_sweep.yaml     engine test with the fake backend
+├── docs/  RUNBOOK.org  ARCHITECTURE.org
+├── tests/
+│   ├── smoke_test.sh           end-to-end hailo_dfc backend vs stub
+│   └── stub/hailo_sdk_client/  fake ClientRunner (same methods / states)
+└── pipeline/
+    ├── __init__.py  __main__.py
+    ├── cli.py            argument parsing, command dispatch
+    ├── profile.py        .env -> HostProfile; permits()
+    ├── matrix.py         YAML -> specs -> plan files
+    ├── layout.py         RunLayout: all paths, escape check, promote
+    ├── queue_files.py    FileQueue: claim/lease/finish/requeue
+    ├── recorder.py       AsyncSink, make_recorder, hash_files, Heartbeat
+    ├── engine.py         attempt_context (SETUP/TEARDOWN), run_steps, work
+    ├── dfc_worker.py     runs in DFC env: PREFLIGHT…NOISE via ClientRunner
+    └── backends/
+        ├── __init__.py   BACKENDS registry
+        ├── base.py       StepResult, Step type, run_cmd
+        ├── hailo_dfc.py  FETCH + DFC (spawns dfc_worker), preflight, toolchain
+        └── simulate.py   fake steps for engine tests
+#+end_example
+
+* Module reference
+| Module               | Key symbols                                             | Responsibility                                              | Depends on                     |
+|----------------------+---------------------------------------------------------+-------------------------------------------------------------+--------------------------------|
+| =cli.py=             | =main()=                                                | Parse args; wire profile, layout, queue; call engine        | everything below               |
+| =profile.py=         | =read_dotenv=, =HostProfile=, =permits()=, =load_profile= | Host settings; shell env overrides file; permutation filter | stdlib                         |
+| =matrix.py=          | =expand()=, =generate()=, =canonical()=                 | Cartesian product; spec + =job_key=; plan files             | pyyaml, profile                |
+| =layout.py=          | =RunLayout=, =attempt_staging()=, =promote()=           | Every path; refuses =..= escapes; staging → bundle rename   | stdlib                         |
+| =queue_files.py=     | =FileQueue.seed/claim/heartbeat/finish/requeue/status=  | Job state on disk; atomic rename claims; mtime lease        | stdlib                         |
+| =recorder.py=        | =AsyncSink=, =make_recorder()=, =hash_files()=, =Heartbeat= | Off-critical-path writes, hashing, lease keep-alive     | stdlib                         |
+| =engine.py=          | =attempt_context()=, =run_steps()=, =work()=            | Per-attempt state machine; outcome; teardown barrier        | backends, layout, queue, recorder |
+| =backends/base.py=   | =StepResult=, =Step=, =run_cmd()=                       | Step contract                                               | stdlib                         |
+| =backends/hailo_dfc.py= | =fetch=, =run_worker=, =build_steps=, =preflight=, =toolchain= | Orchestrator side of DFC                         | base, profile, recorder        |
+| =dfc_worker.py=      | =DFCContext=, =model_script()=, =STEPS=, =main()=       | DFC Python API calls; facts; result.json                    | base, recorder, hailo_sdk_client |
+| =backends/simulate.py= | =build_steps=                                         | Deterministic fake outcomes                                 | base                           |
+
+* Data model
+** Job spec (one line of =jobs.jsonl=, also =job.json= in each bundle)
+| Field                 | Source                 | Notes                                                      |
+|-----------------------+------------------------+------------------------------------------------------------|
+| =experiment=          | YAML                   |                                                            |
+| =backend=, =hw_arch=  | YAML                   | model-level =backend= overrides default                    |
+| =model_name=, =source_url=, =expected_sha256=, =git_ref=, =input_shape= | YAML model |                      |
+| =calib_rel_path=      | YAML model             | relative to =ARTIFACT_ROOT=                                |
+| =start_nodes=, =cut_nodes=, =net_input_shapes= | YAML model | passed to =translate_onnx_model=                   |
+| =calibset_size=, =analyze_noise= | YAML model  | optional                                                   |
+| =opt_level=, =compression_level=, =compression_ratio= | matrix point | defaults 2 / 0 / 0.0                       |
+| =job_key=             | computed               | first 16 hex of sha256(canonical spec without key/id)      |
+| =job_id=              | computed               | =<model>_L<opt>_K<level>_C<ratio×100>= (human label only)  |
+
+Rule: no absolute host path in a spec, so =job_key= is identical on every site.
+
+** Queue record (=queue/<state>/<job_key>.json=)
+=spec=, =attempts= (claims so far), =history[]= (=attempt_id=, =outcome=, =worker=, =ended_at=),
+=lease_owner= (while claimed). The file's mtime is the lease clock.
+
+** Bundle (=bundles/<job_key>/<attempt_id>/=)
+| File                        | Writer | Rows / content                                                        |
+|-----------------------------+--------+-----------------------------------------------------------------------|
+| =experiment.json=           | orch   | name, config_yaml, config_sha256, pipeline_git_sha, generated_*       |
+| =job.json=                  | orch   | spec                                                                  |
+| =worker_input.json=         | orch   | attempt_id, calib_path, noise_data_path, expected_dfc_version         |
+| =attempt.json=              | orch   | attempt_id, job_key, attempt_no, host, site, started/ended_at, outcome, failed_step, error, requested/effective_opt_level, platform, toolchain, schema_version |
+| =step_events.<w>.jsonl=     | both   | attempt_id, writer, seq, step, status, t_offset_s, facts{}            |
+| =metrics.<w>.jsonl=         | both   | attempt_id, writer, name, value, unit, source                         |
+| =artifacts.orch.jsonl=      | orch   | attempt_id, path (bundle-relative), sha256, bytes, kind               |
+| =layer_snr.dfc.jsonl=       | dfc    | key (=…/layer_noise_analysis/…=), value                               |
+| =result.json=               | dfc    | outcome, failed_step, error, effective_opt_level, outputs[]           |
+| =SHA256SUMS=, =_COMPLETE=   | orch   | integrity; completion marker (last write)                             |
+
+These JSONL files map 1:1 to the planned Postgres tables (=attempts=, =step_events=, =metrics=,
+=artifacts=, =layer_snr=), keyed by =attempt_id= (UUID generated on the worker host).
+
+* State machines
+** Queue (per job)
+#+begin_example
+ seed ──► pending ──claim──► claimed ──finish──┬─► done       (outcome done)
+             ▲                  │              ├─► degraded   (outcome degraded, no auto-retry)
+             │   lease expired  │              ├─► pending    (failed, attempts < max_attempts=2)
+             └──────────────────┘              └─► abandoned  (failed, attempts = max)
+ requeue: done | degraded | failed | abandoned ──► pending  (attempts reset to 0)
+#+end_example
+
+** Attempt (orchestrator, =engine.attempt_context= + =run_steps=)
+#+begin_example
+SETUP ── preflight errors? ──yes──► (outcome failed, failed_step SETUP) ─┐
+  │ no                                                                   │
+FETCH ─► DFC ───────────────────────────────────────────────────────────┤
+  (any step: failed → stop; degraded → continue, flag)                   │
+                                                                         ▼
+TEARDOWN (always): toolchain.result → hash outputs → sink.close() → attempt.json
+                   → SHA256SUMS → _COMPLETE → promote → [re-raise if interrupted]
+#+end_example
+
+** DFC worker (=dfc_worker.main=)
+| Step       | API calls                                               | Pass condition                          | Fatal? |
+|------------+---------------------------------------------------------+-----------------------------------------+--------|
+| PREFLIGHT  | =import hailo_sdk_client=; =__version__=                | version = =EXPECTED_DFC_VERSION=        | yes    |
+| PARSE      | =ClientRunner(hw_arch)=, =translate_onnx_model=, =save_har= | =state= HAILO_MODEL                  | yes    |
+| OPTIMIZE   | =load_model_script=, =optimize(calib)=, =save_har=      | =state= QUANTIZED_MODEL; level check → degraded | yes |
+| COMPILE    | =compile()= → bytes                                     | =state= COMPILED_MODEL, HEF non-empty   | yes    |
+| PROFILE    | =profile()= → (summary, csv, latency, accuracy)         | any; errors become =warn=               | no     |
+| NOISE      | =analyze_noise=, =get_params_statistics=, =save_har=    | skipped unless configured; no SNR keys → =warn= | yes on exception |
+
+Step statuses: =ok=, =degraded= (continue, flag), =failed= (stop), =warn= / =skipped= (continue).
+
+** Effective optimization level
+1. =runner._sdk_backend.mo_flavor.optimization_level= if it is an =int= (private API; =source=mo_flavor=).
+2. Else: =hailo_sdk.client.log= matches =reduc… optimization level= → 0, otherwise requested (=source=log=).
+3. =effective ≠ requested= → OPTIMIZE =degraded= → attempt =degraded=.
+
+* Concurrency model
+| Work                          | Runs on                   | Ordering constraint                      |
+|-------------------------------+---------------------------+------------------------------------------|
+| Steps (FETCH, DFC…)           | main thread / child proc  | strictly sequential                      |
+| Event / metric writes         | =AsyncSink= thread (1 per writer) | FIFO; drained at =sink.close()=   |
+| Toolchain snapshot            | =ThreadPoolExecutor= (bg) | started at SETUP, joined at TEARDOWN     |
+| Artifact hashing              | thread pool (4)           | before =attempt.json=                    |
+| Lease heartbeat               | =Heartbeat= thread        | every =LEASE_SECONDS/4= while attempt runs |
+| Multiple workers              | separate processes        | coordinated only by atomic renames       |
+
+Barrier rule: nothing that decides an outcome or makes a bundle visible runs in the background.
+=_COMPLETE= is written only after every background write has been drained.
+
+* Invariants
+1. A claim is an =os.rename= from =pending/= to =claimed/=; exactly one worker succeeds.
+2. A directory under =bundles/= always contains =_COMPLETE= and valid =SHA256SUMS=; partial work
+   exists only under =.staging/=.
+3. Attempt directories are named by UUID; nothing is ever overwritten.
+4. Every path is built by =RunLayout=; =_inside()= rejects anything resolving outside its base.
+5. The spec contains no host paths; host paths appear only in =worker_input.json=.
+6. Each writer process appends only to its own =<table>.<writer>.jsonl= files.
+7. =opt.alls= always sets =optimization_level= and =compression_level= explicitly.
+8. =DFC_CUDA_VISIBLE_DEVICES= is in the worker's environment before =hailo_sdk_client= is imported.
+9. An interrupt marks the attempt =failed= (=interrupted=), still runs TEARDOWN, and leaves the
+   job in =claimed/= for lease recovery.
+
+Atomicity caveat: =promote()= and queue renames are atomic only within one filesystem. Keep
+=ARTIFACT_ROOT= on a single ZFS dataset or local disk.
+
+* Extension points
+** Add a backend (e.g. =onnxruntime=, OpenVINO)
+1. New module =pipeline/backends/<name>.py= with:
+   - =preflight(profile) -> list[str]=
+   - =build_steps(spec, profile, metric, attempt_id) -> list[(name, Step)]=
+   - =toolchain(profile) -> dict=
+2. Register it in =backends/__init__.py= =BACKENDS=.
+3. Set =backend: <name>= in YAML (per model or =default_backend=); add to =ALLOWED_BACKENDS=.
+No change to engine, queue, matrix or CLI.
+
+** Add a DFC step
+Write =def my_step(ctx: DFCContext) -> StepResult= in =dfc_worker.py=; insert it into =STEPS=.
+Register files with =ctx.out(name)= so they are hashed and listed in =artifacts=.
+
+** Add a metric
+=ctx.metric(name, value, unit, source)= in the worker, or the =metric= argument bound into an
+orchestrator step. Long format: no schema change needed.
+
+** Add a sweep axis
+Add the list under =matrix:=. If a step must use it, read it from =spec= (add it to the spec dict
+in =matrix.expand=, with a default). Add an =ALLOWED_*= filter in =profile.py= if hosts must restrict it.
+Changing the spec changes =job_key= values: use a new experiment name.
+
+** Add a job source (=PostgresQueue=, Slurm)
+Implement the =FileQueue= surface used by =engine.work=:
+| Method                              | Contract                                         |
+|-------------------------------------+--------------------------------------------------|
+| =claim() -> (handle, rec) or None=  | atomic; =rec= has =spec=, =attempts=             |
+| =heartbeat(handle)=                 | extend lease                                     |
+| =finish(handle, rec, outcome, attempt_id) -> state= | retry policy lives here         |
+Then choose it in =cli.py= (e.g. a =JOB_SOURCE= variable). Postgres version: =SELECT … FOR UPDATE
+SKIP LOCKED= + =lease_expires=; Slurm version: line =$SLURM_ARRAY_TASK_ID= of =jobs.jsonl=, no claim.
+
+* Design decisions
+| Decision                                   | Alternatives considered                 | Reason                                                    |
+|--------------------------------------------+-----------------------------------------+-----------------------------------------------------------|
+| Hand-rolled engine (partial + closures)    | Snakemake, DVC, Prefect, Hydra          | Small, transparent, no DSL; easy to describe in the thesis |
+| File queue first                           | Postgres queue first                    | Must run on AWS/HPC without VM 104                        |
+| JSONL bundles                              | CSV for COPY, Parquet, SQLite           | Readable, appendable, maps to tables and jsonb            |
+| DFC Python API in a per-job subprocess     | CLI per step; API in-process            | State checks + richer facts; isolation; one TF load per job |
+| =partial= for static config, closures for runtime facts | classes everywhere          | Uniform =step(job_dir)= signature; recorder owns its counters |
+| =degraded= not retried                     | retry everything                        | CPU downgrade is deterministic                            |
+| =max_attempts=2=                           | unlimited                               | Unsupported ops fail the same way every time              |
+
+* Known limitations and roadmap
+- [ ] =pipeline ingest=: bundles → VM 104 (=ON CONFLICT DO NOTHING=, UUID keys, =writer= column, =layer_snr= table).
+- [ ] =PostgresQueue= job source; Slurm array source.
+- [ ] Retry backoff / no-retry list for deterministic errors.
+- [ ] =optimize(checkpoint=…, memento=…)= to resume multi-hour CPU optimizations.
+- [ ] Named profiler metrics once real =profile()= keys are known.
+- [ ] Verify =auto_4bit_weights_ratio= (=compression_ratio > 0=) against DFC 3.34 docs.
+- [ ] VM 103 benchmark job type (HailoRT FPS / latency / power) sharing the bundle format.
+- [ ] =seed= compares =config_sha256= only; it does not detect =.env= changes between sites.
+
+* Testing
+| Test                         | Command                                         | Covers                                            |
+|------------------------------+-------------------------------------------------+---------------------------------------------------|
+| Smoke (hailo_dfc vs stub)    | =bash tests/smoke_test.sh=                      | worker spawn, API sequence, state checks, degrade, parse failure + retry, bundles |
+| Engine (simulate backend)    | =pipeline generate/seed/work= with =configs/simulate_sweep.yaml= | pruning, queue, outcomes                 |
+| Crash                        | point =DFC_BIN= at a script that exits 139      | missing =result.json= path, log tail              |
+| Interrupt                    | Ctrl-C during =work=                            | attempt =failed/interrupted=, job left claimed    |
+
+The stub mimics method names, arguments and state transitions only; it does not validate
+DFC behaviour. Real-DFC checks are listed in [[file:RUNBOOK.org][RUNBOOK.org]] "Before the first real sweep".
+
+* Change Log
+- 2026-11-17: v0.1.0 — file queue, DFC Python API worker, bundles, interrupt handling.
