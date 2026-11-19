@@ -9,20 +9,19 @@ import argparse
 import json
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import ClassVar, Optional
+from typing import ClassVar
 
 # get global logger
 from logging_config import get_logger
 logger = get_logger(module_name=__name__)
 
 # import data models
-from pipekit.models.contract import Status
 
 # import workflow objects
 from .executor import Executor
 from .ledger import Ledger
 from .scheduler import Scheduler
-from .settings import load_settings
+from pipekit.models.settings import load_settings
 
 
 class Command(ABC):
@@ -61,7 +60,32 @@ class PlanCommand(Command):
         logger.info(f"[PLAN] {added=} already_present={skipped} -> {args.ledger}")
         return 0 
     
-
+class RunCommand(Command):
+    name = "run"
+    help = "claim and execute a single contract from the ledger"
+    
+    def add_arguments(self, parser):
+        super().add_arguments(parser)
+        
+        parser.add_argument("--work-root", type=Path, required=True)
+        parser.add_argument("--limit", type=int)
+        parser.add_argument("--env", type=Path, default=Path(".env"))
+        
+    def run(self, args):
+        executor = Executor(
+            Ledger(args.ledger),
+            args.work_root,
+            load_settings(args.env)
+        )
+        logger.info(
+            json.dumps(
+                executor.run_all(args.limit),
+                indent=2
+            )
+        )
+        return 0
+        
+        
             
     
     
