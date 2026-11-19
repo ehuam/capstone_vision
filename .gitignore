@@ -257,3 +257,6 @@ auto/
 \#*\#
 .#*
 .DS_Store
+
+# --- IDE   
+*.idea/
