@@ -9,19 +9,20 @@ import argparse
 import json
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import ClassVar
+from typing import ClassVar, Optional
 
 # get global logger
 from logging_config import get_logger
 logger = get_logger(module_name=__name__)
 
 # import data models
+from pipekit.models.contract import Status
 
 # import workflow objects
 from .executor import Executor
 from .ledger import Ledger
 from .scheduler import Scheduler
-from pipekit.models.settings import load_settings
+from .settings import load_settings
 
 
 class Command(ABC):
@@ -86,6 +87,43 @@ class RunCommand(Command):
         return 0
         
         
-            
+class StatusCommand(Command):
+    name = "status"
+    help = "count contracts per status"
+    
+    def run(self, args):
+        print(json.dumps(Ledger(args.ledger).summary(), indent=2))
+        return 0
+    
+class ResetCommand(Command):
+    name = "reset"
+    help = "send failed (or other) contracts back to pending"
+    
+    def add_arguments(self, parser):
+        super().add_arguments(parser)
+        parser.add_argument(
+            "--status", 
+            action="append",
+            choices=[s.value for s in Status],
+            default=None,
+            help="repeatable; default: failed"
+        )
+        
+    def run(self, args):
+        statuses = [Status(s) for s in (args.status or ["FAILED"])]
+        print(f"[RESET] {Ledger(args.ledger).reset(statuses)} contracts -> pending")
+        return 0
+    
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = argparse.ArgumentParser(prog="pipekit")
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name, cls in sorted(Command.registry.items()):
+        cmd = cls()
+        p = sub.add_parser(name, help=cls.help)
+        cmd.add_arguments(p)
+        p.set_defaults(_command = cmd)
+    args = parser.parse_args(argv)
+    return args._command.run(args)
     
     
