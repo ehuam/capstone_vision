@@ -5,7 +5,17 @@ Importing a workflow registers stages and cli commands.
 
 from typing import Optional
 
-def main(argv: Optional[list[str]] = None) -> int:
+# instantiate a logger that is passed on    
+import logging
+from pipekit.core.logging_config import configure_logging
+
+def main(
+        argv: Optional[list[str]] = None,
+        logger: logging.Logger | None = None,
+) -> int:
+    configure_logging()
+    if logger is None:
+        logger = logging.getLogger(__name__)
+        
     from pipekit.core.cli import main as cli_main
-    
-    return cli_main(argv)
+    return cli_main(argv, logger=logger)
