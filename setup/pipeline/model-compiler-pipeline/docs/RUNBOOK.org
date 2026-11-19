@@ -1,0 +1,285 @@
+#+TITLE: Model Compiler Pipeline — Runbook
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-11-17 Tue>
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+How to install, configure and operate =model-compiler-pipeline= on VM 102 (=capstone-ws=),
+an AWS instance or an HPC node. Design and code structure: [[file:ARCHITECTURE.org]].
+DFC versions and environments: =proxmox_setup.org=, =hailo_dfc_workstation_bringup.org= (project docs).
+
+Times are UTC.
+
+* Overview
+The pipeline turns one YAML sweep definition into a set of DFC compile jobs, runs them,
+and writes one self-contained *bundle* per attempt.
+
+| Stage    | Command    | Input                       | Output                                        |
+|----------+------------+-----------------------------+-----------------------------------------------|
+| Plan     | =generate= | sweep YAML + =.env=         | =plan/jobs.jsonl=, =plan/pruned.jsonl=         |
+| Queue    | =seed=     | =plan/=                     | =queue/pending/<job_key>.json=                 |
+| Run      | =work=     | queue                       | =bundles/<job_key>/<attempt_id>/=              |
+| Inspect  | =status=   | queue                       | counts per state                              |
+| Re-run   | =requeue=  | job keys or a state         | jobs moved back to =pending/=                  |
+
+Semantics: long sweeps, best effort. A failed job is retried once and then marked
+=abandoned=; it never stops the rest of the sweep.
+
+* Prerequisites
+| Item                     | Where           | Check                                                      |
+|--------------------------+-----------------+------------------------------------------------------------|
+| Python 3.10+ and =uv=    | host            | =python3 --version=; =uv --version=                        |
+| DFC env =~/envs/hailo-dfc= | host          | =~/envs/hailo-dfc/bin/python -c "import hailo_sdk_client as h; print(h.__version__)"= |
+| =ARTIFACT_ROOT= writable | host            | =df -h /data=                                              |
+| Pinned ONNX models       | =MODEL_CACHE=   | =ls /data/models/*.onnx=                                   |
+| Calibration sets (.npy)  | =ARTIFACT_ROOT/calib= | =ls /data/calib/=                                    |
+
+The orchestrator itself needs only =pyyaml=. It does *not* import =hailo_sdk_client=;
+the DFC runs in a child process inside =~/envs/hailo-dfc=.
+
+* Install
+** 1. Copy the code to the host
+From the Mac:
+#+begin_src bash
+rsync -av --exclude '__pycache__' model-compiler-pipeline/ ws:~/src/model-compiler-pipeline/
+#+end_src
+
+** 2. Orchestrator environment
+A small env of its own keeps the orchestrator independent of the DFC and torch pins.
+#+begin_src bash
+cd ~/src/model-compiler-pipeline
+uv venv ~/envs/pipeline --python 3.11
+uv pip install --python ~/envs/pipeline/bin/python -e .
+~/envs/pipeline/bin/pipeline --help
+#+end_src
+VM 102 has no egress by default: toggle =CAPSTONE_EGRESS= ON for the install, then OFF.
+
+Alternative (no extra env): run it from the DFC env if it already has =pyyaml=:
+#+begin_src bash
+~/envs/hailo-dfc/bin/python -c "import yaml" && echo "pyyaml present"
+cd ~/src/model-compiler-pipeline && ~/envs/hailo-dfc/bin/python -m pipeline --help
+#+end_src
+
+** 3. Smoke test (no DFC needed)
+Runs the real =hailo_dfc= backend against a stub =ClientRunner=:
+#+begin_src bash
+cd ~/src/model-compiler-pipeline
+bash tests/smoke_test.sh
+#+end_src
+Expect the last line: =SMOKE TEST PASSED= (2 done, 1 degraded, 3 abandoned).
+
+* Configure
+** .env (host profile)
+#+begin_src bash
+cd ~/src/model-compiler-pipeline
+cp .env.example .env
+#+end_src
+
+| Variable                     | VM 102 (lab)            | AWS (Ada GPU)                 | Meaning                                  |
+|------------------------------+-------------------------+-------------------------------+------------------------------------------|
+| =SITE=                       | =lab=                   | =aws=                         | Recorded in every attempt                |
+| =ARTIFACT_ROOT=              | =/data=                 | =/data=                       | Root of every path the pipeline writes   |
+| =MODEL_CACHE=                | =/data/models=          | =/data/models=                | =<model_name>.onnx= files                |
+| =ALLOW_DOWNLOAD=             | =0=                     | =1=                           | Fetch =source_url= if not cached         |
+| =DFC_BIN=                    | =~/envs/hailo-dfc/bin=  | same                          | DFC env =bin/=                           |
+| =DFC_CUDA_VISIBLE_DEVICES=   | =-1=                    | =0=                           | Set before TensorFlow is imported        |
+| =EXPECTED_DFC_VERSION=       | =3.34.0=                | =3.34.0=                      | PREFLIGHT fails on mismatch              |
+| =WORKER_TIMEOUT_S=           | empty                   | e.g. =21600=                  | Per-job wall clock limit                 |
+| =ALLOWED_OPT_LEVELS=         | =0,1,2,3,4=             | =0,1,2,3,4=                   | Others are pruned at =generate=          |
+| =ALLOWED_COMPRESSION_LEVELS= | =*=                     | =*=                           |                                          |
+| =ALLOWED_COMPRESSION=        | =*=                     | =*=                           | =compression_ratio= values               |
+| =ALLOWED_MODELS=             | =*=                     | =*=                           |                                          |
+| =LEASE_SECONDS=              | =1800=                  | =1800=                        | Claim reclaimed after this without heartbeat |
+
+Shell variables override =.env= (e.g. =ALLOWED_OPT_LEVELS=0 pipeline generate ...=).
+
+** Sweep YAML
+Start from =configs/default_sweep.yaml=. Rules:
+- Change =experiment.name= whenever the file changes. =seed= refuses a different YAML
+  under an existing name.
+- Paths are relative to =ARTIFACT_ROOT= (=calib_rel_path=, =analyze_noise.data_rel_path=).
+- Always list =compression_level= in the matrix (DFC default is 1, not 0).
+- =calibset_size=: DFC uses 64 images unless set.
+- =analyze_noise=: optional, slow on CPU; use 64–200 images that are *not* the calibration set.
+
+| Model field        | Required | Notes                                                    |
+|--------------------+----------+----------------------------------------------------------|
+| =name=             | yes      | Also the cache filename =<name>.onnx=                     |
+| =source_url=       | yes      | Used only when =ALLOW_DOWNLOAD=1=                        |
+| =expected_sha256=  | yes      | =REPLACE...= placeholder marks every job =degraded=      |
+| =calib_rel_path=   | yes      | .npy under =ARTIFACT_ROOT=                               |
+| =cut_nodes=        | no       | ONNX end nodes (=end_node_names=)                         |
+| =start_nodes=      | no       | ONNX start nodes                                         |
+| =net_input_shapes= | no       | Only for dynamic-shape ONNX                              |
+| =calibset_size=    | no       | =model_optimization_config(calibration, calibset_size=N)= |
+| =analyze_noise=    | no       | ={data_rel_path, data_count, batch_size}=                |
+| =backend=          | no       | Overrides =experiment.default_backend=                   |
+
+** Pin model hashes
+#+begin_src bash
+sha256sum /data/models/*.onnx
+#+end_src
+Paste each hash into =expected_sha256=, then change =experiment.name= (the spec changed).
+
+* Run a sweep
+** 1. Generate the plan
+#+begin_src bash
+cd ~/src/model-compiler-pipeline
+pipeline generate --config configs/default_sweep.yaml
+#+end_src
+Output: JSON summary (=total=, =kept=, =pruned=, =plan_dir=). Review:
+#+begin_src bash
+P=/data/experiments/pose_and_det_opt_sweep/plan
+wc -l $P/jobs.jsonl $P/pruned.jsonl
+python3 -c "import json,sys;[print(json.loads(l)['job_id'],json.loads(l)['pruned_reason']) for l in open('$P/pruned.jsonl')]"
+#+end_src
+
+** 2. Seed the queue
+#+begin_src bash
+pipeline seed --plan /data/experiments/pose_and_det_opt_sweep/plan
+#+end_src
+Idempotent: re-running adds only job keys not already present in any queue state.
+
+** 3. First run: one job
+#+begin_src bash
+pipeline work --experiment pose_and_det_opt_sweep --max-jobs 1
+#+end_src
+Check the bundle before starting the full sweep (see [[*Read results]]).
+
+** 4. Full sweep (detached)
+#+begin_src bash
+tmux new -s sweep
+pipeline work --experiment pose_and_det_opt_sweep 2>&1 | tee -a ~/sweep-$(date -u +%Y%m%dT%H%M).log
+# detach: Ctrl-b d    reattach: tmux attach -t sweep
+#+end_src
+
+Several workers on one host (each claims different jobs):
+#+begin_src bash
+for i in 1 2; do
+  tmux new -d -s sweep$i "pipeline work --experiment pose_and_det_opt_sweep 2>&1 | tee -a ~/sweep$i.log"
+done
+#+end_src
+DFC optimize is CPU- and RAM-heavy (16 GB minimum per DFC). On VM 102 (16 vCPU / 48 GB)
+start with one worker.
+
+** 5. Monitor
+#+begin_src bash
+pipeline status --experiment pose_and_det_opt_sweep
+E=/data/experiments/pose_and_det_opt_sweep
+ls $E/queue/claimed/                                   # jobs in progress
+tail -f $E/.staging/*/*/worker.log                     # live DFC output
+tail -f $E/.staging/*/*/step_events.dfc.jsonl          # step transitions
+#+end_src
+
+** 6. Stop safely
+Ctrl-C in the worker. The current attempt's TEARDOWN still runs, and the job stays in
+=claimed/= until its lease expires, then returns to =pending/= on the next =work=.
+To requeue immediately instead of waiting:
+#+begin_src bash
+E=/data/experiments/pose_and_det_opt_sweep
+mv $E/queue/claimed/*.json $E/queue/pending/            # only when NO worker is running
+#+end_src
+
+* Read results
+** Bundle layout
+#+begin_example
+/data/experiments/<experiment>/bundles/<job_key>/<attempt_id>/
+├── experiment.json            resolved YAML + hashes + pipeline git SHA
+├── job.json                   full job spec (host-independent)
+├── worker_input.json          host paths the DFC worker was given
+├── attempt.json               outcome, failed_step, error, levels, toolchain, timestamps
+├── step_events.orch.jsonl     SETUP / FETCH / DFC / TEARDOWN
+├── step_events.dfc.jsonl      PREFLIGHT / PARSE / OPTIMIZE / COMPILE / PROFILE / NOISE
+├── metrics.{orch,dfc}.jsonl   name, value, unit, source
+├── artifacts.orch.jsonl       path, sha256, bytes, kind
+├── layer_snr.dfc.jsonl        only if analyze_noise ran
+├── opt.alls                   model script actually used
+├── <net>.har  <net>_optimized.har  <net>.hef  [<net>_noise.har]
+├── profile_summary.json  profile_layers.csv
+├── worker.log  hailo_sdk.client.log  result.json
+├── SHA256SUMS
+└── _COMPLETE                  written last; absent = incomplete
+#+end_example
+
+** Quick queries
+#+begin_src bash
+E=/data/experiments/pose_and_det_opt_sweep
+# one line per attempt: job, outcome, requested -> effective level, failed step
+for a in $E/bundles/*/*/attempt.json; do
+  python3 -c "import json,sys;a=json.load(open(sys.argv[1]));j=json.load(open(sys.argv[1].replace('attempt.json','job.json')));print(j['job_id'],a['outcome'],a['requested_opt_level'],'->',a['effective_opt_level'],a['failed_step'] or '')" "$a"
+done | sort
+
+# verify integrity of every bundle
+for b in $E/bundles/*/*/; do (cd "$b" && sha256sum -c --quiet SHA256SUMS) || echo "BAD $b"; done
+
+# HEF sizes
+grep -h '"hef_bytes"' $E/bundles/*/*/metrics.dfc.jsonl
+#+end_src
+
+** Outcomes
+| Outcome     | Meaning                                                         | Queue state after          |
+|-------------+-----------------------------------------------------------------+----------------------------|
+| =done=      | All steps ok                                                    | =done/=                    |
+| =degraded=  | Completed but flagged: effective level < requested, or hash not pinned | =degraded/= (no auto retry) |
+| =failed=    | A step failed; =failed_step= says which                         | =pending/= (retry) or =abandoned/= |
+
+* Re-run jobs
+#+begin_src bash
+E=pose_and_det_opt_sweep
+pipeline requeue --experiment $E --state abandoned          # all abandoned jobs
+pipeline requeue --experiment $E --job-key 254aa42b76fbcf3e # one job
+pipeline work    --experiment $E
+#+end_src
+Every attempt keeps its own bundle; earlier attempts are never overwritten.
+
+To add models or matrix values: edit YAML, *change =experiment.name=*, =generate=, =seed=, =work=.
+
+* Run off-site (AWS / HPC) and bring results to VM 102
+** On the remote host
+#+begin_src bash
+# .env: SITE=aws, ALLOW_DOWNLOAD=1, DFC_CUDA_VISIBLE_DEVICES=0 (Ada is supported by DFC's CUDA 12.5.1)
+pipeline generate --config configs/default_sweep.yaml
+pipeline seed --plan /data/experiments/pose_and_det_opt_sweep/plan
+pipeline work --experiment pose_and_det_opt_sweep
+#+end_src
+
+** Pull to VM 102 (manual)
+Copy only =plan/= and =bundles/=; the queue is site-specific. Bundle directories are named by
+attempt UUID, so merging never overwrites.
+#+begin_src bash
+E=pose_and_det_opt_sweep
+rsync -av aws:/data/experiments/$E/plan/    /data/experiments/$E/plan-aws/
+rsync -av aws:/data/experiments/$E/bundles/ /data/experiments/$E/bundles/
+#+end_src
+Only finished bundles exist under =bundles/= (in-progress work stays in =.staging/=), so a
+mid-sweep sync is safe. If VM 102 has no route to the remote host, hop through the Mac.
+
+* Troubleshooting
+| Symptom                                         | Cause                                         | Fix                                                        |
+|-------------------------------------------------+-----------------------------------------------+------------------------------------------------------------|
+| SETUP failed: =DFC python not found=            | =DFC_BIN= wrong                               | =ls $DFC_BIN/python=                                       |
+| PREFLIGHT failed: =DFC x != expected y=         | DFC upgraded or wrong env                     | Fix env or =EXPECTED_DFC_VERSION=                          |
+| FETCH failed: =not in cache and ALLOW_DOWNLOAD=0= | ONNX missing from =MODEL_CACHE=             | Copy file as =<name>.onnx=                                 |
+| FETCH failed: =sha256 mismatch=                 | Wrong file or wrong pin                       | =sha256sum=, fix YAML, new experiment name                 |
+| DFC failed: =calibration set missing=           | =calib_rel_path= wrong                        | Path is relative to =ARTIFACT_ROOT=                        |
+| =worker exited without result (rc=...)=         | DFC crashed (OOM, segfault) or timeout        | =log_tail= in =step_events.orch.jsonl=; =worker.log=; =dmesg= |
+| =CUDA_ERROR_INVALID_PTX= in =worker.log=        | GPU visible on VM 102                         | =DFC_CUDA_VISIBLE_DEVICES=-1=                              |
+| Every job =degraded= with =effective 0=         | DFC reduced optimization level (CPU only)     | Expected on VM 102 for levels > 0; run those on GPU host   |
+| Every job =degraded=, FETCH warning             | =expected_sha256= still a placeholder         | Pin hashes                                                 |
+| =seed=: =experiment.json differs=               | YAML changed under the same name              | New =experiment.name=                                      |
+| Job stuck in =claimed/=                         | Worker killed                                 | Wait =LEASE_SECONDS= or move file to =pending/= (no worker running) |
+| =.staging/= has leftover dirs                   | Worker killed mid-attempt                     | Safe to delete when no worker is running                   |
+
+* Before the first real sweep
+- [ ] Smoke test passes on VM 102.
+- [ ] One level-0 job completes: =runner_state= COMPILED_MODEL, =.hef= present.
+- [ ] One level-2 job: =done= (DFC honoured level 2 on CPU) or =degraded= (it did not) — this
+      is the bring-up doc's Next Step 1.
+- [ ] Check =mo_flavor= in OPTIMIZE facts: if it is not an object with =optimization_level=,
+      the effective level comes from the log (metric =source=log=).
+- [ ] Verify =auto_4bit_weights_ratio= against the DFC user guide before using =compression_ratio > 0=.
+- [ ] Look at =profile_summary.json= and pick the profiler fields worth naming as metrics.
+- [ ] Hashes pinned; experiment renamed after pinning.
+
+* Change Log
+- 2026-11-17: First version: file queue, DFC Python API worker, bundles, smoke test.

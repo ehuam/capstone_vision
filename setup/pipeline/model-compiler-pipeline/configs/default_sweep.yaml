@@ -1,0 +1,35 @@
+# Declarative sweep: every model x every combination of the matrix axes.
+# Host paths never appear here (calib/noise paths are relative to ARTIFACT_ROOT),
+# so the same file produces the same job_keys on VM 102, AWS and HPC.
+
+experiment:
+  name: "pose_and_det_opt_sweep"   # change the name whenever you change this file
+  default_backend: "hailo_dfc"     # hailo_dfc | simulate
+  hw_arch: "hailo8"
+
+matrix:
+  opt_level: [0, 1, 2, 3, 4]       # DFC default would be 2
+  compression_level: [0]           # always explicit; DFC default would be 1
+  compression_ratio: [0.0]         # >0 emits auto_4bit_weights_ratio (UNVERIFIED)
+
+models:
+  - name: "yolov8s_pose"
+    source_url: "https://github.com/ultralytics/assets/releases/download/v8.2.0/yolov8s-pose.onnx"
+    expected_sha256: "REPLACE_WITH_PINNED_SHA256"
+    git_ref: "v8.2.0"
+    input_shape: [1, 3, 640, 640]
+    calib_rel_path: "calib/calib_coco_640.npy"
+    calibset_size: 1024            # optional; DFC default is 64
+    # analyze_noise:               # optional per-layer SNR (slow on CPU)
+    #   data_rel_path: "noise/coco_640_64.npy"   # NOT the calibration set
+    #   data_count: 64
+    #   batch_size: 2
+    cut_nodes: []
+
+  - name: "rtmpose_m_halpe26"
+    source_url: "https://github.com/open-mmlab/mmpose/releases/download/v1.3.1/rtmpose_m_halpe26_256x192.onnx"
+    expected_sha256: "REPLACE_WITH_PINNED_SHA256"
+    git_ref: "v1.3.1"
+    input_shape: [1, 3, 256, 192]
+    calib_rel_path: "calib/calib_h26_256x192.npy"
+    cut_nodes: ["Conv_205"]        # end node: decouple SimCC head before parsing
