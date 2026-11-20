@@ -96,7 +96,7 @@ def name_unnamed_nodes(src: Path, dst: Path) -> tuple[Path, int]:
 
 class PrepareModel(Stage):
     """
-    first stage in teh split workflow; take original onnx model and produce a
+    first stage in the split workflow; take original onnx model and produce a
     validated normalized model for next stages.
     """
     name = "split_prepare"
@@ -151,7 +151,7 @@ class PrepareModel(Stage):
     
 class DfcParseOracle:
     """
-    Ask the DFC parser whether's a cut's chip side is acceptable; keeps each try's HAR + log.
+    Ask the DFC parser whether a cut's chip side is acceptable; keeps each try's HAR + log.
     """
     def __init__(self, ctx: StageContext, model: PreparedModel):
         self.ctx, self.model = ctx, model
@@ -270,6 +270,10 @@ class VerifyEquivalence(Stage):
     
     
 class RecordSplit(Stage):
+    """
+    copies backbone.onnx, tail.onnx, backbone.har, then atomically writes split.json last.
+    a dir with out split.json is incomplete (crash mid-copy) and must not be used.
+    """
     name = "split_record"
     telemetry_type = RecordTelemetry
     
@@ -277,10 +281,15 @@ class RecordSplit(Stage):
         record = build_split_record(ctx, data)
         dest = ctx.settings.artifact_root / "splits" / record.model_name / record.record_key
         dest.mkdir(parents=True, exist_ok=True)
+        record_path = dest / "split.json"
+        record_path.unlink(missing_ok=True) # re-run: mark incomplete before overwriting files
         ex = data.extracted
         for fact, name in [(ex.backbone, "backbone.onnx"), (ex.tail, "tail.onnx"),
                            (ex.decision.har, "backbone.har")
                            ]:
             shutil.copy2(fact.path, dest / name)
-        (dest / "split.json").write_text(json.dumps(record.to_dict(), indent=2))
+        tmp = dest / "split.json.tmp"
+        tmp.write_text(json.dumps(record.to_dict(), indent=2))
+        os.replace(tmp, record_path) # atomic:
+        self.telemetry.record_path = str(record_path)
         return record
