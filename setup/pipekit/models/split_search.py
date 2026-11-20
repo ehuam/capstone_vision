@@ -4,6 +4,7 @@ the rule, candidate cuts and the logged search steps.
 
 Host ops are specific to Hailo-8 architecture. 
 """
+from __future__ import annotations
 from dataclasses import dataclass, field, fields
 from typing import Any
 

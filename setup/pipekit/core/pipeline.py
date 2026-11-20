@@ -2,6 +2,7 @@
 Pipeline = ordered, type-checked chain of stages.
 Output of stage N is input to stage N+1.
 """
+from __future__ import annotations
 import json
 from dataclasses import asdict
 from typing import Any, Sequence

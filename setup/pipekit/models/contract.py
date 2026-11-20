@@ -1,7 +1,7 @@
 """
 Contract Family: the unit of work and its ledger entry.
 """
-
+from __future__ import annotations
 import hashlib
 import json
 import os
