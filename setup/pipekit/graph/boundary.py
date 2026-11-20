@@ -47,11 +47,12 @@ def compute_cut(graph: GraphView, seeds: tuple[str, ...]) -> Cut:
                 continue
             if p.name not in host and p.op_type != "Constant":
                 tensors.setdefault(t, CutTensor(t, p.name, p.op_type))
+    cut_tensors = tuple(tensors.values())
     return Cut(
-        seeds,
-        frozenset(host),
-        tuple(tensors.values())
-    )
+        end_nodes=tuple(dict.fromkeys(t.producer_node for t in cut_tensors)),
+        tensors = cut_tensors,
+        host_nodes = tuple(n.name for n in graph.nodes if n.name in host), # graph order -> stable output
+        )
 
 def initial_seeds(graph: GraphView, rule: SplitRule) -> tuple[str, ...]:
     by_op = [n.name for n in graph.nodes if n.op_type in rule.host_only_ops]
