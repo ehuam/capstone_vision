@@ -143,6 +143,7 @@ class PrepareModel(Stage):
                 raise RuntimeError("onnxsim failed (see onnxsim.log)")
             current = nxt
         current, renamed = name_unnamed_nodes(current, ctx.work_dir / "prepared_named.onnx")
+        self.telemetry.renamed_nodes = renamed
         prepared = file_fact(current)
         self.telemetry.prepared_sha256 = prepared.sha256
         self.telemetry.seconds = round(time.monotonic() - t0, 2)
