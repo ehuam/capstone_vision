@@ -24,7 +24,8 @@ class Ledger:
     @contextmanager
     def _locked(self) -> Iterator[dict[str, ContractRecord]]:
         """
-        Yields the records; whatever is in the dictionary on exist is written back.
+        Yields the records; whatever is in the dictionary on exit is written back.
+        An exception inside the block skips the write.
         """
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.lock_path.open("w") as lock:
@@ -32,10 +33,10 @@ class Ledger:
             records = self._read()
             yield records
             tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(
-                {k: r.to_dict() for k, r in records.items()},
-                indent=2
-            ))
+            with tmp.open("w") as f:
+                json.dump({k: r.to_dict() for k,r in records.items()}, f, indent=2) # send buffered data to the OS
+                f.flush() # flush the OS buffer to storage
+                os.fsync(f.fileno()) # data on disk before the rename makes it visible
             os.replace(tmp, self.path)
             
     def _read(self) -> dict[str, ContractRecord]:
