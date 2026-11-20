@@ -23,16 +23,16 @@ models:
     source_file: yolov8n-pose.onnx
     expected_sha256: "5ba112e3061c72b5eac1bd33dc6eb270e51d088341c2e8cfb8cb3c020a0f5804"
     rule:
-      seed_nodes: ["/model.22/Sub", "/model.22/Mul_2"]
+      seed_nodes: ["/model.22/Reshape", "/model.22/Reshape_1", "/model.22/Reshape_2", "/model.22/Reshape_3", "/model.22/Reshape_4", "/model.22/Reshape_5", "/model.22/Reshape_6", "/model.22/Reshape_7", "/model.22/Reshape_8"]
 
   - model_name: yolov8s_pose_640
     source_file: yolov8s-pose.onnx
     expected_sha256: "40b752c64a5468b455993d4bc0ba47e7978be3642ab594e320a7aa483f171989"
     rule:
-      seed_nodes: ["/model.22/Sub", "/model.22/Mul_2"]
+      seed_nodes: ["/model.22/Reshape", "/model.22/Reshape_1", "/model.22/Reshape_2", "/model.22/Reshape_3", "/model.22/Reshape_4", "/model.22/Reshape_5", "/model.22/Reshape_6", "/model.22/Reshape_7", "/model.22/Reshape_8"]
 
   - model_name: yolov8m_pose_640
     source_file: yolov8m-pose.onnx
     expected_sha256: "ddd742b8ba72df978ea287e62117fcf256acfeba71f5abd4679ede299ada1691"
     rule:
-      seed_nodes: ["/model.22/Sub", "/model.22/Mul_2"]
+      seed_nodes: ["/model.22/Reshape", "/model.22/Reshape_1", "/model.22/Reshape_2", "/model.22/Reshape_3", "/model.22/Reshape_4", "/model.22/Reshape_5", "/model.22/Reshape_6", "/model.22/Reshape_7", "/model.22/Reshape_8"]
