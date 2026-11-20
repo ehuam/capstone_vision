@@ -89,7 +89,7 @@ class ContractRecord:
     One entry in the ledger for a Contract.
     """
     contract: Contract
-    status = Status = Status.PENDING
+    status: Status = Status.PENDING
     attempts: int = 0
     host: Optional[HostInfo] = None
     started_at : Optional[str] = None
