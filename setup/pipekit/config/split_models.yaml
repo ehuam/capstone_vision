@@ -1,0 +1,77 @@
+
+
+
+defaults:
+
+
+
+  hw_arch: hailo8
+
+
+
+  simplify: false
+
+
+
+  equivalence_seed: 0
+
+
+
+  equivalence_tolerance: 1e-5
+
+
+
+  rule:
+
+
+
+    max_iterations: 32
+
+
+
+
+models:
+
+
+
+  - model_name: rtmpose_m_halpe26_256x192
+
+
+
+    source_file: rtmpose_m_halpe26_256x192_static.onnx
+
+
+
+    expected_sha256: "ca42b8d4ee6e5da00839ce15f40508221efd87a9104ac8c7978225c6008f1af9"
+
+
+
+    rule:
+
+
+
+      seed_nodes: ["Mul_235", "Add_236"]
+
+
+
+
+  - model_name: rtmw_l_384x288
+
+
+
+    source_file: rtmw_l_384x288_static.onnx
+
+
+
+    expected_sha256: "3dad1156d603cdf7c58e6280c7d72bc37061522eefe3977a09f299659c194690"
+
+
+
+    rule:
+
+
+
+      seed_nodes: ["Mul_446", "Add_447"]
+
+
+
