@@ -4,7 +4,7 @@ the rule, candidate cuts and the logged search steps.
 
 Host ops are specific to Hailo-8 architecture. 
 """
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from typing import Any
 
 HAILO8_DEFAULT_HOST_ONLY_OPS: frozenset[str] = frozenset({
@@ -39,7 +39,10 @@ class SplitRule:
     @classmethod
     def from_dict(cls, raw: dict[str, Any] | None) -> SplitRule:
         raw = dict(raw or {})
-        # accept either 'seed_ops' or 'host_only_ops' in yaml
+        unknown = set(raw) - ({f.name for f in fields(cls)} | {"extra_host_ops"})
+        if unknown:
+            raise ValueError(f"unknown split rule keys: {sorted(unknown)}")
+        # 'host_only_ops' replaces the Hailo-8 default list; 'extra_host_ops' adds to it
         base_ops = raw.get("host_only_ops", HAILO8_DEFAULT_HOST_ONLY_OPS)
         extra_ops = raw.get("extra_host_ops", ())
         return cls(
