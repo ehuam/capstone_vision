@@ -2,16 +2,19 @@
 Executor = claim a contract, run its pipeline, report done/failed to ledger.
 Nothing else
 """
-
+import traceback
 from pathlib import Path
 from typing import Optional
 
+from pipekit.core.logging_config import get_logger
 from pipekit.models.contract import ContractRecord, HostInfo, Status
 from pipekit.models.settings import HostSettings
 from pipekit.models.stage import StageContext
 
 from .ledger import Ledger
 from .pipeline import Pipeline, StageFailed
+
+logger = get_logger(None, __name__)
 
 class Executor:
     def __init__(self,
@@ -27,26 +30,41 @@ class Executor:
     def work_dir (self, rec: ContractRecord) -> Path:
         return self.work_root / rec.contract.key / f"attempt-{rec.attempts}"
     
+    @staticmethod
+    def write_error(work_dir: Path, e: BaseException) -> None:
+        """
+        full chained traceback next to the telemetry; the ledger only keeps one line.
+        """
+        (work_dir / "error.txt").write_text("".join(traceback.format_exception(e)))
+        
+    @staticmethod
+    def _report(updated: bool, key: str, attempt: int) -> None:
+        if not updated:
+            logger.warning(f"{key} attempt {attempt}: superseded (reset/re-claimed); result not recorded")
+    
+    
     def run_one(self) -> Optional[Status]:
         rec = self.ledger.claim(self.host)
         if rec is None:
             return None
         
-        key, contract = rec.contract.key, rec.contract
+        key, contract, attempt = rec.contract.key, rec.contract, rec.attempts
         work_dir = self.work_dir(rec)
         work_dir.mkdir(parents=True, exist_ok=True)
         ctx = StageContext(contract, work_dir, self.host, self.settings)
         try:
             Pipeline.from_names(contract.stages).run(ctx, contract) # first input is the contract
         except StageFailed as e:
-            self.ledger.fail(key, e.stage, str(e))
+            self.write_error(work_dir, e)
+            self._report(self.ledger.fail(key, attempt, e.stage, str(e)), key, attempt)
             return Status.FAILED
         except BaseException as e:
-            self.ledger.fail(key, None, f"{e.__class__}: {e}")
+            self.write_error(work_dir, e)
+            self._report(self.ledger.fail(key, attempt, None, f"{e.__class__.__name__}: {e}"), key, attempt)
             if not isinstance(e, Exception):
                 raise
             return Status.FAILED
-        self.ledger.complete(key)
+        self._report(self.ledger.complete(key, attempt), key, attempt)
         return Status.DONE
     
     def run_all(self, limit: Optional[int] = None) -> dict[str, int]:
