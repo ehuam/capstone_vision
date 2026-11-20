@@ -10,6 +10,7 @@ only if it contains split.json. split.json is written last, atomically.
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -68,7 +69,7 @@ def run_logged(
         text=True
     )
     text = out.stdout + out.stderr
-    log.write_text("$ " + " ".join(cmd_list) + "\n" + text)
+    log.write_text("$ " + shlex.join(cmd_list) + "\n" + text) # copy-pasteable 
     return out.returncode, text
 
 def name_unnamed_nodes(src: Path, dst: Path) -> tuple[Path, int]:
