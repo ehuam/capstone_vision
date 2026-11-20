@@ -12,7 +12,7 @@ from pipekit.models.contract import Contract
 from pipekit.core.logging_config import get_logger
 logger = get_logger(None, __name__)
 
-from . import stages  # registers the split stages with the scheduler
+from . import stages  # importing registers the split_* stages in Stage.registry
 
 SPLIT_STAGES = (
     "split_prepare",
