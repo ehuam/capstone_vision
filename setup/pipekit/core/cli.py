@@ -12,8 +12,9 @@ from pathlib import Path
 from typing import ClassVar, Optional
 
 # get global logger
-from logging_config import get_logger
-logger = get_logger(module_name=__name__)
+from pipekit.core.logging_config import get_logger
+logger = get_logger(None, __name__)
+
 
 # import data models
 from pipekit.models.contract import Status
@@ -110,7 +111,7 @@ class ResetCommand(Command):
         )
         
     def run(self, args):
-        statuses = [Status(s) for s in (args.status or ["FAILED"])]
+        statuses = [Status(s) for s in args.status] if args.status else [Status.FAILED]
         print(f"[RESET] {Ledger(args.ledger).reset(statuses)} contracts -> pending")
         return 0
     
