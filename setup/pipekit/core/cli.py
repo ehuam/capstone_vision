@@ -63,6 +63,10 @@ class PlanCommand(Command):
         return 0 
     
 class RunCommand(Command):
+    """
+    defaults to cwd; when calling pass --env /path/to/.env explicitly.
+    OR ensure ARTIFACT_ROOT, MODEL_CACHE, and DFC_BIN are exported to shell.
+    """
     name = "run"
     help = "claim and execute a single contract from the ledger"
     
