@@ -71,14 +71,28 @@ class Ledger:
                     return rec
         return None
     
-    def complete(self, key: str) -> None:
-        with self._locked() as records:
-            records[key].status, records[key].finished_at = Status.DONE, utc_now()
-        
-    def fail(self, key:str, stage: Optional[str], error: str) -> None:
+    @staticmethod
+    def _owns(r:ContractRecord, attempt: int) -> bool:
+        """
+        True if this attempt is still the live one (not reset or reclaimed).
+        """
+        return r.status is Status.RUNNING and r.attempts == attempt
+    
+    def complete(self, key: str, attempt: int) -> bool:
         with self._locked() as records:
             r = records[key]
+            if not self._owns(r, attempt):
+                return False
+            r.status, r.finished_at = Status.DONE, utc_now()
+            return True
+        
+    def fail(self, key:str, attempt:int, stage: Optional[str], error: str) -> bool:
+        with self._locked() as records:
+            r = records[key]
+            if not self._owns(r, attempt):
+                return False
             r.status, r.finished_at, r.failed_stage, r.error = Status.FAILED, utc_now(), stage, error
+            return True
     
     def reset(self, statuses: Iterable[Status]) -> int:
         """
