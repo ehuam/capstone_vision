@@ -21,4 +21,4 @@ def graph_from_onnx(path: Path) -> GraphView:
                                 graph_outputs=tuple(o.name for o in g.output),
                                 initializers=inits,
         )
-    )
+    
