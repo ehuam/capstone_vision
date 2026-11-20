@@ -21,28 +21,30 @@ HAILO8_DEFAULT_HOST_ONLY_OPS: frozenset[str] = frozenset({
     "GatherND",
 })
 
+## alias for changing default host only ops
+DEFAULT_HOST_ONLY_OPS = HAILO8_DEFAULT_HOST_ONLY_OPS
+
 @dataclass(frozen=True)
 class SplitRule:
     """
     How the search starts and what counts as a bad boundary.
     Stored in the record. Partitioning policy
     """
-    target_arch: str = "hailo8"
     host_only_ops: tuple[str,...] = field(
         default_factory=lambda: tuple(sorted(HAILO8_DEFAULT_HOST_ONLY_OPS))
     )
-    extra_host_ops: tuple[str, ...] = tuple()
-    extra_end_nodes: tuple[str, ...] = tuple()
+    seed_nodes: tuple[str, ...] = tuple()
     max_iterations: int = 32
     
     @classmethod
     def from_dict(cls, raw: dict[str, Any] | None) -> SplitRule:
         raw = dict(raw or {})
-        ops = raw.get("host_only_ops", HAILO8_DEFAULT_HOST_ONLY_OPS)
+        # accept either 'seed_ops' or 'host_only_ops' in yaml
+        base_ops = raw.get("host_only_ops", HAILO8_DEFAULT_HOST_ONLY_OPS)
+        extra_ops = raw.get("extra_host_ops", ())
         return cls(
-            host_only_ops=tuple(sorted(set(ops))),
-            extra_host_ops=tuple(raw.get("extra_host_ops", ())),
-            extra_end_nodes=tuple(raw.get("extra_end_nodes", ())),
+            host_only_ops=tuple(sorted(set(base_ops) | set(extra_ops))),
+            seed_nodes=tuple(raw.get("seed_nodes", ())),
             max_iterations=int(raw.get("max_iterations", 32))
         )
     
@@ -65,14 +67,24 @@ class Cut:
     tensors: tuple[CutTensor,...]
     host_nodes: tuple[str,...]
     
+    def violations(self, host_only_ops: tuple[str, ...] | frozenset[str]) -> tuple[CutTensor, ...]:
+        forbidden = set(host_only_ops)
+        return tuple(
+            t for t in self.tensors if t.producer_op in forbidden
+        )
+    
 @dataclass(frozen=True)
 class SearchStep:
     """
     one iteration of the boundary search / dfc oracle loop
     """
     iteration: int
-    end_nodes: tuple[str, ...]
-    rejected_node: str | None = None
+    seeds: tuple[str, ...]
+    cut_tensors: tuple[CutTensor, ...]
+    host_node_count: int
+    verdict: str                                # accepted | boundary_violation | rejected_by_oracle
+    added_seeds: tuple[str, ...] = tuple()
+    note: str = ""
     
     
 @dataclass(frozen=True)
