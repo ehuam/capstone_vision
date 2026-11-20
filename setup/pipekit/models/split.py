@@ -1,7 +1,8 @@
 """
 Stage to stage data contracts for the split workflow.
 """
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
+from dis import UNKNOWN
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,9 @@ class SplitParams:
     
     @classmethod
     def from_params(cls, raw: dict[str, Any]) -> SplitParams:
+        unknown = set(raw) - {f.name for f in fields(cls)}
+        if unknown: # a typo would silently fail back to default but still change contract key
+            raise ValueError(f"unknown split params: {sorted(unknown)}")
         hw_arch = raw.get("hw_arch", "hailo8")
         if hw_arch != "hailo8":
             raise ValueError(f"Unsupported hw_arch: {hw_arch}") # for now, only hailo8 is supported
