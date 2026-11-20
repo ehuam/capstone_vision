@@ -11,6 +11,7 @@ class PrepareTelemetry(Telemetry):
     source_sha256: str = ""
     prepared_sha256: str = ""
     seconds: float = 0.0
+    renamed_nodes: int = 0
     
     
 @dataclass

@@ -2,9 +2,13 @@
 Split workflow: PREPARE -> SEARCH -> EXTRACT -> VERIFY -> RECORD
 
 Runs in a python env with onnx, onnxruntime, onnxsim and numpy (e.g. ~/envs/onnx-tools).
-This chip-side parse runs the DFC CLI from HostSettings.dfc_bin as a subprocess.""
+The chip-side parse runs the DFC CLI from HostSettings.dfc_bin as a subprocess.""
+
+Output rule: a split dir under artificat_root/splits/<model>/<record_key>/ is complete
+only if it contains split.json. split.json is written last, atomically.
 """
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -67,8 +71,33 @@ def run_logged(
     log.write_text("$ " + " ".join(cmd_list) + "\n" + text)
     return out.returncode, text
 
+def name_unnamed_nodes(src: Path, dst: Path) -> tuple[Path, int]:
+    """
+    avoids collisions with existing names; rejects duplicates; 
+    """
+    import onnx
+    m = onnx.load(str(src))
+    names = [n.name for n in m.graph.node if n.name]
+    if len(names) != len(set(names)):
+        raise ValueError(f"duplicate node names in {src}")
+    seen, renamed = set(names), 0
+    for i, n in enumerate(m.graph.node):
+        if not n.name:
+            name = f"{n.op_type}_{i}"
+            while name in seen:
+                name += "_"
+            n.name, renamed = name, renamed + 1
+            seen.add(name)
+    if renamed == 0:
+        return src, 0
+    onnx.save(m, str(dst))
+    return dst, renamed
 
 class PrepareModel(Stage):
+    """
+    first stage in teh split workflow; take original onnx model and produce a
+    validated normalized model for next stages.
+    """
     name = "split_prepare"
     telemetry_type = PrepareTelemetry
     
@@ -112,6 +141,7 @@ class PrepareModel(Stage):
             if rc != 0:
                 raise RuntimeError("onnxsim failed (see onnxsim.log)")
             current = nxt
+        current, renamed = name_unnamed_nodes(current, ctx.work_dir / "prepared_named.onnx")
         prepared = file_fact(current)
         self.telemetry.prepared_sha256 = prepared.sha256
         self.telemetry.seconds = round(time.monotonic() - t0, 2)
@@ -139,7 +169,7 @@ class DfcParseOracle:
             har_path=har_path,
             hw_arch=self.model.params.hw_arch,
             end_node_names=tuple(cut.end_nodes),
-            auto_accept=True,
+            auto_accept=False, # never let DFC substitute its own end nodes
         )
         cmd = args.to_cmd()
         stdin = "" if args.auto_accept else "n\n" # decline DFC's prompt
@@ -148,6 +178,7 @@ class DfcParseOracle:
         if rc == 0 and har_path.exists():
             self.accepted_har = har_path
             self.accepted_args = args
+            return None
         m = DFC_REJECTED_NODE.search(text)
         if m is None:
             raise SplitSearchError(f"DFC parse failed w/o naming a node (see {d}/parse.log)")
@@ -187,14 +218,23 @@ class ExtractSubgraphs(Stage):
         ins = [i.name for i in model.graph.input if i.name not in inits]
         outs = [o.name for o in model.graph.output]
         ex = Extractor(model)
-        bb, tail = ex.extract_model(ins, cut_names), ex.extract_model(cut_names, outs)
+        host = set(data.search.cut.host_nodes)
+        host_reads = { t for n in model.graph.node if n.name in host for t in n.input}
+        tail_ins = cut_names + [i for i in ins if i in host_reads]
+        bb, tail = ex.extract_model(ins, cut_names), ex.extract_model(tail_ins, outs)
         bb_path, tail_path = ctx.work_dir / "backbone.onnx", ctx.work_dir / "tail.onnx"
         onnx.save(bb, str(bb_path))
         onnx.save(tail, str(tail_path))
         n_bb, n_tail = len(bb.graph.node), len(tail.graph.node)
         self.telemetry.backbone_nodes, self.telemetry.tail_nodes = n_bb, n_tail
         if n_tail >= n_bb:
-            raise ValueError(f"tail ({n_tail} nodes) >= backone ({n_bb}): the cut missed a branch")
+            raise ValueError(f"tail ({n_tail} nodes) >= backbone ({n_bb}): the cut missed a branch")
+        tail_set = {n.name for n in tail.graph.node if n.op_type != "Constant"}
+        if tail_set != host:
+            raise ValueError(
+                f"tail != host side: extra={sorted(tail_set - host)[:5]}"
+                f"missing={sorted(host - tail_set)[:5]}"
+            )
         return ExtractedSplit(data, file_fact(bb_path), file_fact(tail_path), n_bb, n_tail)
     
 class VerifyEquivalence(Stage):
@@ -213,11 +253,12 @@ class VerifyEquivalence(Stage):
         expected = full.run(None, feed)
         feats = bb.run(None, feed)
         bb_names = [o.name for o in bb.get_outputs()]
-        got = tail.run(None, dict(zip(bb_names, feats)))
         out_names = [o.name for o in full.get_outputs()]
+        avail = {**feed, **dict(zip(bb_names, feats))}
+        got = tail.run(out_names, {i.name: avail[i.name] for i in tail.get_inputs()})
         diffs = { n: float(np.abs(e - g).max()) for n, e, g in zip(out_names, expected, got)}
         self.telemetry.max_abs_diff = diffs
-        self.telemetry.passed = all(d <= p.equivalence_tolerance for d in diffs.value())
+        self.telemetry.passed = all(d <= p.equivalence_tolerance for d in diffs.values())
         if not self.telemetry.passed:
             raise ValueError(f"split not equivalent: {diffs} > tol {p.equivalence_tolerance}")
         return VerifiedSplit(
