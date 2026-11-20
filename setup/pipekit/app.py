@@ -16,6 +16,9 @@ def main(
     configure_logging()
     if logger is None:
         logger = logging.getLogger(__name__)
-        
+    
+    # Register workflows here
+    import pipekit.workflows.split.plan # registers split-plan
+    
     from pipekit.core.cli import main as cli_main
-    return cli_main(argv, logger=logger)
+    return cli_main(argv)
