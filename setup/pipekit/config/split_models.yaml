@@ -21,7 +21,7 @@ models:
 
   - model_name: yolov8n_pose_640
     source_file: yolov8n-pose.onnx
-    expected_sha256: "5ba112e3061c72b5eac1bd33dc6eb270e51d088341c2e8cfb8cb3c020a0f5804"
+    expected_sha256: "5ba112e3061c72b5eae1bd33dc6eb278e51d088341e2e8cfb8cb3c020a0f5804"
     rule:
       seed_nodes: ["/model.22/Reshape", "/model.22/Reshape_1", "/model.22/Reshape_2", "/model.22/Reshape_3", "/model.22/Reshape_4", "/model.22/Reshape_5", "/model.22/Reshape_6", "/model.22/Reshape_7", "/model.22/Reshape_8"]
 
