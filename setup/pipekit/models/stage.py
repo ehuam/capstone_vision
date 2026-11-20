@@ -1,4 +1,4 @@
-""""
+"""
 Stage Family: What every stage receives besides its data and the telemetry base.
 """
 

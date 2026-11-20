@@ -2,6 +2,7 @@
 Split-record family:
 everything need to reproduce and check a split (split.json)
 Built by pipekit.workflows.split.record.build_split_record
+split.json is written last and atomically by RecordSplit; a split dir without it is incomplete.
 """
 from dataclasses import asdict, dataclass
 
