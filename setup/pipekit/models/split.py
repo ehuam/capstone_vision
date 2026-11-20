@@ -2,7 +2,6 @@
 Stage to stage data contracts for the split workflow.
 """
 from dataclasses import dataclass, field, fields
-from dis import UNKNOWN
 from pathlib import Path
 from typing import Any
 
