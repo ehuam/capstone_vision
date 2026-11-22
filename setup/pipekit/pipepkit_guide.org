@@ -1,0 +1,121 @@
+#+TITLE: Pipekit — Overview & Usage Guide
+#+AUTHOR: Edgar Huamantla
+#+OPTIONS: toc:t num:t author:t date:t
+
+* 1. Overview
+a rigid way of executing workflows sequentially and atomically.
+This will allow for structured execution of a designed workflow written in YAML.
+
+** Key Capabilities
+1. host profiles and details are gathered at runtime
+2. splits onnx/pytorch graph objects depending on target hardware.
+
+---
+
+* 2. Installation & Setup
+
+** Prerequisites
+
+
+** Environment Setup
+
+---
+
+* 3. Quick Start & Command Line Interface (CLI)
+
+The main entry point for running inference is ~main.py~.
+
+** CLI Command Structure
+   #+BEGIN_SRC bash
+   python main.py --source <INPUT> --weights <MODEL_PATH> [OPTIONS]
+   #+END_SRC
+
+** Common CLI Flags
+   | Flag | Long Argument | Description | Default |
+   |------+---------------+-------------+---------|
+   | ~-s~ | ~--source~ | Path to image/video file, directory, or camera index (~0~) | Required |
+   | ~-w~ | ~--weights~ | Path to pre-trained weights (~.pt~ or ~.onnx~) | ~yolov8n.pt~ |
+   | ~-c~ | ~--conf~ | Minimum detection confidence threshold | ~0.25~ |
+   | ~-i~ | ~--iou~ | NMS (Non-Maximum Suppression) IoU threshold | ~0.45~ |
+   | ~-d~ | ~--device~ | Computation device (~cpu~, ~cuda:0~, ~mps~) | ~cuda:0~ |
+   | ~-t~ | ~--track~ | Enable multi-object tracking across frames | ~False~ |
+   | ~-o~ | ~--output~ | Output directory path for rendered results & logs | ~./runs/detect~ |
+
+---
+
+* 4. Configuration File Setup
+
+Advanced settings (e.g., class filtering, visual style options, output formatting) can be managed via a YAML configuration file (~config.yaml~).
+
+** Split Models
+#+BEGIN_SRC yaml
+# configs/split_models.yaml
+  defaults:
+    hw_arch: hailo8
+    simplify: true
+    equivalence_seed: 0
+    equivalence_tolerance: 1e-5
+    rule:
+      max_iterations: 32
+
+  models:
+    - model_name: yolov8n_pose
+      source_file: yolov8n_pose.onnx
+      expected_sha256: "REPLACE_WITH_ACTUAL_SHA256_FROM_SHA256SUM"
+      fixed_dims:
+        batch: 1
+      rule:
+        # Inherits HAILO8_DEFAULT_HOST_ONLY_OPS (NonMaxSuppression, TopK, etc.)
+        extra_host_ops: []
+
+    - model_name: rtmw_l_384x288
+      source_file: rtmw_l_384x288.onnx
+      expected_sha256: "REPLACE_WITH_ACTUAL_SHA256_FROM_SHA256SUM"
+      fixed_dims:
+        batch: 1
+      rule:
+        # Optional: seed specific SimCC decode entry nodes if known, or let DfcParseOracle discover them
+        seed_nodes: []
+        extra_host_ops: []
+#+END_SRC
+
+You can pass this configuration directly via CLI:
+#+BEGIN_SRC bash
+python main.py --config config.yaml --source data/test_video.mp4
+#+END_SRC
+
+* Required Disk layout
+ #+BEGIN_SRC txt
+/data/                                  # ARTIFACT_ROOT (local filesystem; required for fcntl.flock)
+├── models/                             # MODEL_CACHE (source ONNX files live here)
+│   ├── yolov8n_pose.onnx
+│   └── rtmw_l_384x288.onnx
+├── ledgers/                            # Ledger JSON + .lock sidecars
+│   └── split_ledger.json
+├── work/                               # --work-root (per-contract attempt sandboxes & logs)
+│   └── <contract_key>/
+│       └── attempt-1/
+│           ├── 00_source.onnx
+│           ├── prepared_sim.onnx
+│           ├── search/
+│           │   ├── iter_01/parse.log
+│           │   └── steps.json
+│           ├── backbone.onnx
+│           ├── tail.onnx
+│           └── telemetry/
+│               ├── 00_split_prepare.json
+│               ├── 01_split_search.json
+│               ├── 02_split_extract.json
+│               ├── 03_split_verify.json
+│               └── 04_split_record.json
+└── splits/                             # Final promoted split artifacts (written by split_record)
+    └── <model_name>/
+        └── <record_key>/
+            ├── backbone.onnx
+            ├── tail.onnx
+            ├── backbone.har
+            └── split.json              # Written atomically last; marks directory complete
+#+END_SRC	    
+
+
+* Schema Reference
