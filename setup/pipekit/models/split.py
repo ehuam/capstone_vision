@@ -7,12 +7,8 @@ from pathlib import Path
 from typing import Any
 
 from pipekit.models.split_search import SearchResult, SplitRule
+from .files import FileFact 
 
-@dataclass(frozen=True)
-class FileFact:
-    path: Path
-    sha256: str
-    bytes: int
     
 @dataclass(frozen=True)
 class SplitParams:
