@@ -7,10 +7,12 @@ import json
 import os
 import platform
 import socket
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Optional
+
+from .requirements import Requirements
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -31,6 +33,7 @@ class Contract:
     stages: tuple[str, ...]     # Stage.name values, run strictly in this order
     params: dict[str, Any]      # read by stages; never host specific
     label: str = ""             # easy to read file name; e.g. "rtmw_l_384x288"
+    requires: Requirements = field(default_factory=Requirements) # where it may run; NOT in key
     
     @property
     def key(self) -> str:
@@ -52,7 +55,8 @@ class Contract:
             "workflow": self.workflow,
             "stages": list(self.stages),
             "params": self.params,
-            "label": self.label
+            "label": self.label,
+            "requires": self.requires.to_dict()
         }
     
     @classmethod
@@ -61,7 +65,8 @@ class Contract:
             d["workflow"],
             tuple(d["stages"]),
             d["params"],
-            d.get("label", "")
+            d.get("label", ""),
+            Requirements.from_dict(d.get("requires", {}))
         )
     
 @dataclass(frozen=True)
