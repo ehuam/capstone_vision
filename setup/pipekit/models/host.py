@@ -1,3 +1,7 @@
+from dataclasses import dataclass, asdict
+from typing import Optional
+import time
+
 @dataclass(frozen=True)
 class GPU:
     index: int
@@ -25,3 +29,4 @@ class HostProfile:
         d = asdict(self)
         d['tags'] = sorted(self.tags)
         return d
+
