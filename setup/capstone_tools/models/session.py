@@ -160,6 +160,10 @@ class SessionConfig:
             )
         return cls(**d)
     
+    def find_take(self, number:int) -> Optional[Take]:
+        return next(
+            (t for t in self.takes if t.take == number), None
+        )
     
 @dataclass(frozen=True)
 class TakeSettings:
