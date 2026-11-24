@@ -51,6 +51,7 @@ def build_split_record(ctx: StageContext, v: VerifiedSplit) -> SplitRecord:
         "fixed_dims": p.fixed_dims,
         "simplify": p.simplify,
         "hw_arch": p.hw_arch,
+        "net_name": p.model_name,                       # DFC Network name = layer-name prefix
         "rule": asdict(p.rule)
     }
     graph = graph_from_onnx(dec.model.prepared.path)

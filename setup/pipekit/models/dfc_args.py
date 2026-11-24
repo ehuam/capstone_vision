@@ -10,6 +10,7 @@ class DfcParserArgs:
     onnx_path: Path
     har_path: Path
     hw_arch: str
+    net_name: str = ""                              # DFC network name; prefixes every layer name
     end_node_names: tuple[str, ...] = tuple()
     start_node_names: tuple[str, ...] = tuple()
     net_input_shapes: tuple[str, ...] = tuple()
@@ -24,6 +25,8 @@ class DfcParserArgs:
             "--hw-arch", self.hw_arch,
             "--har-path", str(self.har_path)
         ]
+        if self.net_name:
+            cmd.extend(["--net-name", self.net_name])
         if self.start_node_names:
             cmd.extend(["--start-node-names", *self.start_node_names])
         if self.end_node_names:

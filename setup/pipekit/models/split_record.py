@@ -6,7 +6,7 @@ split.json is written last and atomically by RecordSplit; a split dir without it
 """
 from dataclasses import asdict, dataclass
 
-SPLIT_RECORD_SCHEMA = 1
+SPLIT_RECORD_SCHEMA = 2                     # 2: net_name added (DFC network / layer-name)
 
 @dataclass(frozen=True)
 class SplitRecord:
@@ -19,6 +19,8 @@ class SplitRecord:
     fixed_dims: dict
     simplify: bool
     hw_arch: str
+    net_name: str                       # DFC network name = layer-name prefix
+    
     rule: dict
     equivalence_seed: int
     tools: dict

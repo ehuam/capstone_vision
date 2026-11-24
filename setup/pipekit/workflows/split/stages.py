@@ -170,6 +170,7 @@ class DfcParseOracle:
             onnx_path=self.model.prepared.path,
             har_path=har_path,
             hw_arch=self.model.params.hw_arch,
+            net_name=self.model.params.net_name,
             end_node_names=tuple(cut.end_nodes),
             auto_accept=False, # never let DFC substitute its own end nodes
         )
