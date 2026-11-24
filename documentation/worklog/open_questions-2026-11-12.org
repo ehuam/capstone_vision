@@ -6,7 +6,42 @@
 * Open Questions
 
 1. how are activation ranges seen in models compiled by hailo DFC
-   
+   1. <2026-11-23 Mon> calibration set and onnx files have weights, layers and activation functions.
+
+2. How does DFC's hailo visualizer tool work.
+
+3. What is advanced model modifications?
+
+
+** Advanced Model
+
+***  Adding on-chip input format conversion through model script commands
+
+The next cell will apply model modification commands using a model script. A YUY2-> YUV-> RGB conversion will be added.
+
+Unlike the normalization layer, which could simulate with the SDK_FP_OPTIMIZED and SDK_QUANTIZED emulators, not all
+format conversions are supported in the emulator (for more information see the Dataflow Compiler user guide / Model
+optimization section). Every conversion that runs in the emulator affects the calibration set, and the user should
+supply the set accordingly. For example, after adding YUV -> RGB format conversion layer, the calibration set is
+expected to be in YUV format. However, for some conversions the user may choose to skip the conversion in emulation and
+to use the original calibration set instead. For instance, in this tutorial we will use YUY2 -> YUV layer without
+emulation because we want the emulator input and the calibration dataset to remain in YUV format. The format conversion
+layer would be relevant only when running the compiled .hef file on device.
+
+Note: The NV21 -> YUV conversion is not supported in emulation.
+
+The steps are:
+
+1. Initialize Client Runner
+2. Load YUV dataset
+3. Load model script with the relevant commands
+4. Using the optimize() API, the commands are applied and the model is quantized
+5. Usage:
+   1. To create input conversion after a specific layer:yuv_to_rgb_layer = input_conversion(input_layer1, yuv_to_rgb)
+   2. To include the conversion in the optimization process: yuv_to_rgb_layer = input_conversion(input_layer1,
+      yuv_to_rgb, emulator_support=True)
+   3. To create input conversion after all input layers: net_scope1/yuv2rgb1, net_scope2/yuv2rgb2 =
+      input_conversion(yuv_to_rgb)
 
 * documents to read
 
@@ -17,3 +52,841 @@ gemmlowp git repo
 4. doc/packing.md
 5. doc/kernel.md
 6. doc/output.md
+
+
+* DFC
+API - Client Runner Class
+
+** Client Runner Class
+Initialize a ClientRunner and use the translate_onnx_model method.
+
+Arguments:
+- model_path
+- model_name to use
+- start_node_names (list of str, optional): Name of the first ONNX node to parse.
+- end_node_names (list of str, optional): List of ONNX nodes, that the parsing can stop after all of them are parsed.
+- net_input_shapes (dict, optional): A dictionary describing the input shapes for each of the start nodes given in
+start_node_names, where the keys are the names of the start nodes and the values are their corresponding input
+shapes. Use only when the original model has dynamic input shapes (described with a wildcard denoting each dynamic axis,
+e.g. [b, c, h, w]).
+
+** HAR files
+
+HAR is a tar.gz archive file that contains the representation of the graph structure and the weights that are deployed
+to Hailo’s runtime.
+
+Hailo Archive is a tar.gz archive file that captures the “state” of the model - the files and attributes used in a given
+stage from parsing to compilation. Use the save_har method to save the runner’s state in any stage.
+
+The initial HAR file includes: - HN file, which is a JSON-like representation of the graph structure that is deployed to
+the Hailo hardware. - NPZ file, which includes the weights of the model.
+
+
+** Tensorflow
+The Hailo parser supports inference models as inputs, therefore we advise to use TensorFlow Lite representation for
+TensorFlow 2 models (TF2 SavedModel format is commonly used for training models).
+
+Parsing the TensorFlow Lite format is similar to parsing ONNX models.  The parser identifies the input format
+automatically.
+
+
+** Calibration
+The calibration dataset should be preprocessed according to the model’s input requirements and it is recommended to have
+at least 1024 inputs and to use a GPU. During this step it is also possible to use a model script which change the
+default behavior of the Dataflow Compiler, for example, to add additional layer for normalization.
+
+*** preparing calibration set
+
+#+BEGIN_SRC python
+# First, we will prepare the calibration set. Resize the images to the correct size and crop them.
+def preproc(image, output_height=224, output_width=224, resize_side=256):
+    """imagenet-standard: aspect-preserving resize to 256px smaller-side, then central-crop to 224px"""
+    with eager_mode():
+        h, w = image.shape[0], image.shape[1]
+        scale = tf.cond(tf.less(h, w), lambda: resize_side / h, lambda: resize_side / w)
+        resized_image = tf.image.resize(tf.expand_dims(image, 0), [int(h * scale), int(w * scale)])
+        cropped_image = tf.image.resize_with_crop_or_pad(resized_image, output_height, output_width)
+
+        return tf.squeeze(cropped_image)
+images_path = "../data"
+images_list = [img_name for img_name in os.listdir(images_path) if os.path.splitext(img_name)[1] == ".jpg"]
+
+calib_dataset = np.zeros((len(images_list), 224, 224, 3))
+for idx, img_name in enumerate(sorted(images_list)):
+    img = np.array(Image.open(os.path.join(images_path, img_name)))
+    img_preproc = preproc(img)
+    calib_dataset[idx, :, :, :] = img_preproc.numpy()
+
+np.save("calib_set.npy", calib_dataset)
+
+# Now we will create a model script, that tells the compiler to add a normalization on the beginning
+# of the model (that is why we didn't normalize the calibration set;
+# Otherwise we would have to normalize it before using it)
+
+# Batch size is 8 by default
+alls = "normalization1 = normalization([123.675, 116.28, 103.53], [58.395, 57.12, 57.375])\n"
+
+# Load the model script to ClientRunner so it will be considered on optimization
+runner.load_model_script(alls)
+
+# Call Optimize to perform the optimization process
+runner.optimize(calib_dataset)
+
+# Save the result state to a Quantized HAR file
+quantized_model_har_path = f"{model_name}_quantized_model.har"
+runner.save_har(quantized_model_har_path)
+
+#+END_SRC
+
+
+** Optimization
+Now perform Optimization to the model, using a calibration set that has been prepared. The result is a Quantized model,
+that has some degradation compared to the pre-quantized model.  Note: The format of calibration set is the same as was
+used as inputs for the modified model. For example, if a normalization layer has been added to the model, the
+calibration set should not be normalized. If this layer has not been added yet, pre-process and normalize the images.
+
+*** Built in
+To increase the accuracy of the quantized model, it is possible to optimize again using a model script to affect the
+optimization process.  Note: The most basic method is to raise the optimization_level, an example model script command
+is model_optimization_flavor(optimization_level=4). The advanced method is to use the Layer Analysis Tool, presented on
+the next tutorial.  Note: If the accuracy is good, consider increasing the performance by using 4-bit weights. This is
+done using compression_level, an example model script command is model_optimization_flavor(compression_level=2).
+
+*** Example
+#+BEGIN_SRC python
+# The original images are being used, just as the input to the SDK_FP_OPTIMIZED emulator
+calib_dataset = image_dataset
+
+# For calling Optimize, use the short version: runner.optimize(calib_dataset)
+# A more general approach is being used here that works also with multiple input nodes.
+# The calibration dataset may also be provided as a dictionary in the following format:
+# {input_layer_name_1_from_hn: layer_1_calib_dataset, input_layer_name_2_from_hn: layer_2_calib_dataset}
+hn_layers = runner.get_hn_dict()["layers"]
+print("Input layers are: ")
+print([layer for layer in hn_layers if hn_layers[layer]["type"] == "input_layer"])  # See available input layer names
+calib_dataset_dict = {"resnet_v1_18/input_layer1": calib_dataset}  # In our case there is only one input layer
+runner.optimize(calib_dataset_dict)
+#+END_SRC
+
+Multiple GPUS
+#+BEGIN_SRC python
+num_gpus = len(tf.config.list_physical_devices("GPU"))
+if num_gpus > 1:
+    with runner.infer_context(InferenceContext.SDK_NATIVE, gpu_policy="model_parallelization") as ctx:
+        native_res = runner.infer(ctx, image_dataset_normalized)
+
+    with runner.infer_context(InferenceContext.SDK_QUANTIZED, gpu_policy="data_parallelization") as ctx:
+        native_res = runner.infer(ctx, image_dataset_normalized)
+else:
+    print(f"To run this cell at least two gpus are needed, there are only {num_gpus} available")
+
+#+END_SRC
+
+** Testing
+Hailo offers an Emulator for testing the model in its different states.  The emulator is implemented as a Tensorflow
+graph, and its results are the return value of runner.infer(context, network_input).  To get inference results, run this
+API within the context manager runner.infer_context(inference_context) where the inference context is one of:
+[InferenceContext.SDK_NATIVE, InferenceContext.SDK_FP_OPTIMIZED, InferenceContext.SDK_QUANTIZED]:
+
+- InferenceContext.SDK_NATIVE: Testing method for Step 1 of the optimization process steps (Native model).
+   Runs the model as is without any changes. Use it to make sure the model has been converted properly
+    into Hailo’s internal representation. Should yield exact results as the original model.  
+- InferenceContext.SDK_FP_OPTIMIZED: Testing method for Step 3 of the optimization process steps (Modified model).
+  The modified model represents the Hailo model prior to quantization, and is the result of performing model
+   modifications (e.g. normalizing/resizing inputs) and full precision optimizations (e.g. tiled squeeze & excite,
+    equalization). As a result, inference results may vary slightly from the native results.
+- InferenceContext.SDK_QUANTIZED: Testing method for Step 5 of the optimization process steps (Quantized model). This
+  inference context emulates the hardware implementation, and is useful for measuring the overall accuracy
+  and degradation of the quantized model. This measurement is performed against the original model over large
+   datasets, prior to running inference on the actual Hailo device.
+
+   
+
+** Accuracy Improvements
+To increase the accuracy of the quantized model, optimize again using a model script to affect the optimization process.
+
+There are several tools that can be used.
+
+- Verify that there is a GPU with at least 1024 images in the calibration set
+- Raise the optimization_level value using the model_optimization_flavor command.
+  If it fails on high GPU memory, try lowering the batch_size as described on the last example
+- Decrease the compression_level value using the model_optimization_flavor command (default is 0, lowest option)
+- Set the output layer(s) to use 16-bit accuracy using the command
+  quantization_param(output_layer_name, precision_mode=a16_w16).
+   Note that the DFC will set 16-bit output automatically for small enough outputs.
+- Use the Layer Noise Analysis tools to find layers with low SNR, and affect their quantization using weight or activation clipping
+- Experiment with tphe FineTune parameters (refer to the user guide for more details)
+
+
+For more information refer the user guide in: Building Models / Model optimization / Model Optimization Workflow /
+Debugging accuracy.
+
+
+** Advanced Optimization
+For aggressive quantization (compress significant amount of weights to 4-bits), a higher optimization level will be needed to obtain good result.
+
+For quick iterations it is always recommended to start with the default setting of the model optimizer
+(optimization_level=2, compression_level=1). However, when moving to production, it is recommended to work at the
+highest complexity level to achieve optimal accuracy. With regards to compression, users should increase it when the
+overall throughput/latency of the model is not good enough.  Note that increasing compression would have negligible
+effect on power-consumption so the motivation to work with higher compression level is mainly due to FPS considerations.
+Here the compression level is set to 4 (which means ~80% of the weights will be quantized into 4-bits) using the
+compression_level param in a model script and run the model optimization again. Using 4-bit weights might reduce the
+model’s accuracy but will help to reduce the model’s memory footprint. In this example, it can be seen that the
+reliability of some examples decreases after changing several layers to 4-bit weights, later the reliability will
+improve after applying higher optimization_level.
+
+#+BEGIN_SRC python
+alls_lines = [
+    "normalization1 = normalization([123.675, 116.28, 103.53], [58.395, 57.12, 57.375])\n",
+    # Batch size is 8 by default; 2 was used for stability on PCs with low amount of RAM / VRAM
+    "model_optimization_flavor(optimization_level=0, compression_level=4, batch_size=2)\n",
+    # The following line is needed because resnet_v1_18 is a really small model, and the compression_level is always reverted back to 0.'
+    # To force using compression_level with small models, the following line should be used (compression level=4 equals to 80% 4-bit):
+    "model_optimization_config(compression_params, auto_4bit_weights_ratio=0.8)\n",
+    # The application of the compression could be seen by the [info] messages: "Assigning 4bit weight to layer .."
+]
+# -- Reduces weights memory by 80% !
+
+runner = ClientRunner(har=hailo_model_har_name)
+
+runner.load_model_script("".join(alls_lines))
+runner.optimize(calib_dataset)
+#+END_SRC
+
+Higher Optimizations
+#+BEGIN_SRC python
+  images = calib_dataset[:IMAGES_TO_VISUALIZE, :, :, :]
+
+alls_lines = [
+    "normalization1 = normalization([123.675, 116.28, 103.53], [58.395, 57.12, 57.375])\n",
+    # Batch size is 8 by default; 2 was used for stability on PCs with low amount of RAM / VRAM
+    "model_optimization_flavor(optimization_level=2, compression_level=4, batch_size=2)\n",
+    # The following line is needed because resnet_v1_18 is a really small model, and the compression_level is always reverted back to 0.'
+    # To force using compression_level with small models, the following line should be used (compression level=4 equals to 80% 4-bit):
+    "model_optimization_config(compression_params, auto_4bit_weights_ratio=0.8)\n",
+    # The application of the compression could be seen by the [info] messages: "Assigning 4bit weight to layer .."
+]
+# -- Reduces weights memory by 80% !
+
+runner = ClientRunner(har=hailo_model_har_name)
+runner.load_model_script("".join(alls_lines))
+runner.optimize(calib_dataset)
+
+with runner.infer_context(InferenceContext.SDK_FP_OPTIMIZED) as ctx:
+    modified_res = runner.infer(ctx, images)
+with runner.infer_context(InferenceContext.SDK_QUANTIZED) as ctx:
+    quantized_res = runner.infer(ctx, images)
+
+modified_scores, modified_labels = postproc(modified_res)
+quantized_scores_new, quantized_labels_new = postproc(quantized_res)
+
+visualize_results(
+    image_dataset[:IMAGES_TO_VISUALIZE, :, :, :],
+    modified_scores,
+    modified_labels,
+    quantized_scores_new,
+    quantized_labels_new,
+    first_title="FP Modified",
+    second_title="Quantized",
+)
+
+
+
+#+END_SRC
+
+
+Model optimization: After the user generates the HAR representation, the next step is to convert the parameters from
+float32 to integer representation. To convert the parameters, the user should run the model emulation in native mode on
+a small set of images and collect activation statistics. Based on these statistics, the calibration module will generate
+a new network configuration for the integer representation. This includes integer weights and biases, scaling
+configuration, and HW configuration.
+
+** Compiling the Model into a Binary Image
+
+Now the model can be compiled into a HW compatible binary format with the extension HEF. The Dataflow Compiler Tool
+allocates hardware resources to reach the highest possible fps within reasonable allocation difficulty. Then the
+microcode is compiled and the HEF is generated. This whole step is performed internally, so from the user’s perspective
+the compilation is done by calling a single API.
+
+** Deployment Process
+
+After the model is compiled, it can be used to run inference on the target device. The HailoRT library provides access
+to the device in order to load and run the model. This library is accessible from both C/C++ and Python® APIs. It also
+includes command line tools.
+
+On Hailo-8, if the device is connected to the host through PCIe®, the HailoRT library uses Hailo’s PCIe driver to
+communicate with the device. On Hailo-8, if Ethernet is used, the library uses the Linux® IP stack to communicate.
+
+The HailoRT library can be installed on the same machine as the Dataflow Compiler (on accelerator modules, such as
+Hailo-8) or on a separate machine. A Yocto™ layer is provided to allow easy integration of HailoRT to embedded
+environments.
+
+* Model Optimization Workflow
+Model Optimization Workflow
+
+The model optimization has two main steps: Full Precision Optimization and Quantization Optimization.
+
+Full precision optimization includes any changes to the model in the floating-point precision domain, for example Equalization [Meller2019], TSE [Vosco2021] and pruning.
+
+It also applies any model modifications from the model script, such as color conversions or adding post-processing layers.
+
+The next step, quantization, includes compressing the model from floating point to integer representation of the weights
+(4/8/16-bits) and activations (8/16-bits) and algorithms to improve the model’s accuracy, such as IBC [Finkelstein2019],
+AdaRound [Nagel2020], and QFT [Finkelstein2022]. Both steps may degrade the model accuracy, therefore, evaluation is
+needed to verify the model accuracy after each step.
+
+Next, call the model optimization API to generate an optimized model. To obtain best performance it is recommended to
+use a GPU machine and a dataset with at least 1024 entries for calibration, which is used to gather activation
+statistics in the inputs/outputs of each layer. This data is used to optimize the accuracy of the final model. This
+statistic is being used to map the floating-point values into their integer representation, (a.k.a quantization). Use
+high quality calibration data (that represents well the validation dataset and the real-life scenario) is crucial for
+obtaining good accuracy. Supported calibration data types are: Numpy array with shape: [BxHxWxC], NPY file of a Numpy
+array with shape: [BxHxWxC], directory of Numpy files with each shape: [HxWxC] and tf.data.Dataset object with expected
+return value of: [{layer_name: input}, _].
+
+Finally, it is necessary to verify the accuracy of the optimized model to validate the process was successful. In case
+of large degradation (that doesn’t meet the accuracy requirement), re-try the optimization with increased optimization
+level. Optimization and Compression levels allowing the control of the model optimization effort and the model memory
+footprint. For quick iterations it is recommended to start with the default setting of the model optimizer
+(optimization_level=2, compression_level=1). However, when moving to production, work at the highest optimization level
+(optimization_level=4) to achieve optimal accuracy. With regards to compression, users should increase it when the
+overall throughput/latency of the application is not satisfactory. Note that increasing compression will have negligible
+effect on power-consumption so the motivation to work with higher compression level is mainly due to FPS
+considerations. To verify the accuracy of the quantized model, it is recommended to use the SDK_QUANTIZED emulator. Note
+that the quantized model is not bit-exact with the Hailo hardware but provides good and fast approximation of the model
+accuracy.
+
+Known issue: Due to known installation issues with Hailo’s Docker, GPU usage is possible only when Tensorflow packages
+are imported before any of Hailo’s DFC packages (e.g. client runner, inference context).
+
+** Model Optimization Flavors
+
+The optimize() method serves as the model optimization API. This API requires sample dataset (typically >= 1024), which
+is used to collect statistics. After the statistics are collected, they are used to quantize the weights and
+activations, that is, map the floating point values into integer representation. Hailo’s quantization scheme uses
+uniformly distributed bins and optimizes for the best trade-off between range and precision.
+
+Before calling the optimize() API, it is worth considering calling the load_model_script() to load a model script (.alls
+file) that includes commands that modify the model, affect the basic quantization flow and additional algorithms to
+improve the accuracy and optimize the running time.
+
+To control the optimization grade, it is recommended to set the optimization_level argument with the
+model_optimization_flavor command, which will obtain values of 0-4 and control which quantization algorithms will be
+enabled. Using higher optimization level means the model optimization tool will use more advanced algorithms which are
+expected to achieve a better accuracy but will take longer to run. Note that optimization levels 2, 4 require at least
+1024 images to run and optimization level 3 requires 256. The default setting is optimization_level=2 unless GPU is not
+available, or the dataset is not large enough (less than 1024). To reduce the running time, the optimization process
+uses multiple GPUs when available. To avoid using multiple GPUs use the model_optimization_config command. For
+reference, those are the expected running times for optimizing ResNet-v1-50 with compression_level=4 using Nvidia A4000
+GPU:
+
+optimization_level=0: 59s
+optimization_level=1: 206s
+optimization_level=2: 256s
+optimization_level=3: 2828s
+optimization_level=4: 11002s
+
+To control the compression degree, use the compression_level argument through the model_optimization_flavor command,
+which will obtain values of 0-5 and control the percentage of weights that are quantized to 4-bits (default is using
+8-bit precision for weights quantization). Using higher compression level means the compression will be more aggressive
+and accuracy may be degraded. To recover the accuracy loss, it is recommended to use a higher optimization level as
+well. High compression rate improves the fps especially for large networks (more than 20M parameters) or when used in a
+pipeline. The default setting is Compression_level=1.
+
+
+** Measurements:
+An example of the degradations for the YOLOv5m model over various flavor settings. Reported degradations are mAP scores
+over a validation set of 5k samples from the COCO2017 dataset.
+
+** Debugging Accuracy
+
+If the quantization accuracy is not sufficient, any of the following methods should be used (after each step, to
+validate the accuracy of your model):
+
+1. Make sure there are at least 1024 images in the calibration dataset and machine with a GPU.
+2. Validate the accuracy of the model in ~hailo_sdk_common.targets.infer_wrapper.InferenceContext.SDK_FP_OPTIMIZED emulator to ensure pre and post processing are used correctly. Common pitfalls includes mishandling of preprocessing (for example, data normalization) or usage of the wrong data type for calibration.
+3. Usage of BatchNormalization is crucial to obtain good quantization accuracy because it reduces the activation ranges throughout the network, and therefore it is highly recommended to use it during training.
+4. Run the layer noise analysis tool to identify the source of degradation. For example, using the CLI command:
+   hailo analyze-noise har_path –data-path data_path
+5. If you have used **compression_level**, lower its value (the default is 0). For example, use the following command in the model script:
+   model_optimization_flavor(compression_level=1)
+6. Configure higher **optimization_level** in the model script, that activates more optimization algorithms and experiment with different optimization levels. For example:
+   model_optimization_flavor(optimization_level=4)
+7. Configure 16-bit output. Note that using 16-bit output affects the output BW from the Hailo device. For example, using the following model script command
+   quantization_param(output_layer1, precision_mode=a16_w16)
+8. Configure 16-bit on specific layers that are sensitive for quantization. Note that if the activation function is not
+   linear/relu/leaky the accuracy might be limited by the activation precision. In addition, note that using 16-bit
+   affects the throughput obtained from the Hailo device. For example, using the following model script command:
+   quantization_param(conv1, precision_mode=a16_w16)
+9. Try to run with activation clipping using the following model script commands:
+   model_optimization_config(calibration, calibset_size=512), and pre_quantization_optimization(activation_clipping, layers={*}, mode=percentile, clipping_values=[0.01, 99.99])
+10. Use more data and longer optimization process in Finetune, for example:
+    post_quantization_optimization(finetune, policy=enabled, learning_rate=0.0001, epochs=8, dataset_size=4000)
+11. Use different loss type in Finetune, for example:
+    post_quantization_optimization(finetune, policy=enabled, learning_rate=0.0001, epochs=8, dataset_size=4000,
+    loss_types=[l2, l2, l2, l2])
+
+
+** Model API
+The model script is loaded before running the model optimization by using the load_model_script().
+
+The model script supports model modification commands, which are processed on optimize():
+
+model_modification_commands
+
+In addition, the model script supports 5 optimization commands:
+
+model_optimization_flavor
+model_optimization_config
+quantization_param
+pre_quantization_optimization
+post_quantization_optimization
+model_modification_commands
+
+The model script supports the following model modification commands:
+
+input_conversion
+transpose
+normalization
+nms_postprocess
+change_output_activation
+logits_layer
+set_seed
+resize
+
+** model_optimization_flavor
+
+Configure the model optimization effort by setting compression level and optimization level. The flavor’s algorithm will behave as default, any algorithm-specific configuration will override the flavor’s default config
+
+Default values:
+compression_level: 1
+optimization_level: 2 for GPU and 1024 images, 1 for GPU and less than 1024 images, and 0 for CPU only.
+batch_size: check default of each algorithm (usually 8 or 32)
+Optimization levels: (might change every version)
+-100 nothing is applied - all default algorithms are switched off
+0 - Equalization
+1 - Equalization + Iterative bias correction
+2 - Equalization + Finetune with 4 epochs & 1024 images
+3 - Equalization + Adaround with 320 epochs & 256 images on all layers
+4 - Equalization + Adaround with 320 epochs & 1024 images on all layers
+Compression levels: (might change every version)
+0 - nothing is applied
+1 - auto 4bit is set to 0.2 if network is large enough (20% of the weights)
+2 - auto 4bit is set to 0.4 if network is large enough (40% of the weights)
+3 - auto 4bit is set to 0.6 if network is large enough (60% of the weights)
+4 - auto 4bit is set to 0.8 if network is large enough (80% of the weights)
+5 - auto 4bit is set to 1.0 if network is large enough (100% of the weights)
+Example commands:
+
+model_optimization_flavor(optimization_level=4)
+model_optimization_flavor(compression_level=2)
+model_optimization_flavor(optimization_level=2, compression_level=1)
+model_optimization_flavor(optimization_level=2, batch_size=4)
+Parameters:
+
+Parameter
+Values
+Default
+Required
+Description
+batch_size
+int; 1<=x
+(Read command doc)
+False
+Batch size for the algorithms (adaround, finetune, calibration)
+compression_level
+int; 0<=x<=5
+(Read command doc)
+False
+Compression level, higher is better but increases degradation, improves fps and latency
+optimization_level
+int; -100<=x<=4
+(Read command doc)
+False
+Optimization level, higher is better but longer, improves accuracy
+model_optimization_config
+
+compression_params
+negative_exponent
+globals
+calibration
+checker_cfg
+compression_params
+
+This command controls layers 4-bit and 16-bit quantization. In 4-bit mode, it reduces some layers’ precision mode to a8_w4. The values (between 0 and 1 inclusive) represent how much of the total weight memory usage you want to optimize to 4bit. When the value is 1, all the weights will be set to 4bit, when 0, the weights won’t be modified. The 16-bit mode is supported only when setting on the entire network (setting 16-bit value of 1) and without using 4-bit (setting 4-bit value to 0).
+
+Example command:
+
+# Optimize 30% of the total weights to use 4bit mode
+model_optimization_config(compression_params, auto_4bit_weights_ratio=0.3)
+Note
+
+If you manually set some layers’ precision_mode using quantization_param, the optimization will take it into account, and won’t set any weight back to 8bit
+Note
+
+If you set 16-bit quantization, all layers activations and weights are quantized using 16 bits. In this case, explicit configuration of layer bias mode is not allowed.
+Parameters:
+
+Parameter
+Values
+Default
+Required
+Description
+auto_4bit_weights_ratio
+float; 0<=x<=1
+0
+False
+Set a ratio of the model’s weights to reduce to 4bit
+auto_16bit_weights_ratio
+float
+0
+False
+Set a ratio of the model’s weights to reduce to 16bit
+negative_exponent
+
+During the process of quantization, certain layers may experience bit loss, resulting in reduced precision of the output. To mitigate this issue, this command can be enabled the addition of extra layers. by setting rank to 1 this layer introduces a helper layer that mitigates the the bits lost in the quantized output this can cause a decrease on the FPS of the network. by setting rank to 0 no layer will be introduces and the loss of bits will be delegated to the output.
+
+Example commands:
+
+# This will enable the split of conv3 into two layers to not lose precision by a negative exponent >= 1
+model_optimization_config(negative_exponent, layers=[conv3], split_threshold=1 rank=1)
+Note
+
+This operation does modify the structure of the model’s graph
+Parameters:
+
+Parameter
+Values
+Default
+Required
+Description
+split_threshold
+int; 0<x
+2
+False
+Split the layer at the given negative exponent.
+rank
+int; 0<=x<=1
+1
+False
+How many new layers should be added to the model
+auto_clip
+{allowed, enabled, disabled}
+disabled
+False
+Clip the range of the accumulator.
+auto_remove_offset
+{allowed, enabled, disabled}
+disabled
+False
+Remove Offsets that are not reach by the range on calibrations.
+globals
+
+Model configuration during the quantization that didn’t fit anywhere else…
+
+Example command:
+
+model_optimization_config(globals, gpu_policy=auto, max_elementwise_feed_repeat=2)
+Parameters:
+
+Parameter
+Values
+Default
+Required
+Description
+multiproc_policy
+{allowed, enabled, disabled}
+allowed
+False
+Select the multiprocessing policy in optimization flow
+calibration
+
+During the quantization process, the model will be inferred with small dataset for calibration purposes. The calibration can be configured here. (This replaces the calib_num_batch and batch_size arguments in quantize() API)
+
+Example command:
+
+model_optimization_config(calibration, batch_size=4, calibset_size=128)
+Parameters:
+
+Parameter
+Values
+Default
+Required
+Description
+batch_size
+int; 0<x
+8
+False
+Batch size used during the calibration inference
+calibset_size
+int; 0<x
+64
+False
+Data items used during the calibration inference
+checker_cfg
+
+Checker Config will generate information about the quantization process using the layer analysis tool.
+
+Example commands:
+
+# This will disable the algorithm
+model_optimization_config(checker_cfg, policy=disabled)
+Note
+
+This operation does not modify the structure of the model’s graph
+Parameters:
+
+Parameter
+Values
+Default
+Required
+Description
+policy
+{enabled, disabled}
+enabled
+False
+Enable or disable the checker algorithm during the quantization process.
+dataset_size
+int; 0<x
+16
+False
+Number of images used for profiling.
+batch_size
+int; 0<x
+None
+False
+Uses the calibration batch_size by default. Number of images used together in each inference step.
+analyze_mode
+{simple, advanced}
+simple
+False
+The analysis mode that will be used during the algorithm execution (simple/advanced). Simple only execute analysis on the fully quantize net, while advanced also execute layer by layer analysis. Default is simple.
+batch_norm_checker
+bool
+True
+False
+Set whether the algorithm should display a batch normalization warning message when the gathered layer statistics differ from the expected distribution. Default is True.
+quantization_param
+
+The syntax of each quantization_param command in the script is as follows:
+
+quantization_param(<layer>, <parameter>=<value>)
+For example
+
+quantization_param(conv1, bias_mode=double_scale_initialization)
+Multiple parameters can be assigned at once, by simply adding more parameter-value couples, for example:
+
+quantization_param(conv1, bias_mode=double_scale_initialization, precision_mode=a8_w4)
+Multiple layers can be assigned at once when using a list of layers:
+
+quantization_param([conv1, conv2], bias_mode=double_scale_initialization, precision_mode=a8_w4)
+Glob syntax is also supported to change multiple layers at the same time. For example, to change all layers whose name starts with conv, use:
+
+quantization_param({conv*}, bias_mode=double_scale_initialization)
+The available parameters are:
+
+bias_mode
+precision_mode
+quantization_groups
+force_range_out
+max_elementwise_feed_repeat
+max_bias_feed_repeat
+null_channels_cutoff_factor
+output_encoding_vector
+gpu_policy
+bias_mode
+
+Sets the layer’s bias behavior, there are 2 available bias modes. The modes are:
+
+single_scale_decomposition when set, the bias is represented by 3 values: UINT8*INT8*UINT4.
+double_scale_initialization when set, the layer use 16-bit to represent the bias weight of the layer
+Some layers are 16-bit by default (for example, Depthwise), while others are not. Switching a layer to 16-bit, while improving quantization, can have a slightly adverse effect on allocation. If a network exhibits degradation due to quantization, it is strongly recommended to set this parameter for all layers with biases.
+
+All layers that have weights and biases support the double_scale_initialization mode.
+
+Example command:
+
+quantization_param(conv3, bias_mode=double_scale_initialization)
+Changed in version 2.8: This parameter was named use_16bit_bias. This name is now deprecated.
+
+Changed in version 3.3: double_scale_initialization is now the default bias mode for multiple layers.
+
+precision_mode
+
+Precision mode sets the bits available for the layers’ weights and activation representation. There are three precision modes that could be set on the model layers using a model script command:
+
+a8_w8 - which means 8-bit activations and 8-bit weights. (This is the default)
+a8_w4 - which means 8-bit activations and 4-bit weights. Can be used to reduce memory consumption. Supported on all layers that have weights. Compression levels automatically assigns 4-bit to layers in the model, according to the level.
+a16_w16 - set 16-bit activations and weights to improve accuracy results. Supported on three cases:
+
+On any output node (output_layer_X)
+On any supported node(s), see the list below
+On the full model, in case all its layers are supported (Hailo-8 family only)
+Example commands:
+
+quantization_param(conv3, precision_mode=a8_w4) # A specific 4bit layer
+quantization_param(output_layer1, precision_mode=a16_w16) # A specific 16bit output layer
+quantization_param([conv1, maxpool2], precision_mode=a16_w16) # Multiple 16bit layers
+model_optimization_config(compression_params, auto_16bit_weights_ratio=1) # Full 16-bit network, in case all layers are supported
+16-bit precision is supported on the following layers:
+
+Activations
+Average Pooling
+Concat
+Const Input
+Convolution
+Deconvolution
+Depth to Space
+Depthwise Convolution
+Elementwise Add / Sub*
+External Padding
+Feature Shuffle
+Feature Split
+Fully Connected (dense) [its output(s) must also be 16-bit, or model output layers]
+Max Pooling
+Normalization
+Output Layer
+Reduce Max*
+Reduce Sum*
+Resize*
+Reshape
+Shortcut
+Slice
+Space to Depth
+Note
+
+Layers with (*) are supported as long as they are not part of a Softmax chain.
+Note
+
+It is recommended to use Finetune when using 4-bit weights.
+max_bias_feed_repeat
+
+The range is 1-32 (integer only) and the default value is 32.
+
+This parameter determines the precision of the biases. A lower number will result in higher throughput at the cost of reduced precision. This parameter can be switched to 1 for all or some layers, in order to see if higher throughput can be achieved. If this results in high quantization degradation, the source of the degradation should be examined and this parameter should be increased for that layer.
+
+This parameter is not applicable for layers that use the double_scale_initialization bias mode.
+
+Example command:
+
+quantization_param(conv5, max_bias_feed_repeat=1)
+quantization_groups
+
+The range is 1-4 (integer only) and the default value is 1.
+
+This parameter allows splitting weights of a layer into groups and quantizing each separately for greater accuracy. When using this command, the weights of layers with more than one quantization group are automatically sorted to improve accuracy.
+
+Using more than one group is supported only by Conv and Dense layers (not by Depthwise or Deconv layers). In addition, it will not be supported if the layers are of conv-and-add kind or rather the last layer of the model (or last layers if there are multiple outputs).
+
+Example command:
+
+quantization_param(conv1, quantization_groups=4)
+force_range_out
+
+This command forces the specified range to the output of given layers in the quantization process.
+
+The expected value for this parameter is a pair of floats [min, max] value. min<=0; max>=0; min<max. Zero must be within the specified range.
+
+Example command:
+
+quantization_param(conv1, force_range_out=[0, 1])
+max_elementwise_feed_repeat
+
+This command is applicable only for conv-and-add layers. The range is 1-4 (integer only) and the default value is 4.
+
+This parameter determines the precision of the elements in the “add” input of the conv-and-add. A lower number will result in higher throughput at the cost of reduced precision. For networks with many conv-and-add operations, it is recommended to switch this parameter to 1 for all conv-and-add layers, to determine if it’s possible to achieve higher throughput. If this results in high quantization degradation, the source of the degradation should be examined and this parameter should be increased for that layer.
+
+Example command:
+
+quantization_param(conv5, max_elementwise_feed_repeat=1)
+null_channels_cutoff_factor
+
+This command is applicable only for layers with fused batch normalization. The default value is 1e-4.
+
+This is used to zero-out the weights of the so called “dead-channels”. These are channels whose variance is below a certain threshold. The low variance is usually a result of the activation function eliminating the results of the layer (for example, a ReLU activation that zeros negative inputs). The weights are zeroed out to avoid outliers that shift the dynamic range of the quantization but do not contribute to the results of the network. The variance threshold is defined by null channels_cutoff_factor * bn_epsilon, where bn_epsilon is the epsilon from the fused batch normalization of this layer.
+
+Example command:
+
+quantization_param(conv4, null_channels_cutoff_factor=1e-2)
+output_encoding_vector
+
+This command changes the last layer’s output format, to include a different multiplacative scale for each feature. It raises the accuracy of the model in some cases, in the expense of slightly higher CPU utilization, since the output tensor has to be multiplied with different factor per feature when converting the model outputs back from uint8 or uint16 to floating point precision (a.k.a dequantization).
+
+This command mostly helps when channels with different ranges are concatenated together (for example, some features represent class, and others represent scores).
+
+This command is not available on the following cases:
+
+Output muxing (an internal feature) has to be disabled: allocator_param(enable_muxer=False).
+When the last layer is a Softmax, NMS, or Resize.
+When HailoRT-postprocess is used:
+nms_postprocess model script command when engine` is other than nn_core.
+logits_layer model script command.
+Example command:
+
+model_optimization_config(globals, output_encoding_vector=enabled)
+allocator_param(enable_muxer=False)
+gpu_policy
+
+To enhance your model’s inference capabilities, our client runner supports utilizing multiple GPUs. This functionality accommodates diverse computational needs by offering four distinct modes of operation: auto, data_parallelization, model_parallelization, and single. Here’s a succinct overview of each mode:
+
+data_parallelization: Run on parallel data configuration where each gpu will run the same model with different data, batch size will be the same for each gpu. This configuration operates in a data parallel manner. It deploys the same model across multiple GPUs, with each GPU handling a different segment of the data. The batch size remains consistent across all GPUs, ensuring parallel processing of data batches.
+model_parallelization: In contrast to the data parallelization approach, the model parallelization mode employs a model parallel strategy. The model is segmented and distributed across multiple GPUs, with different parts of the model running on different GPUs. This setup is beneficial for large models that exceed the memory capacity of a single GPU.
+single: Designed for simplicity, the single mode confines the inference process to just one GPU, regardless of the number of available GPUs. This mode is particularly useful for tasks that do not require extensive parallel processing capabilities.
+auto: Default configuration. As the default setting, the auto mode intelligently determines the optimal GPU usage strategy based on the available resources and the specific requirements of the task at hand. It defaults to data_parallelization mode if the conditions allow, offering a balance between performance and resource utilization.”
+Example command:
+
+runner = ClientRunner(har=model_path)
+with runner.infer_context(InferenceContext.SDK_NATIVE, gpu_policy=DistributionStrategy.DATA_P) as ctx:
+    output = runner.infer(ctx, input_data)
+
+
+** pre_quantization_optimization
+
+All the features of this command optimize the model before the quantization process. Some of these commands modify the model structure, and occur before the rest of the commands.
+
+The algorithms are triggered in the following order:
+
+dead_channels_removal
+zero_static_channels
+zero_static_channels per-layer
+se_optimization
+equalization
+equalization per-layer
+dead_layers_removal
+weights_clipping
+activation_clipping
+ew_add_fusing
+layer_decomposition
+smart_softmax_stats
+defuse
+resolution_reduction
+resolution_reduction per-layer
+global_avgpool_reduction
+add_shortcut_layer
+layer_norm_decomposition
+matmul_correction
+matmul_equalization
+matmul_decomposition
+switch_concat_with_add
+split_ew_mult_by_bit_significance
+use_prequantized_weights
+conv_decomposition
+split_fused_activation
+quarot
+conv_a16_w4
+    
+** post_quantization_optimization
+
+All the features of this command optimize the model after the quantization process.
+
+post_quantization_optimization(<feature>, <**kwargs>)
+The features of this command are:
+
+bias_correction
+bias_correction per-layer
+train_encoding
+finetune
+adaround
+adaround per-layer
+mix_precision_search
