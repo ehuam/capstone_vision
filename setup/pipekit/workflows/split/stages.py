@@ -10,9 +10,7 @@ only if it contains split.json. split.json is written last, atomically.
 import json
 import os
 import re
-import shlex
 import shutil
-import subprocess
 import sys
 import time
 from dataclasses import asdict, dataclass
@@ -20,9 +18,11 @@ from pathlib import Path
 from typing import Optional
 
 from pipekit.core.hashing import sha256_file
+from pipekit.core.proc import run_logged
 from pipekit.core.stage import Stage
 from pipekit.graph.boundary import SplitSearchError, search_cut
 from pipekit.graph.onnx_adapter import graph_from_onnx
+from pipekit.hailo.dfc import dfc_env
 from pipekit.models.contract import Contract
 from pipekit.models.split import (
     ExtractedSplit,
@@ -53,24 +53,6 @@ def file_fact(path: Path) -> FileFact:
         sha256_file(path),
         path.stat().st_size
     )
-
-def run_logged(
-        cmd: tuple[str, ...] | list[str],
-        cwd: Path,
-        log: Path,
-        stdin: str = ""
-) -> tuple[int, str]:
-    cmd_list = list(cmd)
-    out = subprocess.run(
-        cmd_list,
-        cwd=cwd,
-        input=stdin,
-        capture_output=True,
-        text=True
-    )
-    text = out.stdout + out.stderr
-    log.write_text("$ " + shlex.join(cmd_list) + "\n" + text) # copy-pasteable 
-    return out.returncode, text
 
 def name_unnamed_nodes(src: Path, dst: Path) -> tuple[Path, int]:
     """
@@ -176,7 +158,7 @@ class DfcParseOracle:
         )
         cmd = args.to_cmd()
         stdin = "" if args.auto_accept else "n\n" # decline DFC's prompt
-        rc, text = run_logged(cmd, d, d / "parse.log", stdin=stdin)
+        rc, text = run_logged(cmd, d, d / "parse.log", stdin=stdin, env=dfc_env(self.ctx))
         
         if rc == 0 and har_path.exists():
             self.accepted_har = har_path
