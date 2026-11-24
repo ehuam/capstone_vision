@@ -1,0 +1,3 @@
+ARTIFACT_ROOT=/data
+MODEL_CACHE=/home/max/capstone/models
+DFC_BIN=/home/max/envs/hailo-dfc/bin
