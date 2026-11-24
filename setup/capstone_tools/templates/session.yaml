@@ -1,0 +1,37 @@
+"""
+# Session file for record.py: one file per sitting, one entry per take under `takes`.
+#   python record.py --config sessions/calib_01.yaml --take 1
+# Any command-line flag overrides the value here (e.g. --seconds 30).
+"""
+session: calib_01            # calib_NN / eval_NN / pilot label (letters, digits, _ or -)
+kind: calibration            # pilot | calibration | evaluation
+subject: P01                 # subject code(s) only, e.g. P01 or P01,P02; names live outside git
+lighting: halo100_5600       # lighting preset label
+lux: null                    # Sekonic reading at the mark, if taken
+cameras:                     # camera key -> rotation that makes the raw frame upright
+  front: cw                  # none | cw | ccw | 180
+  side: cw
+exposure_us: 5000
+iso: 150
+focus: 116
+wb: 5600
+kbps: 20000
+rig:                         # free-form facts about the setup, copied into every manifest
+  lights: "Halo 300x x2, 100%, 5600K, out of frame; room lights off"
+  mark: "one square farther from the side camera; tape at centre"
+  probe: {front_luma: null, side_luma: null, cv_pct: null}   # flicker_probe at 5000/150
+notes: ""
+takes:
+  - take: 1
+    move: bachata_set        # short label, used in the folder name
+    moves: [bachata_basic, bachata_side_basic, body_roll, feet]
+    song: ""                 # title - artist
+    bpm: 130
+    orientation: front       # camera the dancer faces
+    grid_cell: ""
+    seconds: 120
+    outfit:
+      top: black_tshirt
+      bottom: dark_jeans
+      shoes: {type: dance, sole_color: tan, upper_color: black, name: ""}
+    notes: ""
