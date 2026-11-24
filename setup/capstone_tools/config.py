@@ -42,8 +42,8 @@ class CameraEndpoint:
 
 
 CAMERAS: Dict[str, CameraEndpoint] = {
-    "side2": CameraEndpoint(
-        name="OAK-D Front (S1)",
+    "s1": CameraEndpoint(
+        name="OAK-D S1 (parked)",
         target_ip="192.168.85.101",
         mac_bytes=b"\x44\xa9\x2c\x3e\x35\x1c",
         mac_str="44:a9:2c:3e:35:1c",
@@ -56,8 +56,8 @@ CAMERAS: Dict[str, CameraEndpoint] = {
         mac_str="44:a9:2c:3f:30:8f",
         switch_port="1/0/1",
    ),
-        "front": CameraEndpoint(
-        name="OAK-D Side 2 (S2-New)",
+    "front": CameraEndpoint(
+        name="OAK-D front (S2)",
         target_ip="192.168.85.103",
         mac_bytes=b"\x44\xa9\x2c\x3e\xfd\xad",
         mac_str="44:a9:2c:3e:fd:ad",

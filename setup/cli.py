@@ -356,8 +356,8 @@ def main():
   p_stream = subparsers.add_parser(
       "stream", help="Concurrent live-pipeline test: fps, drops, bandwidth."
   )
-  p_stream.add_argument("--cam", default="side,side2",
-                        help="both (all configured), or comma list, e.g. side,side2")
+  p_stream.add_argument("--cam", default="front, side",
+                        help="both (all configured), or comma list, e.g. front,side")
   p_stream.add_argument("--seconds", type=int, default=10)
   p_stream.add_argument("--rgb", type=str, default="1280x720",
                         help="RGB resolution WxH (default: 1280x720).")
