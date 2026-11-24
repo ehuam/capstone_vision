@@ -12,7 +12,7 @@ def dfc_env(ctx: StageContext) -> dict[str, str]:
     """
     Environment for one DFC subprocess, decided per contract, not per machine.
     - always runs as if the DFC venv were activated (its bin/ first on PATH, VIRTUAL_ENV set),
-+      so DFC never sees the env pipekit itself runs from (its first-run check reads PATH)
+      so DFC never sees the env pipekit itself runs from (its first-run check reads PATH)
     - contract needs no GPU -> hide every GPU (also keeps CPU results host-independent)
     - contract needs a GPU  -> keep what the machine or scheduler set
                                (AWS: all GPUs; Slurm: the allocation)
