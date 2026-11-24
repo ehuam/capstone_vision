@@ -1,0 +1,254 @@
+#+TITLE: DFC Phase 0: Tests 2 to 5 (levels 1 and 2 on CPU, RTMPose, compile time)
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-11-24 Tue>
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+Related: [[file:claude/dfc_phase0_smoke_test.org]] (purpose, environment fixes, test 1),
+[[file:claude/session_log_2026-11-24.org]] (session chronology),
+[[file:hailo_dfc_workstation_bringup.org]] (DFC env).
+Host: VM 102 (=capstone-ws=), 16 vCPU i9-13900H, 47 GB RAM, GPU hidden
+(=CUDA_VISIBLE_DEVICES=-1=). DFC 3.34.0, =hw_arch= hailo8. Times are the VM clock.
+Conventions: "(likely)" marks an interpretation not yet confirmed; "(estimate)" marks a
+number extrapolated, not measured.
+
+* 1. Summary
+| Test | What                          | Model        | Result | Key number |
+|------+-------------------------------+--------------+--------+------------|
+|    1 | Level 0, ratio 0.3 (see smoke-test doc) | yolov8n | Pass | 33 s; ratio 0.31 |
+|    2 | Level 1 on CPU, ratio 0, 256 images | yolov8n | Pass, not reduced | 311 s |
+|    3 | Level 2 on CPU, ratio 0, 1,024 images | yolov8n | Pass, not reduced | 1,504 s (25 min) |
+|    4 | Compile on CPU (test 1's HAR) | yolov8n      | Pass   | 4 min 45 s; 2 contexts |
+|    5 | Level 0, ratio 0.3, ImageNet normalization | rtmpose_m | Pass (mechanics) | 45 s; SNR 5.0 dB |
+
+Headline findings:
+1. Levels 0, 1 and 2 all run on CPU without DFC lowering the level. Levels 3 and 4
+   (AdaRound, 320 epochs) were not tested and are treated as GPU-only.
+2. Each level has a distinct fingerprint in the log (section 6), usable as the
+   effective-level gate in the optimize workflow.
+3. The SNR printed by =smoke_api.py= matches DFC's own Layer Noise Analysis within about
+   1 dB, so the metric and the output order are validated.
+4. RTMPose's 4-bit weights land in only two layers, and its backbone output arrives as
+   =[N, 1, 48, 26]=, not the cut tensor's =1x26x8x6= layout.
+5. YOLOv8n needs two contexts on Hailo-8 at level 0 / ratio 0.3 (single-context mapping
+   failed), which will affect throughput. Context count must be recorded per compile.
+
+* 2. Common setup
+- Script: =~/scripts/capstone_vision/setup/smoke_api.py HAR LEVEL RATIO N [--mean] [--std]=
+  (DFC Python API: =ClientRunner= load, model script, =optimize()=, =save_har()=, then
+  NATIVE / FP_OPTIMIZED / QUANTIZED emulators on the first 4 calibration frames).
+- Calibration data: random values 0 to 255 as float32, =numpy.random.default_rng(0)=. This
+  checks mechanics and cost only; SNR values are not accuracy results.
+- Model script pattern:
+#+begin_example
+normalization1 = normalization(MEAN, STD)
+model_optimization_flavor(optimization_level=LEVEL, compression_level=0)
+model_optimization_config(compression_params, auto_4bit_weights_ratio=RATIO)
+model_optimization_config(calibration, calibset_size=N)
+#+end_example
+- Each test runs in its own folder under =~/dfc-test/api/= so =hailo_sdk.client.log= files
+  do not mix. All after =workon-hailo= (GPU hidden; confirmed by =CUDA_ERROR_NO_DEVICE=).
+- HARs: schema-2 splits (network names = model names), except test 4, which compiled
+  test 1's optimized HAR (schema-1 names, =net_00_source=).
+
+* 3. Test 2: level 1 on CPU (yolov8n)
+** Command (06:25)
+#+begin_src sh
+mkdir -p ~/dfc-test/api/n_l1 && cd ~/dfc-test/api/n_l1
+python ~/scripts/capstone_vision/setup/smoke_api.py \
+  /data/splits/yolov8n_pose_640/5285770169457dce/backbone.har 1 0 256 2>&1 | tee run.log
+grep -E "Starting|skipped|optimization level|reduc" hailo_sdk.client.log
+#+end_src
+
+** Results
+| Item                     | Value |
+|--------------------------+-------|
+| Total optimize time      | 311 s |
+| Calibration              | 256 entries, 22.93 s |
+| Bias Correction          | ran: 81 blocks, 3 min 44.72 s; "will use up to 4.61 GB of storage space" |
+| Layer Noise Analysis     | ran: 44.27 s (skipped at level 0) |
+| Skipped                  | MatmulDecompose, LayerNorm Decomposition, Matmul Equalization, Finetune encoding, Adaround, Quantization-Aware Fine-Tuning |
+| Level reduced?           | No |
+| Normalization gate       | Same values as test 1 (7e-7 to 2.2e-6) |
+| Output                   | =smoke_l1_r0.0.har= |
+Notes:
+- "oneDNN supports DT_INT64 only on platforms with AVX-512" during noise analysis is a
+  harmless fallback notice.
+- Disk check after this test: =/= (and =/tmp=) 150 GB free, =/data= 735 GB free.
+
+* 4. Test 3: level 2 on CPU (yolov8n)
+** Command (07:01)
+#+begin_src sh
+mkdir -p ~/dfc-test/api/n_l2 && cd ~/dfc-test/api/n_l2
+timeout 30m python ~/scripts/capstone_vision/setup/smoke_api.py \
+  /data/splits/yolov8n_pose_640/5285770169457dce/backbone.har 2 0 1024 2>&1 | tee run.log
+#+end_src
+
+** Results
+| Item                         | Value |
+|------------------------------+-------|
+| Total optimize time          | 1,504 s (25 min 4 s), under the 30-minute cap |
+| Calibration                  | 1,024 entries, 1 min 8.59 s |
+| Quantization-Aware Fine-Tuning | ran: 4 epochs x 128 steps, 1,024 entries, 22 min 47.03 s (about 3 s/step; epochs 374, 329, 331, 331 s) |
+| Total distillation loss by epoch | 1.0197, 1.0455, 0.8938, 0.8720 |
+| Layer Noise Analysis         | ran: 48.07 s |
+| Skipped                      | Bias Correction, Adaround, Finetune encoding (plus the same structural steps as test 2) |
+| Level reduced?               | No |
+| Output                       | =smoke_l2_r0.0.har= |
+Notes:
+- Level 2 does not include Bias Correction: the levels are not cumulative.
+- "oneDNN supports DT_INT32 only on platforms with AVX-512": harmless fallback notice.
+
+* 5. Test 5: RTMPose-m at level 0, ratio 0.3
+** Command (07:48)
+#+begin_src sh
+mkdir -p ~/dfc-test/api/rtm_l0 && cd ~/dfc-test/api/rtm_l0
+python ~/scripts/capstone_vision/setup/smoke_api.py \
+  /data/splits/rtmpose_m_halpe26_256x192/f901f7e0d2337c8a/backbone.har 0 0.3 64 \
+  --mean 123.675,116.28,103.53 --std 58.395,57.12,57.375 2>&1 | tee run.log
+grep -E "Assigning 4bit|Ratio of weights" hailo_sdk.client.log
+#+end_src
+
+** Results
+| Item                       | Value |
+|----------------------------+-------|
+| Input layer / shape        | =rtmpose_m_halpe26_256x192/input_layer1=, 256x192x3 |
+| Normalization              | ImageNet mean/std on RGB (values as in =pose_smoke.py=) |
+| Total optimize time        | 45 s; calibration 64 entries, 13.02 s |
+| 4-bit layers               | 2: =conv36= (2,654.21k params), =conv41= (1,327.10k params) |
+| 4-bit ratio                | 0.30 requested, 0.30 achieved |
+| Implied total weights      | about 3.98M / 0.30 = 13.3M (consistent with RTMPose-m) |
+| Normalization gate         | native vs FP relative difference 2.75e-6: pass |
+| Output                     | one tensor, shape =[4, 1, 48, 26]= |
+| FP vs quant SNR            | 5.04 dB |
+| Other log notes            | "No shifts available for layer .../avgpool1/avgpool_op, using max shift instead"; activation fitting for =reduce_sum1= and =activation1= |
+
+** Interpretation
+1. The API path and the normalization line work for RTMPose as for YOLOv8.
+2. On RTMPose, a 30% ratio is two whole layers, not a spread across the network. The 5 dB
+   SNR on random data (YOLOv8n: 8 to 23 dB at the same setting) suggests RTMPose may be far
+   more sensitive to 4-bit weights. Hypothesis to test on real frames.
+3. The avgpool notice is a precision limit inside the attention block's pooling; record it
+   when analysing RTMPose results (likely).
+4. *Output layout.* The cut tensor is =1x26x8x6= (NCHW) in ONNX, but DFC returns
+   =[N, 1, 48, 26]=: the 8x6 grid flattened to 48 positions with the 26 keypoint channels
+   last. Before the host tail ONNX can run, the evaluation code must rearrange it. The
+   ordering of the 48 positions must be proven, not assumed: compare SDK_NATIVE output,
+   rearranged, with onnxruntime on =backbone.onnx= for the same input; they must agree to
+   about 1e-5. This check becomes a gate in the evaluation tooling for every model.
+
+* 6. Cross-test findings
+** Effective-level fingerprint (from =hailo_sdk.client.log=)
+| Level | Starts                                   | Skipped (relevant)                            | Source |
+|-------+------------------------------------------+-----------------------------------------------+--------|
+|     0 | Mixed Precision, Statistics Collector    | Bias Correction, Adaround, QFT, Layer Noise Analysis | tests 1, 5 |
+|     1 | + Bias Correction, Layer Noise Analysis  | Adaround, QFT                                 | test 2 |
+|     2 | + Quantization-Aware Fine-Tuning, Layer Noise Analysis | Bias Correction, Adaround       | test 3 |
+|  3, 4 | Adaround expected                         |                                               | DFC docs (confirm) |
+Equalization (listed in the DFC docs as part of level 0) never appears as a named step.
+Gate rule for the optimize workflow: level 0 must start none of Bias Correction, QFT,
+Adaround; level 1 must start Bias Correction; level 2 must start QFT; levels 3 and 4 must
+start Adaround (pattern to confirm on the GPU host).
+
+** SNR by level, yolov8n (dB, higher is better)
+Tests 2 and 3 use the same ratio (0), the same weights and the same 4 test frames, so they
+compare directly. Test 1 used ratio 0.3 and is shown for reference only.
+| Out | Role (likely)   | L0 r0.3 (test 1) | L1 r0 (test 2) | L2 r0 (test 3) | DFC L1 | DFC L2 |
+|-----+-----------------+------------------+----------------+----------------+--------+--------|
+|   0 | box, stride 8   |             15.5 |           23.0 |           27.5 |  23.15 |  27.53 |
+|   1 | score, stride 8 |             22.8 |           28.1 |           36.1 |  28.15 |  35.95 |
+|   2 | keypoints, s8   |             10.3 |           17.6 |           21.3 |  17.46 |  21.17 |
+|   3 | box, stride 16  |             13.1 |           20.7 |           26.9 |  20.82 |  27.01 |
+|   4 | score, stride 16|             12.3 |           21.1 |           28.2 |  21.13 |  28.09 |
+|   5 | keypoints, s16  |              8.4 |           16.1 |           21.9 |  16.10 |  21.73 |
+|   6 | box, stride 32  |              8.0 |           17.3 |           26.6 |  17.44 |  26.63 |
+|   7 | score, stride 32|             12.4 |           18.9 |           27.0 |  19.76 |  27.69 |
+|   8 | keypoints, s32  |              7.5 |           17.3 |           24.6 |  17.76 |  24.72 |
+- Level 2 improves every output by about 4 to 9 dB over level 1.
+- The keypoint outputs remain the lowest at every level, consistent with the test-1
+  hypothesis that keypoint regression is the most quantization-sensitive branch.
+- DFC's Layer Noise Analysis (=output_layer1= to =9=) agrees with the script within about
+  1 dB, and in the same order (DFC =output_layerK= = script output K-1).
+- Random data: directions are meaningful, absolute values are not.
+
+** CPU cost
+| Step                       | yolov8n measured | Notes |
+|----------------------------+------------------+-------|
+| Level 0 optimize (64 images)   | 33 s          | test 1 |
+| Level 1 optimize (256 images)  | 311 s         | Bias Correction dominates |
+| Level 2 optimize (1,024 images)| 1,504 s       | QFT dominates (91%) |
+| Compile                    | 4 min 45 s       | test 4 |
+Level 2 on CPU, other models (estimate, scaled by compute relative to yolov8n): rtmpose_m
+about 15 min, yolov8s about 1.3 h, rtmw_l about 1.5 to 2 h, yolov8m about 3.5 h; about
+7 h per 4-bit ratio, about 21 h for all 15 level-2 runs. Compile times for the larger
+models: to be measured on the first real compiles.
+
+* 7. Test 4: compile on CPU (yolov8n, test 1's HAR)
+** Command (07:59)
+#+begin_src sh
+cd ~/dfc-test/api/n_l0
+bash -c 'time hailo compiler smoke_l0_r0.3.har --hw-arch hailo8 --output-dir .' 2>&1 | tee compile.log
+#+end_src
+
+** Results
+| Item                       | Value |
+|----------------------------+-------|
+| Wall time                  | 4 min 44.8 s (user 16 min 12 s, sys 1 min 37 s) |
+| Single-context flow        | failed ("Recoverable single context error") |
+| Multi-context flow         | 2 contexts; resource limits 60% (control, compute, memory, aligner, APU) |
+| Partitioner                | 87 iterations, 3 min 57 s |
+| Allocation (mapping)       | successful, 4 min 29 s (limit 59 min 59 s per context) |
+| Context 0 utilization      | control 60.2%, compute 37.1%, memory 38.3% |
+| Context 1 utilization      | control 57.0%, compute 53.9%, memory 40.2% |
+| Bandwidth per frame        | inputs 9.375 Mbps, outputs 7.434 Mbps, inter-context 12.5 Mbps, DDR 0 |
+| Outputs                    | =net_00_source.hef=, =net_00_source_compiled.har= (schema-1 names) |
+| Compiler hint              | =performance_param(compiler_optimization_level=max)= for best performance, at longer compile time |
+
+** Interpretation
+1. Compile is a CPU job and fits VM 102: about 5 minutes for the smallest model.
+2. Two contexts means the chip switches between two halves of the network for every
+   frame, which lowers throughput compared with a single context (likely). Whether 4-bit
+   weights (lower memory use) bring a model back to one context is part of what the
+   compression axis can show, so the compile workflow must record the context count and
+   per-context utilization for every HEF.
+3. Keep the default compiler optimization level for the sweep so compile settings stay
+   constant across configurations. =max= is a separate, later experiment.
+4. Output file names follow the network name, so real compiles (schema-2 HARs) will be
+   named after the model, e.g. =yolov8n_pose_640.hef=.
+
+* 8. Decisions from Phase 0
+| Decision | Basis |
+|----------+-------|
+| Levels 0 and 1 run on VM 102 (CPU) | Tests 1, 2: minutes per run |
+| Levels 2 to 4 run on a GPU: HPC primary, AWS fallback | Test 3: level 2 works on CPU but takes hours for the larger models; levels 3 and 4 are AdaRound |
+| Level 2 can be moved to VM 102 explicitly as a last resort | Test 3 proves it runs; the =targets= block in the optimize YAML makes it a one-line change |
+| Compile always on CPU (VM 102) | Test 4 |
+| Optimize workflow gates: normalization (native vs FP below 1e-4), effective-level fingerprint, achieved 4-bit ratio | Tests 1 to 5 |
+| Record per optimize: achieved ratio and the 4-bit layer list, DFC's output SNRs, timings | Tests 1, 2, 3, 5 |
+| Record per compile: context count, per-context utilization, bandwidth, wall time | Test 4 |
+| Evaluation tooling gate: rearranged NATIVE output equals onnxruntime =backbone.onnx= | Test 5 |
+
+* 9. Open items
+- [ ] Confirm the Adaround fingerprint for levels 3 and 4 on the GPU host.
+- [ ] Measure compile time and context count for yolov8s/m, rtmpose_m, rtmw_l on real HARs.
+- [ ] Re-run the SNR comparison with the real calibration set and probe frames.
+- [ ] Prove the RTMPose output rearrangement (=[N,1,48,26]= to =1x26x8x6=) against onnxruntime.
+- [ ] HPC hardware check: GPU compute capability (8.x), driver (555 or newer), Apptainer, Slurm, scratch.
+
+* 10. Files
+| Path                                         | Content |
+|----------------------------------------------+---------|
+| =~/dfc-test/api/n_l1/=                       | Test 2: =run.log=, =hailo_sdk.client.log=, =smoke_result.json=, =smoke_l1_r0.0.har= |
+| =~/dfc-test/api/n_l2/=                       | Test 3: same set, =smoke_l2_r0.0.har= |
+| =~/dfc-test/api/rtm_l0/=                     | Test 5: same set, =smoke_l0_r0.3.har= |
+| =~/dfc-test/api/n_l0/compile.log=            | Test 4 compiler output |
+| =~/dfc-test/api/n_l0/net_00_source.hef=      | Test 4 HEF (from test 1's HAR) |
+| =~/dfc-test/api/n_l0/net_00_source_compiled.har= | Test 4 compiled HAR |
+
+* Activity Log
+| Date       | Entry |
+|------------+-------|
+| 2026-11-24 | Test 2 (level 1, CPU) passed: 311 s, Bias Correction runs |
+| 2026-11-24 | Test 3 (level 2, CPU) passed: 1,504 s, QFT runs, +4 to 9 dB over level 1 |
+| 2026-11-24 | Test 5 (RTMPose level 0, ratio 0.3) passed mechanics: 2 layers in 4-bit, SNR 5.0 dB, output [N,1,48,26] |
+| 2026-11-24 | Test 4 (compile) passed: 4 min 45 s, 2 contexts |
