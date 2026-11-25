@@ -1,0 +1,3 @@
+#+TITLE: ideas for minimal testing requirements
+* min test requirements
+1. environment variables are set
