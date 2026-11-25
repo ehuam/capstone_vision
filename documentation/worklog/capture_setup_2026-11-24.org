@@ -1,0 +1,241 @@
+#+TITLE: Capture Setup: Exposure, Framing and Blur Tests (2026-11-24)
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-11-24 Tue>
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+Related: [[file:claude/pilot_data_and_calibration.org]] (calibration spec, rotation item),
+[[file:lighting_acceptance_tests.org]] (T-L1 flicker procedure),
+[[file:claude/session_log_2026-11-24.org]] (same day, DFC work), the 2026-11-12 pilot session
+log (locked pilot settings, room geometry, link throughput).
+Host: VM 102 (=capstone-ws=), env =capture= unless noted. Times are the VM clock.
+Conventions: "(likely)" marks an interpretation not yet confirmed.
+
+* 1. Summary
+- Rig reconfigured to two OAK-D S2 PoE cameras named =front= and =side=; S1 parked.
+- Locked capture settings (section 2). Exposure ended at the pilot's 5,000 µs, now with
+  ISO 150 instead of 200 because the lights now reach the scene better.
+- Rotation settled: both cameras need =cw= (=transpose=1=) for an upright frame.
+- Framing fixed in four iterations: front tilted down, side panned right, lights moved
+  out of frame, dancer mark moved one square farther from the side camera.
+- A blur test (2,500 µs / ISO 300 versus 5,000 µs / ISO 150, equal brightness) favoured
+  the longer exposure on both cameras, with caveats (section 8).
+- Incident: the side camera came back from a reboot on a 100 Mbit/s link and dropped
+  frames; it cleared on the next reconnect. A stream check before every take is now a
+  requirement for the recorder.
+
+* 2. Locked capture settings
+| Parameter          | Value                                                        |
+|--------------------+--------------------------------------------------------------|
+| Exposure           | 5,000 µs                                                     |
+| ISO                | 150                                                          |
+| White balance      | 5,600 K                                                      |
+| Focus              | 116 (autofocus picked 115 front, 116 side at the mark)       |
+| Lights             | Halo 300x x2, 100%, 5,600 K, moved out of both frames; room lights off |
+| ISP adjustments    | Defaults (brightness, contrast, saturation not touched)      |
+| Rotation           | front =cw=, side =cw= (=transpose=1=)                        |
+| Cameras            | front (.103) and side (.102), both on bootloader 0.0.28 (0.0.29 available, not applied) |
+| Encoder            | H.265 Main, 20 Mbps VBR, 1 s GOP, no B-frames (unchanged)    |
+| Dancer position    | Mark one square farther from the side camera than at the start; tape at its centre |
+Brightness check: exposure x ISO is the same as 2,500 µs / ISO 300, which measured
+front 127.6 and side 142.1 mean luma on the static scene (section 4), so no new probe was
+needed for the final setting.
+
+* 3. Camera configuration change
+** Renaming
+The camera previously called =side2= (S2-New) is now =front=. The original S1 (front) is
+offline and parked under the key =s1= until it returns as a third camera.
+| Key   | Name (config)        | IP             | MAC               | Switch port | MxId               |
+|-------+----------------------+----------------+-------------------+-------------+--------------------|
+| front | OAK-D front (S2)     | 192.168.85.103 | 44:a9:2c:3e:fd:ad | 1/0/3       | 1944301091F1812600 |
+| side  | OAK-D Side (S2)      | 192.168.85.102 | 44:a9:2c:3f:30:8f | 1/0/1       | 19443010F1A7EF8B00 |
+| s1    | OAK-D S1 (parked)    | 192.168.85.101 | 44:a9:2c:3e:35:1c | 1/0/2       | (not seen)         |
+- =capstone_tools/config.py=: =front= now points at .103; =side2= removed; =s1= added for .101.
+- Defaults to change from =side,side2= to =front,side=: =record.py --cam=, =cli.py stream --cam=.
+- Pilot recordings store this camera under =side2/= folders. Its MxId (above, saved in
+  each manifest) links the old and new names; treat the MxId as the camera's identity.
+
+** Verification
+=python cli.py probe=: front and side ONLINE (0.2 ms, ARP MACs match), s1 OFFLINE as expected.
+
+* 4. Brightness and flicker probes (=flicker_probe.py=, static scene, dancer out of frame)
+Pass criteria: mean luma about 100 to 130 (150 and above treated as clipping, per the
+pilot rule), CV about 0.02%, FFT peak in the lowest bin (0.10 Hz), gaps 0.
+| Time  | Condition                                  | Camera | Exp / ISO  | Luma  | CV %  | Gaps | Result |
+|-------+--------------------------------------------+--------+------------+-------+-------+------+--------|
+| 08:34 | Initial                                     | front  | 2500 / 400 | 129.0 | 0.02  |    0 | Pass, top of range |
+| 08:35 | Initial                                     | side   | 2500 / 400 | 144.1 | 0.01  |    0 | Above range |
+| 08:36 | ISO lowered                                 | front  | 2500 / 350 | 120.3 | 0.02  |    0 | Pass |
+| 08:37 | ISO lowered                                 | side   | 2500 / 350 | 135.1 | 0.01  |    0 | Slightly high, accepted |
+| 08:57 | Lights moved out of frame                   | front  | 2500 / 350 | 130.0 | 0.02  |    0 | Pass |
+| 08:57 | Lights moved out of frame                   | side   | 2500 / 350 | 132.1 | 0.02  |    0 | Pass |
+| 09:07 | Cameras re-aimed, light moved back          | front  | 2500 / 350 | 138.1 | 0.01  |    0 | High |
+| 09:07 | Cameras re-aimed, light moved back          | side   | 2500 / 350 | 152.6 | 0.02  |  798 | Fail: 100 Mbit/s link (section 6), over 150 |
+| 09:10 | Side reconnected                            | front  | 2500 / 350 | 138.2 | 0.02  |    0 | High |
+| 09:10 | Side reconnected                            | side   | 2500 / 350 | 152.8 | 0.02  |    0 | Link OK; over 150 |
+| 09:12 | ISO lowered                                 | front  | 2500 / 300 | 127.6 | 0.02  |    0 | Pass |
+| 09:12 | ISO lowered                                 | side   | 2500 / 300 | 142.1 | 0.02  |    0 | Accepted (under 150) |
+Notes:
+- The side camera reads higher than front because it faces white sliding doors (likely).
+  With the dancer in frame (dark shirt) its mean is lower.
+- Moving a light changed both cameras by 8 to 18 luma; any light move needs a re-probe.
+- Every DepthAI connection printed the optional bootloader-update warning (0.0.28 installed,
+  0.0.29 available). Not applied this week to keep all takes on one version.
+
+* 5. Autofocus and auto-exposure reference (=ae_probe.py=, dancer on the mark, 08:55)
+| Camera | AE exposure | AE ISO   | AWB       | AF lens position | Luma        |
+|--------+-------------+----------+-----------+------------------+-------------|
+| front  | 9,995 µs    | 115-121  | ~5,834 K  | 115              | 119-123     |
+| side   | 9,995 µs    | 113      | ~5,834 K  | 116              | 121-126     |
+- Focus locked at 116 for both (one unit apart; the previous 118 was only 2 to 3 units off).
+- Auto-exposure prefers 10 ms at low ISO, about four times the motion blur of a 2.5 ms
+  exposure; manual exposure stays.
+- AWB settles near the locked 5,600 K, so white balance does not explain the "pastel" look.
+
+* 6. Incident: side camera on a 100 Mbit/s link
+- At 09:07 DepthAI warned: "Ethernet link speed is 100 Mbit/s ... Large transfers may cause
+  delays and disconnect the device", and the flicker probe on side reported 798 gaps.
+- The recording load is about 120 to 130 Mbps per camera (pilot and stream test), so a
+  100 Mbit/s link cannot carry it.
+- Cables were inspected and looked fine. On the next connection (09:10) the warning was gone
+  and gaps were 0. Cameras reboot after every session, and occasionally come back at
+  100 Mbit/s (observed behaviour on sequential disconnects).
+- Stream test at 09:11 (=python cli.py stream --cam front,side --seconds 10 --encoded=):
+| Camera | FPS  | Dropped | Mbps |
+|--------+------+---------+------|
+| front  | 30.0 |       0 |  129 |
+| side   | 30.0 |       0 |  128 |
+  Aggregate 257 Mbps: PASS. The encoder "settings coherency check changed 1 additional
+  parameter" warning is the known harmless one from the pilot.
+- Consequence: a ping-only preflight cannot detect this. The recorder must run a short
+  real-load stream check (fps and drops) before every take and refuse to start on failure.
+  Until then, run the stream test by hand before important takes.
+
+* 7. Framing iterations
+Frames were checked by extracting upright PNGs at 100% zoom:
+#+begin_src sh
+for n in 60 150 240; do for c in front side; do
+  ffmpeg -loglevel error -i $c/rgb.h265 -vf "select=eq(n\,$n),transpose=1" -frames:v 1 $c/frame$n.png
+done; done
+#+end_src
+| # | Settings                 | Observed                                                          | Change made |
+|---+--------------------------+-------------------------------------------------------------------+-------------|
+| 1 | 2500/350, focus 118      | Raw frames landscape, head on the left (rotation =cw=). Softbox visible in one frame, dark shape in the other's corner. Feet 10-12% from the edge. Image looked "pastel, smudged" in a scaled screenshot. | Autofocus check; lights to be moved out of frame |
+| 2 | 2500/350, focus 116      | At 100% zoom: glasses, watch, laces sharp. Front: shoes almost at the bottom edge. Side: dancer at the right edge, arm at the frame edge. Light corner in both. | Front tilted down; side panned right; light moved back |
+| 3 | 2500/300, focus 116      | Front: good vertically; off-centre moves put a hand at the side edge. Side: on a step toward the side camera, hands cut at the top and feet at the bottom edge. | Mark moved one square farther from the side camera |
+| 4 | 2500/300, focus 116      | Side: fingertips 4-6% from the top, feet ~13% floor margin. Front: hands clear, feet ~20%. Small dark shape (light edge) top-right of side, away from the dancer. | Final; dark shape left as is to avoid another re-probe |
+Findings:
+- The "pastel, smudged" impression came from viewing a 1280x720 frame scaled to 2560 wide,
+  plus soft, flat light on a dark shirt; not focus (off by 2 to 3 units) and not white balance.
+- Priority rule for framing: feet must never clip (heel and toe are the study's focus);
+  brief fingertip clipping with fully raised arms is acceptable.
+- Front's frame is narrow side to side: stay centred on the mark for front-facing moves.
+- Side-to-side drift along the side camera's axis put the heel at the side frame's edge in a
+  blur take; a tape marker at the mark's centre was added.
+
+* 8. Blur test: 2,500 µs / ISO 300 versus 5,000 µs / ISO 150
+** Design
+- Two 15 s takes of fast footwork, same spot, both cameras, equal brightness
+  (exposure x ISO = 750,000 in both).
+| Take | Folder                                                    | Exposure / ISO |
+|------+-----------------------------------------------------------+----------------|
+| T01  | =/data/corpus/pilot/blur_01_T01_fast_footwork_20261124T092038Z/= | 2,500 / 300 |
+| T02  | =/data/corpus/pilot/blur_01_T02_fast_footwork_20261124T092341Z/= | 5,000 / 150 |
+- Expected motion blur at about 2 mm/px and a 3 m/s foot (estimate): about 7 to 8 px at
+  5,000 µs, about 4 px at 2,500 µs.
+
+** Method
+#+begin_src sh
+# upright copies (env capture)
+for d in /data/corpus/pilot/blur_01_T0*; do for c in front side; do
+  ffmpeg -loglevel error -y -i $d/$c/rgb.h265 -vf transpose=1 -c:v libx264 -crf 12 $d/$c/upright.mp4
+done; done
+# FP32 RTMPose-m Halpe26 on each (env torch-cuda: cv2 5.1.0, onnxruntime 1.32.0, numpy 2.4.6)
+M=/home/max/capstone/models/rtmpose_m_halpe26_256x192_static.onnx
+for d in /data/corpus/pilot/blur_01_T0*; do for c in front side; do
+  python pose_smoke.py $M $d/$c/upright.mp4 $d/$c/pose
+done; done
+#+end_src
+Metric: mean score of Halpe26 foot keypoints 20 to 25 (big toe, small toe, heel, left and
+right) over all frames.
+
+** Results
+| Take | Setting       | Camera | Frames | Foot points | Feet mean score |
+|------+---------------+--------+--------+-------------+-----------------|
+| T01  | 2,500 / 300   | front  |    434 |       2,604 |           0.803 |
+| T01  | 2,500 / 300   | side   |    444 |       2,664 |           0.745 |
+| T02  | 5,000 / 150   | front  |    434 |       2,604 |       *0.828*   |
+| T02  | 5,000 / 150   | side   |    444 |       2,664 |       *0.813*   |
+Visual: in single frames the fastest-moving shoe looked softer in T02, as expected from the
+longer exposure; T02 looked slightly less noisy.
+
+** Interpretation and caveats
+1. The longer exposure scored higher on both cameras (+0.025 front, +0.068 side), against
+   the expectation that less blur would help.
+2. The takes are not controlled: improvised footwork, different poses (T02 includes
+   back-facing turns), so content differences shift scores.
+3. In T01 the dancer drifted until the heel reached the side frame's edge (frame 60), which
+   lowers T01 side scores independently of exposure.
+4. RTMPose score is model confidence, not position accuracy; the pilot already concluded that
+   real metrics are position agreement and standing-still jitter.
+5. Halving ISO halves sensor gain; on this rig, image noise on the shoes appears to matter at
+   least as much as the blur difference (likely).
+
+** Decision
+Lock 5,000 µs / ISO 150. Basis: consistent direction on both cameras, lower noise, identical
+brightness, and continuity with the pilot's locked exposure. The exposure affects FP32 and
+quantized inference identically (same frames), so it does not bias the quantization
+comparison. A controlled retest (same 8-count pattern, two takes per setting, centred on the
+mark) is optional for the write-up.
+
+* 9. Recording design decisions (for =record.py=)
+- Required cameras: =front= and =side= by default; the recorder refuses to start if either is
+  missing unless an explicit camera list overrides it (recorded in the manifest).
+- Session IDs: =calib_01=, =eval_01= (and so on). Calibration and evaluation sessions stay
+  separate; kinds as =record.py= uses them (=calibration=, =evaluation=, =pilot=).
+- Session details come from a session YAML (generated template; command-line flags override),
+  copied with its hash into every take's manifest. Session level: kind, subject codes,
+  cameras with rotation, lighting, lux, capture settings, notes. Take level: take number,
+  song, BPM, moves shown, facing camera, grid cell, seconds, outfit, notes.
+- Subjects identified by code only in the data (P01, ...); a code-to-name mapping is kept
+  outside git and outside =/data/corpus=.
+- Outfit fields per take: =top=, =bottom=, =shoes= (=type= dance / sneaker / street,
+  =sole_color=, =upper_color=, optional =name=). Dance shoes and at least one sneaker type
+  appear in both calibration and evaluation takes; outfits change between takes, never within.
+- No song-start marker: movement onset is taken from the FP32 keypoints (stillness before
+  the pattern).
+- RTMPose inputs: detector crops (FP32 detector boxes computed once per frame and reused by
+  every RTMPose variant).
+
+* 10. Open items
+- [ ] =record.py=: fix =manifest["files"]= (hashes computed after the manifest is written, never saved).
+- [ ] =record.py=: preflight = ping + ARP MAC match + 3 s real-load stream check (fps, drops); refuse on failure.
+- [ ] =record.py=: session YAML (template + overrides), outfit and shoe fields, post-take note prompt.
+- [ ] =record.py=: record git commit (+ dirty flag), rotation per camera, bootloader version, focus.
+- [ ] =record.py=, =cli.py=: default cameras =front,side=.
+- [ ] Decide the env for FP32 reference runs (=torch-cuda= now; or add OpenCV to
+      =onnx-tools= so FP32 reference and split records share onnxruntime 1.18 / numpy 1.26)
+      and record the versions with every result.
+- [ ] Optional: controlled exposure retest for the methods section.
+- [ ] Optional: flash bootloader 0.0.29 on both cameras after the deadline (all takes on one version).
+
+* 11. Files
+| Path                                                         | Content |
+|--------------------------------------------------------------+---------|
+| =/data/corpus/pilot/framing_01_*=                            | Framing takes (iterations 1 to 4) |
+| =/data/corpus/pilot/blur_01_T01_fast_footwork_20261124T092038Z/= | Blur test, 2,500 / 300; =<cam>/upright.mp4=, =pose.mp4=, =pose.csv= |
+| =/data/corpus/pilot/blur_01_T02_fast_footwork_20261124T092341Z/= | Blur test, 5,000 / 150; same files |
+| =~/scripts/capstone_vision/setup/flicker_probe.py=           | Brightness and flicker probe |
+| =~/scripts/capstone_vision/setup/ae_probe.py=                | Auto-exposure / autofocus reference probe |
+| =~/scripts/capstone_vision/setup/pose_smoke.py=              | FP32 RTMPose on a video (whole frame as box) |
+| =capstone_tools/config.py=                                   | Camera keys after renaming |
+
+* Activity Log
+| Date       | Entry |
+|------------+-------|
+| 2026-11-24 | Cameras renamed (front = .103, side = .102, s1 parked); rotation =cw= on both |
+| 2026-11-24 | Flicker probes: all CV 0.01-0.02%; ISO lowered 400 -> 350 -> 300 as lights moved |
+| 2026-11-24 | Autofocus 115/116; focus locked at 116 |
+| 2026-11-24 | Side camera on 100 Mbit/s after reboot (798 gaps); cleared on reconnect; stream test PASS |
+| 2026-11-24 | Framing final after 4 iterations; mark moved one square from the side camera |
+| 2026-11-24 | Blur test: 5,000/150 scored higher on both cameras; locked 5,000 µs / ISO 150 |

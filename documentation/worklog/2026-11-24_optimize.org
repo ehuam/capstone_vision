@@ -1,0 +1,228 @@
+#+TITLE: Session Log: 2026-11-24 (DFC Phase 0, split re-run, environment fixes)
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-11-24 Tue>
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+Related: [[file:claude/dfc_phase0_smoke_test.org]] (test details and results),
+[[file:hailo_dfc_workstation_bringup.org]] (DFC env), [[file:claude/pilot_data_and_calibration.org]]
+(calibration spec), [[file:claude/capstone_proposal.org]].
+Host: VM 102 (=capstone-ws=). Repo: =~/scripts/capstone_vision= (branch =gpu-sweep=).
+Times are the VM clock, taken from command output.
+Conventions: "(confirm)" marks something not verified in this session.
+
+* 1. Summary
+- Deadline for sweep results is this week. Scope was cut to a two-tier grid and a
+  dispatch-by-ledger approach (section 2).
+- Phase 0 test 1 (level 0) and test 2 (level 1) passed on CPU. Level 1 runs on VM 102,
+  so only levels 2 and above need a GPU host. Test 3 (level 2) was started; tests 4 and 5
+  are pending.
+- The split parse now names the network (=--net-name=); all five splits were re-run
+  (=split.json= schema 2).
+- Four environment problems were found and fixed: =CUDA_VISIBLE_DEVICES= unset in the DFC
+  env, a broken line in the DFC =activate= script, the DFC installed by mistake in
+  =onnx-tools=, and DFC subprocesses inheriting the caller's virtualenv.
+- pipekit gained =hailo/dfc.py= (=dfc_env()=) and =core/proc.py= (=run_logged=), and
+  =requirements.py= was fixed.
+
+* 2. Planning decisions
+** Scope for this week
+| Tier       | Where              | Models | Levels  | 4-bit ratio   | Runs |
+|------------+--------------------+--------+---------+---------------+------|
+| A (must)   | VM 102 (CPU)       | all 5  | 0, 1    | 0, 0.3, 0.6   |   30 |
+| B (must)   | AWS (one L4 GPU)   | all 5  | 2       | 0, 0.3, 0.6   |   15 |
+| C (if time)| AWS                | yolov8s, rtmpose_m | 3, 4 | 0.6  |  2-4 |
+Tier A originally had level 0 only; test 2 showed level 1 runs on CPU, so it moved there.
+Models: yolov8n/s/m_pose_640 (no hands or feet) and rtmpose_m_halpe26_256x192,
+rtmw_l_384x288 (hands and feet).
+
+** Machine roles
+| Machine | Role |
+|---------+------|
+| VM 102  | Recording, splits, calibration sets, Tier A optimizes, all compiles, FP32 reference |
+| AWS     | Tier B/C optimizes only (8-vCPU G quota fits one L4 instance) |
+| HPC     | Hardware unknown; to be checked separately before relying on it |
+| VM 103  | One benchmark batch at the end (=hailortcli=), with VM 102 shut down |
+
+** Decisions taken from the DFC documentation
+- Every model needs a base model script with its normalization line. YOLOv8:
+  =normalization([0,0,0],[255,255,255])=. RTMPose: ImageNet mean/std (confirm against
+  rtmlib's preprocessing).
+- The 4-bit axis is =model_optimization_config(compression_params, auto_4bit_weights_ratio=R)=
+  with =compression_level=0=; this resolves the open "4-bit ratio to DFC parameter" item.
+- Always set =calibset_size= (DFC default is 64). Levels 2 and 4 need at least 1,024
+  calibration images; level 3 needs 256.
+- Optimize runs through the DFC Python API (=ClientRunner=) in a worker script in the DFC
+  venv; compile stays a separate CPU workflow.
+- Gates per optimize: normalization (NATIVE vs FP_OPTIMIZED), effective level (algorithm
+  start/skip lines in the log), 4-bit ratio applied. FP vs QUANTIZED SNR is recorded.
+- RTMPose needs its own calibration sets (person crops at 256x192 and 384x288), not
+  letterboxed frames.
+- Deferred until after the deadline: host capability probing, executor eligibility,
+  sharded ledgers and Slurm scripts, layer noise analysis per config.
+
+** Who sets CUDA_VISIBLE_DEVICES
+Per DFC subprocess, from the contract, in =dfc_env()=. Machine settings are only a
+baseline for manual sessions: VM 102 keeps =-1= in the =hailo-dfc= activate script; AWS
+leaves it unset in the build; on the HPC, Slurm sets it from =--gres=. The
+=pipekit/envs/<host>.env= files hold paths only and are never exported.
+
+* 3. Chronology
+** Phase 0 test 1: level 0 on CPU (05:34)
+- First attempt failed with =Permission denied=: =smoke_api.py= has no execute bit. Fixed
+  by running it with =python= after =workon-hailo=.
+- =CUDA_VISIBLE_DEVICES= was empty in the DFC env (section 4.1); exported by hand for the run.
+- Result: optimize 33 s; normalization gate passed (relative difference about 1e-6);
+  4-bit ratio 0.31 achieved on YOLOv8n; level 0 skips Bias Correction, Finetune, Adaround
+  and QFT. Details in [[file:claude/dfc_phase0_smoke_test.org]].
+
+** Split parse given a network name (05:50 to 06:10)
+- Test 1 showed every layer named =net_00_source/...=: the parse used the file
+  =00_source.onnx= and no =--net-name=. (It was not caused by node renaming.)
+- Code changes (pulled as =8a71136..3662144= on =gpu-sweep=):
+  | File                              | Change                                              |
+  |-----------------------------------+-----------------------------------------------------|
+  | =models/dfc_args.py=              | =net_name= field; adds =--net-name= to the command   |
+  | =workflows/split/stages.py=       | oracle passes =net_name=self.model.params.model_name= |
+  | =workflows/split/record.py=       | =net_name= added to the inputs hashed into =record_key= |
+  | =models/split_record.py=          | =net_name= field; =SPLIT_RECORD_SCHEMA= 1 -> 2       |
+- First run failed. Diagnosis from the old ledger =/data/ledgers/split_ledger.json=:
+  13 contracts, all failed, accumulated from earlier YAML versions. Current causes:
+  1. =stages.py= line 173 read =self.model.params.net_name= (=SplitParams= has only
+     =model_name=). Fixed.
+  2. =MODEL_CACHE= defaulted to =/data/models=; the models live in
+     =/home/max/capstone/models=. Earlier runs had it exported in the shell.
+  Older errors (sha256 mismatch, parse failures, =KeyboardInterrupt=) came from earlier
+  YAML versions and were ignored.
+- Fixes: =setup/pipekit/envs/ws.env= created and kept in git:
+#+begin_src sh
+ARTIFACT_ROOT=/data
+MODEL_CACHE=/home/max/capstone/models
+DFC_BIN=/home/max/envs/hailo-dfc/bin
+#+end_src
+  The old ledger was renamed =split_ledger.history.json=; the old splits moved to
+  =/data/splits_superseded/=; a fresh ledger =split_v2.json= was planned and run.
+- Result (06:10): =done: 5= in about 23 s. All five records schema 2, =net_name= equal to
+  the model name, input layer =yolov8n_pose_640/input_layer1=.
+
+** onnx-tools found to contain the DFC (06:15)
+- An import test in an =(onnx-tools)= shell loaded =hailo_sdk_client=. =__file__= showed
+  the DFC 3.34.0 wheel and TensorFlow 2.18 installed inside =~/envs/onnx-tools= (Python 3.11).
+- The onnx tooling versions matched what every =split.json= records: onnx 1.16.0,
+  onnxruntime 1.18.0, onnxsim 0.6.3, numpy 1.26.4. No split result was affected.
+- Rebuilt =onnx-tools= with only numpy, onnx, onnxruntime, onnxsim, protobuf 3.20.3 and
+  pyyaml at those versions (commands in [[file:claude/dfc_phase0_smoke_test.org]], section 2).
+  Verified: versions match, =import hailo_sdk_client= fails there, the DFC env still works.
+
+** DFC activate script repaired (06:20)
+- =workon-hailo= printed =hailo_completion.bashexport: No such file or directory=. The
+  earlier =echo ... >> activate= had joined the export onto the last line, which has no
+  trailing newline, so the export never ran (section 4.2).
+- Split the line with =sed=; verified =-1=, =dfc ok= and =Hailo Dataflow Compiler v3.34.0=.
+  =HailoRT: Not Installed= and =No Hailo PCIe device= are expected on VM 102.
+
+** Phase 0 test 2: level 1 on CPU (06:25)
+- New HAR =/data/splits/yolov8n_pose_640/5285770169457dce/backbone.har=, 256 random frames,
+  ratio 0.
+- Result: 311 s total; calibration 23 s; Bias Correction ran all 81 blocks in 3 min 45 s
+  and reported using up to 4.61 GB of disk; Layer Noise Analysis ran (skipped at level 0).
+  No level reduction. Finetune, Adaround and QFT stayed skipped.
+- DFC's own output SNRs (23.15, 28.15, 17.46 dB, ...) agree with =smoke_api.py='s within
+  about 1 dB, which validates the metric and the output order (=output_layer1..9= =
+  outputs 0..8).
+- Level 1 is therefore a CPU job. Disk check: =/= (and =/tmp=) 150 GB free, =/data= 735 GB.
+
+** pipekit build step 1 (06:30 to 06:40)
+| File                          | Change |
+|-------------------------------+--------|
+| =models/requirements.py=      | =len(ok)= (undefined) replaced by =usable_gpus= in the unmet message |
+| =hailo/__init__.py=           | new, empty |
+| =hailo/dfc.py=                | new: =dfc_env()= gives each DFC subprocess its environment from the contract |
+| =core/proc.py=                | new: shared =run_logged= (streams to the log, takes =env= and =timeout=) |
+| =workflows/split/stages.py=   | uses =core.proc.run_logged=; the parse call passes =env=dfc_env(self.ctx)= |
+Logic check without DFC (all as expected): CPU job -> =-1=; GPU job with the variable
+unset -> left unset; GPU job with =-1= -> =RuntimeError=; =unmet= returns the message
+without a =NameError=.
+
+** Split re-run fails under onnx-tools, then passes (06:45 to 06:58)
+- =split_v3= ledger, run from =onnx-tools=: all five failed in =split_search= with "DFC
+  parse failed w/o naming a node".
+- The parse log showed the DFC's first-run system check: "First time Hailo Dataflow
+  Compiler is being used", then "Requirement python3.11-dev not found", then a traceback
+  from =check_system_requirements=. The DFC loaded from =hailo-dfc= (Python 3.10), but the
+  child process inherited =onnx-tools='s =VIRTUAL_ENV= and =PATH=, so the check examined
+  Python 3.11. Before the rebuild, the DFC copy inside =onnx-tools= had already passed this
+  check, which hid the problem.
+- Reproduced by hand: =hailo --version= from =onnx-tools= shows the check and the error;
+  with =VIRTUAL_ENV= and =PATH= set to the DFC venv it prints only the version.
+- Fix in =dfc_env()=: set =VIRTUAL_ENV= to =dfc_bin.parent=, put =dfc_bin= first on =PATH=,
+  remove =PYTHONHOME= and =PYTHONPATH=. DFC now runs as if its venv were active, whichever
+  env pipekit runs from (this also protects AWS and the HPC).
+- Result: =reset= then =run= gave =done: 5=; record keys unchanged. A run of =env= through
+  =run_logged= with =dfc_env()= printed =VIRTUAL_ENV=/home/max/envs/hailo-dfc=,
+  =CUDA_VISIBLE_DEVICES=-1=, =CUDA_DEVICE_ORDER=PCI_BUS_ID=.
+- Note: the parse never initializes CUDA, so its logs never contain
+  =CUDA_ERROR_NO_DEVICE=; that line cannot be used to check GPU hiding for the parse.
+
+** Phase 0 test 3: level 2 on CPU (started after 06:58)
+In progress at the end of this log: 1,024 random frames, capped at 30 minutes with
+=timeout=. Result to be added to [[file:claude/dfc_phase0_smoke_test.org]].
+
+* 4. Environment issues and fixes
+** 4.1 CUDA_VISIBLE_DEVICES unset in the DFC env
+The bring-up doc planned the export in =~/envs/hailo-dfc/bin/activate=, but it had never been
+added. A Proxmox host's environment never reaches the guest, so this was not a host issue.
+
+** 4.2 Joined line in the DFC activate script
+=echo 'export ...' >> activate= appended to the last line because it had no trailing
+newline. Repair and the safe form for the future:
+#+begin_src sh
+sed -i 's|hailo_completion\.bashexport CUDA_VISIBLE_DEVICES=-1|hailo_completion.bash\nexport CUDA_VISIBLE_DEVICES=-1|' ~/envs/hailo-dfc/bin/activate
+printf '\nexport CUDA_VISIBLE_DEVICES=-1\n' >> FILE      # safe append, for next time
+#+end_src
+
+** 4.3 DFC installed inside onnx-tools
+Rebuilt at the versions the split records name. Rule: pass
+=--python ~/envs/<env>/bin/python= to any =uv pip install= that matters.
+
+** 4.4 DFC subprocesses inherited the caller's virtualenv
+Fixed in =dfc_env()= (=VIRTUAL_ENV=, =PATH=, no =PYTHONHOME= / =PYTHONPATH=).
+
+* 5. State at end of session
+** Split records (schema 2)
+| Model                     | Record             |
+|---------------------------+--------------------|
+| yolov8n_pose_640          | =5285770169457dce= |
+| yolov8s_pose_640          | =13198bbd946dee30= |
+| yolov8m_pose_640          | =b902b6223f2d5808= |
+| rtmpose_m_halpe26_256x192 | =f901f7e0d2337c8a= |
+| rtmw_l_384x288            | =a58e4f51ffcbcac0= |
+HARs: =/data/splits/<model>/<record>/backbone.har=.
+
+** Ledgers
+| Ledger                                    | State |
+|-------------------------------------------+-------|
+| =/data/ledgers/split_ledger.history.json= | Retired: 13 failed contracts from earlier YAML versions |
+| =/data/ledgers/split_v2.json=             | 5 done (first schema-2 run, with the CUDA prefix) |
+| =/data/ledgers/split_v3.json=             | 5 done on attempt 2 (attempt 1 failed: first-run check) |
+
+** Commits (confirm all were made)
+- =pipekit: dfc_env per-contract GPU visibility, shared run_logged, requirements message fix=
+- =dfc_env: run DFC as if its venv were active (VIRTUAL_ENV, PATH); fixes first-run check under onnx-tools=
+
+* 6. Next steps
+1. [ ] Test 3 (level 2 on CPU): record whether it finished, the algorithm lines and the time.
+2. [ ] Test 4 (compile time on CPU) and test 5 (RTMPose level 0) in parallel.
+3. [ ] Add tests 2 to 5 and this session's incidents to [[file:claude/dfc_phase0_smoke_test.org]].
+4. [ ] Confirm RTMPose mean/std and channel order from rtmlib's preprocessing.
+5. [ ] Record the calibration takes (three songs, 30 s intro, moves twice, foot-states block)
+       and a separate probe/evaluation take.
+6. [ ] Build the optimize worker workflow (DFC Python API, base model scripts, gates).
+7. [ ] Calibration sets: YOLO letterbox workflow, plus an rtmlib crop script for RTMPose.
+8. [ ] AWS: start one L4 instance and bring up DFC 3.34 (TensorFlow 2.18 / CUDA 12.5).
+9. [ ] HPC: query the hardware (GPU model, scheduler, container support), as a separate step.
+
+* Activity Log
+| Date       | Entry |
+|------------+-------|
+| 2026-11-24 | Session log created; covers test 1 to the start of test 3 |
