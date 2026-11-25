@@ -31,6 +31,47 @@ SHOE_TYPES = (
 
 DEFAULT_CAMERAS = ("front", "side")
 
+DEFAULTS: Dict[str, Any] = {
+    "seconds": 60,
+    "exposure_us": 5_000,
+    "iso": 150,
+    "focus": 116,
+    "wb": 5_600,
+    "kbps": 20_000,
+    "root": "/data/corpus",
+    "notes": "",
+}
+
+# flat values resolved for every take (these become top-level manifest fields)
+KEYS = ("session",
+        "kind",
+        "subject",
+        "move",
+        "lighting",
+        "orientation",
+        "seconds",
+        "bpm",
+        "lux",
+        "notes",
+        "exposure_us",
+        "iso",
+        "focus",
+        "wb",
+        "kbps",
+        "root")
+
+REQUIRED = ("session", "kind", "subject", "move", "lighting", "orientation", "seconds")
+
+SESSION_KEYS = {"session", "kind", "subject", "lighting", "lux", "cameras", "exposure_us", "iso",
+                "focus", "wb", "kbps", "root", "notes", "rig", "takes"}
+
+TAKE_KEYS = {"take", "move", "moves", "song", "bpm", "orientation", "grid_cell", "seconds",
+             "outfit", "lux", "notes"}
+
+OUTFIT_KEYS = {"top", "bottom", "shoes"}
+
+SHOE_KEYS = {"type", "sole_color", "upper_color", "name"}
+
 
 _LABEL = re.compile(r"[A-za-z0-9_-]+")                  # becomes part of a folder name
 _SUBJECT = re.compile(r"[A-Z][0-9]{2,}")                # codes only (P01); names stay outside the data
