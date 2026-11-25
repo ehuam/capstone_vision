@@ -10,6 +10,7 @@ import hashlib
 from dataclasses import MISSING, fields
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+import re
 
 from capstone_tools.models.session import DEFAULT_CAMERAS, SessionConfig, Take, TakeSettings, SESSION_KEYS, KINDS, \
     ROTATIONS, TAKE_KEYS, OUTFIT_KEYS, SHOE_KEYS, SHOE_TYPES, REQUIRED
