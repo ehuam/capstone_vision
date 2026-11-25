@@ -139,7 +139,7 @@ class Take:
     song: str = ""                                       
     bpm: Optional[int] = None
     orientation: Optional[str] = None                           # camera the dancer faces
-    gril_cell: str = ""
+    grid_cell: str = ""
     seconds: Optional[int] = None
     lux: Optional[float] = None
     outfit: Optional[Outfit] = None
