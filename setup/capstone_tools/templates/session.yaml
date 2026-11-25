@@ -1,8 +1,7 @@
-"""
 # Session file for record.py: one file per sitting, one entry per take under `takes`.
 #   python record.py --config sessions/calib_01.yaml --take 1
 # Any command-line flag overrides the value here (e.g. --seconds 30).
-"""
+
 session: calib_01            # calib_NN / eval_NN / pilot label (letters, digits, _ or -)
 kind: calibration            # pilot | calibration | evaluation
 subject: P01                 # subject code(s) only, e.g. P01 or P01,P02; names live outside git
