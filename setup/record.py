@@ -213,29 +213,31 @@ def run_camera(key, outdir, a, barrier, stop, summary):
                             *sample_telemetry(dev)
                         ])
                         next_tel += TELEMETRY_S
-                got = False
-                for f in q_rgb.tryGetAll():
-                    if not started:
-                        if f.getFrameType() != dai.EncodedFrame.FrameType.I:
-                            s["rgb_skipped_to_I"] += 1
-                            continue
-                        started = True
-                    b = f.getData()
-                    frgb.write(b)
-                    wr.writerow([len(rseq), f.getSequenceNum(), *ts(f), len(b), str(f.getFrameType())])
-                    rseq.append(f.getSequenceNum())
-                    got = True
-                for f in q_dep.tryGetAll():
-                    fr = f.getFrame()
-                    if not dseq:
-                        s["depth_shape"], s["depth_dtype"] = list(fr.shape), str(fr.dtype)
-                    fdep.write(fr.tobytes())
-                    wd.writerow([len(dseq), f.getSequenceNum(), *ts(f)])
-                    dseq.append(f.getSequenceNum())
-                    got = True
-                if not got:
-                    time.sleep(0.002)
-            fdep.flush(zstd.FLUSH_FRAME)
+                    got = False
+                    for f in q_rgb.tryGetAll():
+                        if not started:
+                            if f.getFrameType() != dai.EncodedFrame.FrameType.I:
+                                s["rgb_skipped_to_I"] += 1
+                                continue
+                            started = True
+                        b = f.getData()
+                        frgb.write(b)
+                        wr.writerow([
+                            len(rseq), f.getSequenceNum(), *ts(f), len(b), str(f.getFrameType())]
+                        )
+                        rseq.append(f.getSequenceNum())
+                        got = True
+                    for f in q_dep.tryGetAll():
+                        fr = f.getFrame()
+                        if not dseq:
+                            s["depth_shape"], s["depth_dtype"] = list(fr.shape), str(fr.dtype)
+                        fdep.write(fr.tobytes())
+                        wd.writerow([len(dseq), f.getSequenceNum(), *ts(f)])
+                        dseq.append(f.getSequenceNum())
+                        got = True
+                    if not got:
+                        time.sleep(0.002)
+                fdep.flush(zstd.FLUSH_FRAME)
         
         s.update(rgb_frames=len(rseq), depth_frames=len(dseq),
                  rgb_gaps=gaps(rseq), depth_gaps=gaps(dseq))
@@ -262,7 +264,7 @@ def main():
     ap.add_argument("--lighting")
     ap.add_argument("--orientation")
     ap.add_argument("--seconds", type=int)
-    ap.add_argument("--cam", default="front,side (default), a comma list, or 'both' for every configured camera")
+    ap.add_argument("--cam", default=None, help="comma list of camera keys; default; the session's file's cameras, else front,side")
     ap.add_argument("--bpm", type=int, help="track/metronome tempo, for beat-aligned segmentation")
     ap.add_argument("--lux", type=float, help="Sekonic reading at subject position")
     ap.add_argument("--notes")
@@ -299,7 +301,7 @@ def main():
     start = dt.datetime.now(dt.timezone.utc)
     outdir = (
         Path(settings.root) / settings.kind / 
-        f"{settings.sesion}_T{settings.take:02d}_{settings.move}_{start:%Y%m%dT%H%M%SZ}"
+        f"{settings.session}_T{settings.take:02d}_{settings.move}_{start:%Y%m%dT%H%M%SZ}"
     )
     outdir.mkdir(parents=True)
     if a.config:
@@ -313,7 +315,7 @@ def main():
         "utc_start": start.isoformat(),
         "mono_to_utc_offset_s": time.time() - time.monotonic(),
         "session_file": {"path": a.config, "sha256": cfg_sha, "copy": "session.yaml" if a.config else None},
-        "take_entry": asdict(take) if take else None, "rig": cfg.get("rig"), "session_notes": cfg.get("notes"), 
+        "take_entry": asdict(take) if take else None, "rig": cfg.rig, "session_notes": cfg.notes,
         "preflight": pre, "git": git,
         "host": {
             "hostname": socket.gethostname(), "python": platform.python_version(), "kernel": platform.release()
