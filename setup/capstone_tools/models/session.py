@@ -186,10 +186,10 @@ class SessionConfig:
         if d.get("kind") not in (None, *KINDS):
             raise SystemExit(f"[config] kind {d['kind']!r} not in {KINDS}")
         d["cameras"] = dict(d.get("cameras") or {})
-        for cam, rotation in d["cameras"].items()
+        for cam, rotation in d["cameras"].items():
             if rotation not in ROTATIONS:
                 raise SystemExit(
-                    f"[config] camera {cam}: rotation {rot!r} not in {ROTATIONS}"
+                    f"[config] camera {cam}: rotation {rotation!r} not in {ROTATIONS}"
                 )
         d["rig"] = dict(d.get("rig") or {})                             # returning empty dict instead of None
         d["notes"] = d.get("notes") or ""
