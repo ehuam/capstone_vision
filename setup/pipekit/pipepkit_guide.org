@@ -86,35 +86,69 @@ python main.py --config config.yaml --source data/test_video.mp4
 
 * Required Disk layout
  #+BEGIN_SRC txt
-/data/                                  # ARTIFACT_ROOT (local filesystem; required for fcntl.flock)
-├── models/                             # MODEL_CACHE (source ONNX files live here)
-│   ├── yolov8n_pose.onnx
-│   └── rtmw_l_384x288.onnx
-├── ledgers/                            # Ledger JSON + .lock sidecars
-│   └── split_ledger.json
-├── work/                               # --work-root (per-contract attempt sandboxes & logs)
-│   └── <contract_key>/
-│       └── attempt-1/
-│           ├── 00_source.onnx
-│           ├── prepared_sim.onnx
-│           ├── search/
-│           │   ├── iter_01/parse.log
-│           │   └── steps.json
-│           ├── backbone.onnx
-│           ├── tail.onnx
-│           └── telemetry/
-│               ├── 00_split_prepare.json
-│               ├── 01_split_search.json
-│               ├── 02_split_extract.json
-│               ├── 03_split_verify.json
-│               └── 04_split_record.json
-└── splits/                             # Final promoted split artifacts (written by split_record)
-    └── <model_name>/
-        └── <record_key>/
-            ├── backbone.onnx
-            ├── tail.onnx
-            ├── backbone.har
-            └── split.json              # Written atomically last; marks directory complete
+   /data/                                  # ARTIFACT_ROOT (local filesystem; required for fcntl.flock)
+   ├── models/                             # MODEL_CACHE (source ONNX files live here)
+   │   ├── yolov8n_pose.onnx
+   │   └── rtmw_l_384x288.onnx
+   ├── ledgers/                            # Ledger JSON + .lock sidecars
+   │   ├── split_v3.json
+   │   ├── optimize_v1.json                # cpu + gpu contracts together
+   │   └── compile_v1.json
+   ├── work/                               # --work-root (per-contract attempt sandboxes & logs)
+   │   └── <contract_key>/
+   │       └── attempt-1/
+   │           ├── 00_source.onnx
+   │           ├── prepared_sim.onnx
+   │           ├── search/
+   │           │   ├── iter_01/parse.log
+   │           │   └── steps.json
+   │           ├── backbone.onnx
+   │           ├── tail.onnx
+   │           ├── telemetry/
+   │               ├── 00_split_prepare.json
+   │               ├── 01_split_search.json
+   │               ├── 02_split_extract.json
+   │               ├── 03_split_verify.json
+   │               └── 04_split_record.json
+   │           ├── attempt.json            # one row per attmept (future attmepts table)
+   │           ├── outputs.json            # ARTIFACT_ROOT-relative record dirs this attmept produced
+   │           └── error.txt               # only on failure
+   └── splits/                             # Final promoted split artifacts (written by split_record)
+   └── <model_name>/
+   └── <record_key>/
+   ├── backbone.onnx
+   ├── tail.onnx
+   ├── backbone.har
+   ├── split.json              # Written atomically last; marks directory complete
+   ├── calib/                              # calibration sets (built from calib_* sessions, or synthetic)
+   │       ├── frames.npy                  # uint8 N×H×W×3, model input size, preprocessing applied
+   │   └── <set_key>/
+   │       └── calib.json                  # marker last: sha256, shape, preprocessing, sources (take, frames)
+   ├── probe/                              # held-out frames for gates / SNR (same format as calib/)
+   │   └── <set_key>/
+   │       ├── frames.npy
+   │       └── calib.json
+   ├── optimized/                          # written by optimize_record
+   │   └── <model_name>/
+   │       └── <record_key>/
+   │           ├── optimized.har
+   │           ├── model_script.alls       # exact script DFC ran (reported with every result)
+   │           ├── hailo_sdk.client.log
+   │           ├── result.json             # worker output: times, per-output gates and SNR
+   │           ├── probe_outputs.npz       # native / fp / quant outputs on the probe frames
+   │           └── optimize.json           # marker last
+   ├── compiled/                           # written by compile_record
+   │   └── <model_name>/
+   │       └── <record_key>/
+   │           ├── <model_name>.hef
+   │           ├── <model_name>_compiled.har
+   │           ├── compile.log
+   │           └── compile.json            # marker last: contexts, utilization, bandwidth, tail.onnx sha
+   └── bundles/                            # outgoing packages and what came back
+   └── <bundle_id>/
+   ├── bundle.json, SHA256SUMS, contracts/, data/, pipekit/, run_one.sh, launch.*
+   └── results/<contract_key>/     # as received; ingest copies records into optimized/ etc.
+   # and work dirs into work/<key>/attempt-N/   	    
 #+END_SRC	    
 
 
