@@ -1,0 +1,115 @@
+#+TITLE: Session log 2026-11-25: record.py session workflow
+#+DATE: 2026-11-25
+#+FILETAGS: :capture:record:oak:
+
+* Summary
+The session-file recording workflow in =record.py= works end to end. A 10 s test take on both
+cameras produced complete RGB (H.265) and depth (zstd) streams with 0 gaps. Its manifest has the
+preflight results, the in-pipeline link check, device facts, telemetry and git provenance. The
+recorder is ready for calib_01. Only housekeeping (commit, flicker probe) remains before the first
+real take.
+
+* Completed today
+** Session schema moved to dataclasses (pipekit convention)
+- =capstone_tools/models/session.py= holds =Shoes=, =Outfit=, =Take=, =SessionConfig= and
+  =TakeSettings=.
+  - Allowed keys are the dataclass fields. =_check_keys= rejects unknown and missing keys, so a
+    typo fails loudly instead of silently falling back to a default.
+  - =TakeSettings.__post_init__= validates the =kind=, that subjects are codes only (=P01=), and
+    that =session= and =move= are safe to use in folder names.
+- =capstone_tools/session.py= holds the logic only: =load= (with sha256), =write_template=,
+  =resolve= and =cameras=.
+  - Precedence: command line > take entry > session > dataclass default.
+- =capstone_tools/templates/session.yaml= is the template, kept out of the code.
+- =sessions/calib_01.yaml= was written from the template and filled in:
+  - P01, halo100_5600, front/side =cw=.
+  - Take 1: =bachata_set=, 130 bpm, 120 s.
+  - Outfit: black t-shirt, dark jeans, dance shoes (tan sole, black upper).
+
+** Validation checks (no cameras)
+| Check                                    | Result                                                   |
+|------------------------------------------+----------------------------------------------------------|
+| Load calib_01.yaml                       | First failed: =grid_cell= missing from =Take=; field added |
+| =resolve({}, cfg, 1)=                    | seconds=120, bpm=130, 5000/150/116/5600, root /data/corpus |
+| Outfit parse                             | =Shoes(type='dance', sole_color='tan', upper_color='black')= |
+| =cameras(None, cfg)=                     | =['front','side']=, both =cw=                            |
+| =--subject edgar=                        | Rejected: "use codes like P01"                           |
+
+** record.py bugs found and fixed
+| Symptom                                           | Cause                                                       | Fix                                         |
+|---------------------------------------------------+-------------------------------------------------------------+---------------------------------------------|
+| "unknown camera key(s) ['side (default)', ...]"   | Old =--cam= help text ended up as its =default=             | =default=None=, new help text; 'both' dropped |
+| =AttributeError: 'SessionConfig' ... 'get'=       | Leftover dict access =cfg.get("rig")=                       | =cfg.rig=, =cfg.notes=                      |
+| Both cameras: "write to closed file"              | =fdep.flush(FLUSH_FRAME)= outside the =with= block           | Moved inside =with= (16 spaces)             |
+| ~99k RGB rows in 10 s, duplicated frames          | RGB write/append lines outside =for f in q_rgb=             | Indented into the =for= body (24)           |
+| Depth drained once at the end (120 frames)        | Depth =for= loop outside the =while=                        | Moved into the =while= body (20)            |
+| Busy spin, no sleep                               | =if not got:= nested inside the depth loop                  | Back to the =while= body level (20/24)      |
+| Depth: 1 row per camera                           | Depth write lines nested under =if not dseq:=               | Back to the =for= body level (24)           |
+
+Final indentation of the =run_camera= capture loop:
+#+begin_example
+12  with open(...) as frgb, ...:
+16      while (not stop.is_set() ...):
+20          if time.monotonic() >= next_tel: ...      # ~1 Hz telemetry
+20          got = False
+20          for f in q_rgb.tryGetAll():               # body at 24
+20          for f in q_dep.tryGetAll():               # body at 24
+20          if not got:
+24              time.sleep(0.002)
+16      fdep.flush(zstd.FLUSH_FRAME)
+#+end_example
+
+** Test take: =test_01_T01_recorder_test_20261125T092022Z= (/data/scratch, 10 s)
+| Item                   | front                 | side                  |
+|------------------------+-----------------------+-----------------------|
+| Preflight              | PASS, MAC matched     | PASS, MAC matched     |
+| MxId                   | 1944301091F1812600    | 19443010F1A7EF8B00    |
+| Device / bootloader    | OAK-D-S2-POE / 0.0.28 | OAK-D-S2-POE / 0.0.28 |
+| Link check (3 s)       | 29.8 fps, 0 gaps      | 29.81 fps, 0 gaps     |
+| RGB frames (gaps)      | 294 (0)               | 284 (0)               |
+| Skipped to first I     | 6                     | 16                    |
+| Depth frames (gaps)    | 300 (0)               | 300 (0)               |
+| rgb.h265 size          | 26.9 MB               | 27.5 MB               |
+| Status                 | ok                    | ok                    |
+
+- =ffprobe= on the front camera: =hevc,1280,720,294=. Every frame decodes from frame 0. The raw
+  frame is landscape; rotation is applied from the manifest when decoding.
+- =zstd -t= passed on the depth files after the flush fix.
+- Telemetry (front, ~1 Hz): AVC 43–44 °C, Leon CSS CPU ~77%, MSS ~22%, DDR ~40 MB. Frame
+  counters climb by ~30/s.
+
+** Notes
+- An optional NETWORK bootloader update (0.0.29) was offered. *Not flashed*: we keep 0.0.28 so the
+  rig doesn't change mid-dataset.
+- The VideoEncoder "coherency check changed 1 additional parameter" warning also appeared in
+  earlier sessions. It's harmless.
+- Git provenance: the manifest is the data record that gets ingested later, on =/data=. The
+  =git {commit, branch, dirty}= field only records which recorder code produced the take.
+  =dirty: true= means uncommitted edits were in use.
+- Manifests without =--config= show =rotation: unknown= and =take_entry: null=. That's expected
+  for CLI-only takes.
+
+* Next
+** Before calib_01
+- [ ] =git status=, then commit the =record-flow= branch, so calib_01 manifests read =dirty: false=
+- [ ] =rm -r /data/scratch/pilot/test_01_*=
+- [ ] Flicker probe once at 5000/150; enter front/side luma and CV% into =rig.probe= in
+      =sessions/calib_01.yaml=
+- [ ] Fill in =song:= for each take; =lux:= if a reading is taken
+- [ ] Add takes 2 and 3 to =calib_01.yaml= (vary orientation or outfit as planned)
+- [ ] Record: =python record.py --config sessions/calib_01.yaml --take 1= (then 2, 3)
+- [ ] Check each take: =jq '{status, git}' <take>/manifest.json=
+
+** Small record.py follow-ups (not blocking)
+- [ ] Move rotation into =config.CAMERAS= (a mount fact); the session file overrides it
+- [ ] Skip the post-take note prompt when the take failed (needs the end of =main()=)
+
+** After calib_01
+- [ ] Record eval_01
+- [ ] Calibration builders: YOLO letterbox via ffmpeg; RTMPose detector crops (FP32 detector
+      boxes reused across variants)
+- [ ] Decide the FP32 reference env (torch-cuda vs adding OpenCV to onnx-tools)
+- [ ] pipekit optimize workflow (DFC Python API worker, model scripts with normalization, gates)
+- [ ] pipekit compile workflow (CPU, record the contexts)
+- [ ] Bundle + Apptainer container for the HPC; HPC hardware check; AWS fallback
+- [ ] Update the docs when the base image of the setup is taken
