@@ -1,0 +1,238 @@
+#+TITLE: Hofstra HPC cluster: capabilities and smoke test
+#+DATE: 2026-11-25
+#+FILETAGS: :hpc:slurm:apptainer:dfc:
+
+* Summary
+The Hofstra HPC can run the GPU levels (2–4) of the Hailo DFC quantization sweep.
+- *GPUs:* A100 80 GB and H100, both pre-Blackwell and supported by TF 2.18.
+- *Driver:* 595.91 (CUDA 13.2), which runs CUDA 12.5 inside a container.
+- *Containers:* Apptainer passes the GPU into containers with =--nv=.
+- *Constraints that shape the design:*
+  - Compute nodes have no outbound network.
+  - The host OS is RHEL 8.10 with Python 3.6, so DFC must run inside a container.
+  - =--fakeroot= builds aren't available to our user.
+  - The default QoS caps jobs at 1 hour.
+
+* Access
+| Item         | Value                                     |
+|--------------+-------------------------------------------|
+| Login        | =ssh ehuama1@<cluster>= → =login1=         |
+| Account      | =human_pose_estimation=                   |
+| QoS allowed  | =normal=, =long=, =long2x=, =burst=       |
+| Default QoS  | =normal= (1 h max wall); pass =--qos=long= for longer jobs |
+| Fairshare    | Account NormShares 0.20, RawUsage 66; user FairShare 0.467 (2026-11-25) |
+| Partition    | =defq= (default); =copi= exists (1× H100:4 node) |
+| Scheduler    | Slurm 21.08.8-2, =sched/backfill=, =priority/multifactor= |
+
+* Login node (=login1=)
+| Item           | Value                                                  |
+|----------------+--------------------------------------------------------|
+| OS             | RHEL 8.10 (Ootpa), kernel 4.18.0-553.136, glibc 2.28   |
+| CPU / RAM      | AMD EPYC 7232P, 8 cores / 16 threads; 125 GiB          |
+| Python         | System =/usr/bin/python3= 3.6.8; modules =python3=, =python39=; no uv or conda |
+| CUDA modules   | =cuda11.8/toolkit/11.8.0= only (not used; CUDA comes from the container) |
+| Containers     | =/usr/bin/apptainer= 1.5.1 (also =singularity=); module =apptainer/1.1.9= |
+| Network        | Outbound HTTPS works (PyPI, Docker Hub)               |
+| Limits         | open files 1024, processes 466482, memory unlimited   |
+
+* GPU nodes
+| Node | GPUs     | CPUs | RAM      | State (2026-11-25)                     |
+|------+----------+------+----------+----------------------------------------|
+| cn01 | 2× A30   |  128 | 250 GB   | *drained: scheduled maintenance*       |
+| gpu1 | 8× A100  |  128 | 1.03 TB  | mixed                                  |
+| gpu2 | 8× A100  |  128 | 1.03 TB  | mixed (smoke test ran here)            |
+| gpu3 | 2× H100  |  128 | 505 GB   | mixed                                  |
+| gpu4 | 2× H100  |  128 | 505 GB   | mixed                                  |
+| gpu5 | 4× H100  |  128 | 772 GB   | mixed                                  |
+| gpu6 | 4× H100  |  128 | 772 GB   | mixed                                  |
+| gpu7 | 8× H100  |  128 | 2.02 TB  | mixed                                  |
+
+- All GPU nodes: 2 sockets × 32 cores (128 CPUs), RHEL 8.10, kernel 4.18.0-553.174.
+- gpu2, as tested:
+  - NVIDIA A100-SXM4-80GB, compute capability 8.0.
+  - Driver 595.91.07, CUDA Version 13.2.
+  - =/tmp= is about 484 GB free (=TMPDIR=/tmp=).
+  - *No outbound network*: curl to PyPI returned nothing, and a Docker Hub pull timed out.
+
+* Slurm limits
+** QoS
+| QoS      | Max wall   | Per-user TRES      | Max jobs | Priority |
+|----------+------------+--------------------+----------+----------|
+| normal   | 1:00:00    | cpu=256, node=3    |      128 |      250 |
+| burst    | 0:30:00    | cpu=256, node=5    |       32 |      500 |
+| long     | 7-00:00:00 | cpu=350, node=4    |       20 |      200 |
+| long2x   | 14-00:00:00| cpu=64, node=2     |        1 |      100 |
+
+- None of the QoS levels limits GPUs; the only cap is how many are free.
+- The association (=human_pose_estimation=) has no extra limits.
+- *The partition time limit is infinite, but the QoS max wall still applies.* Any optimize run
+  that may go past 1 h needs =--qos=long=.
+
+** Defaults (always set =--mem= and =-t= explicitly)
+| Setting        | Value     | Note                                                 |
+|----------------+-----------+------------------------------------------------------|
+| DefMemPerNode  | UNLIMITED | A job without =--mem= may claim the whole node's memory |
+| MaxMemPerNode  | UNLIMITED |                                                      |
+| MaxJobCount    | 10000     |                                                      |
+
+* Storage
+| Path          | Type                       | Size / free        | Use                                    |
+|---------------+----------------------------+--------------------+----------------------------------------|
+| =$HOME= (/home/ehuama1) | Ceph, shared, mounted on compute | 4.1 TB, 986 GB free (77% used) | =.sif= images, inputs, results |
+| =/tmp= (compute) | Node-local                 | ~484 GB free       | Per-job working space; copy results back to =$HOME= before the job ends |
+| =/scratch=, =/work= | Not present             |                    |                                        |
+
+- Home usage on 2026-11-25: 255 MB.
+- Per-user quota: unknown. =quota -s= printed nothing and =getfattr= isn't installed.
+
+* Apptainer
+| Setting                    | Value                                  |
+|----------------------------+----------------------------------------|
+| =mount home=               | yes: =$HOME= is visible inside containers |
+| =mount tmp=                | yes                                    |
+| =allow setuid=             | yes                                    |
+| Bind paths                 | =/etc/localtime=, =/etc/hosts=         |
+| =--fakeroot=               | *No*: no entry for =ehuama1= in =/etc/subuid= or =/etc/subgid= |
+| Cache                      | =export APPTAINER_CACHEDIR=$HOME/.apptainer/cache= |
+
+* Smoke test (2026-11-25): passed
+#+begin_src bash
+# login node: pull (needs internet)
+export APPTAINER_CACHEDIR=$HOME/.apptainer/cache
+mkdir -p $HOME/containers
+apptainer pull $HOME/containers/cuda125.sif docker://nvidia/cuda:12.5.1-base-ubuntu22.04
+
+# compute node: run offline from $HOME
+srun -A human_pose_estimation -p defq --gres=gpu:A100:1 -c 4 --mem=16G -t 00:05:00 \
+  apptainer exec --nv $HOME/containers/cuda125.sif nvidia-smi -L
+#+end_src
+Result: =GPU 0: NVIDIA A100-SXM4-80GB (UUID: GPU-57e7da5b-...)=
+
+Notes from the run:
+- The =xattr ... ENOTSUP= warnings during the pull are harmless: the image was built rootless on a
+  filesystem without extended attributes.
+- The first attempt, =--gres=gpu:A30:1=, queued forever because =cn01= is drained. Check node
+  state with =sinfo -N -o "%N %G %T %E"=.
+- Pulling a =docker://= URI inside a job fails, because compute nodes have no network.
+
+* Design consequences for the DFC sweep
+1. *Run in a container.* RHEL 8 with glibc 2.28 and Python 3.6 can't host DFC 3.34. The image
+   will be Ubuntu 22.04, Python 3.10, CUDA 12.5 and cuDNN 9, plus the DFC 3.34 wheel and its
+   pinned dependencies.
+2. *Build on VM 102, not on the HPC.* =--fakeroot= isn't available, so the =.sif= is built
+   where we have root (VM 102) and copied to =$HOME/containers/= (~8–10 GB expected). A second
+   option is to ask HPC support to add =ehuama1= to =/etc/subuid= and =/etc/subgid=.
+3. *Make the bundle self-contained.* No pip and no downloads inside jobs. The image, model HARs,
+   calibration sets, model scripts and the job's ledger and contracts are all staged on =$HOME=
+   from the login node.
+4. *Work in =/tmp=, keep results in =$HOME=.* Copy the inputs to =/tmp= at job start, write
+   outputs there, then copy the finished records back to =$HOME= (records keep their
+   marker-last rule). Results are then pulled down to VM 102.
+5. *Size jobs as one GPU per contract.*
+   - Target A100 (=--gres=gpu:A100:1=) and fall back to =--gres=gpu:1=.
+   - Ask for =-c 8–16=, an explicit =--mem= (e.g. 64G) and an explicit =-t=.
+   - Use =--qos=long= for anything that may exceed 1 h (RTMW-l, levels 3–4). At most 20 such jobs
+     at once, within 350 CPUs.
+6. *Quick jobs*: =normal= (1 h, up to 128 jobs) suits short checks, e.g. a level-2 run of
+   YOLOv8n (1504 s on CPU, expected to be much faster on an A100).
+
+* Packaging and run pipeline (planned)
+Two artifacts travel to the HPC, and they change at very different rates:
+- *The image* (=dfc-3.34.0_<sha>.sif=): the DFC runtime only. It is rebuilt only when DFC, CUDA
+  or the pinned dependencies change.
+- *The bundle* (=bundles/<bundle_id>/=): everything one sweep needs: pipekit source at a commit,
+  the contracts, HARs, calibration sets, model scripts and the job script. It is rebuilt for
+  every sweep.
+
+Keeping pipekit out of the image means a code fix needs only a new bundle, not a ~10 GB image
+rebuild.
+
+** Image build (once per DFC version)
+#+begin_src dot :file hpc_image_build.svg :exports both
+digraph image_build {
+  rankdir=LR; node [shape=box, fontname="Helvetica", fontsize=10];
+  edge [fontname="Helvetica", fontsize=9];
+
+  subgraph cluster_vm102 {
+    label="VM 102 (root available)"; style=rounded;
+    wheel [label="hailo_dataflow_compiler-3.34.0\n(.whl)"];
+    lock  [label="requirements.lock\n(pip freeze of ~/envs/hailo-dfc,\nminus DFC itself)"];
+    def   [label="dfc.def\nFrom: nvidia/cuda:12.5.1-cudnn-runtime-ubuntu22.04\n+ python3.10 venv /opt/dfc\n+ lock + wheel\nENV CUDA_DEVICE_ORDER=PCI_BUS_ID"];
+    build [label="sudo apptainer build", shape=ellipse];
+    sif   [label="dfc-3.34.0_<sha>.sif\n(~8-10 GB)"];
+    cpuck [label="CPU check\napptainer exec dfc.sif\nhailo --version\npython -c 'import hailo_sdk_client'", shape=ellipse];
+  }
+
+  subgraph cluster_hpc {
+    label="HPC"; style=rounded;
+    hsif  [label="$HOME/containers/\ndfc-3.34.0_<sha>.sif"];
+    gpuck [label="srun --gres=gpu:A100:1\napptainer exec --nv dfc.sif\ntf.config.list_physical_devices('GPU')", shape=ellipse];
+  }
+
+  wheel -> def; lock -> def;
+  def -> build -> sif -> cpuck;
+  cpuck -> hsif [label="rsync -> login1\n(sha256 checked)"];
+  hsif -> gpuck;
+}
+#+end_src
+
+** Sweep run (once per sweep)
+#+begin_src dot :file hpc_sweep_run.svg :exports both
+digraph sweep_run {
+  rankdir=TB; node [shape=box, fontname="Helvetica", fontsize=10];
+  edge [fontname="Helvetica", fontsize=9];
+
+  subgraph cluster_vm102 {
+    label="VM 102"; style=rounded;
+    plan   [label="pipekit plan\noptimize ledger\n(contracts with requires.gpus >= 1)"];
+    bundle [label="pipekit bundle --target hpc\nselect pending GPU contracts"];
+    bdir   [label="bundles/<bundle_id>/\n  bundle.json (sha256 of every file, pipekit commit)\n  contracts.json (one per array index)\n  pipekit/ (source @ commit)\n  inputs/ HARs, calib .npy, model scripts\n  job.sbatch"];
+    ingest [label="pipekit ingest <bundle_id>\nverify markers + hashes\nmark contracts done / failed"];
+    compile[label="compile workflow\n(VM 102 CPU)"];
+  }
+
+  subgraph cluster_login {
+    label="HPC login1 (has internet, no GPU)"; style=rounded;
+    hb     [label="$HOME/bundles/<bundle_id>/"];
+    submit [label="sbatch --array=0..N-1\n-A human_pose_estimation\n--qos normal | long\n--gres=gpu:A100:1 -c 8 --mem=64G -t ...", shape=ellipse];
+    hres   [label="$HOME/results/<bundle_id>/\n<contract_key>/ (marker written last)"];
+  }
+
+  subgraph cluster_compute {
+    label="HPC compute node (no internet)"; style=rounded;
+    stage  [label="copy inputs ->\n/tmp/$SLURM_JOB_ID", shape=ellipse];
+    run    [label="apptainer exec --nv dfc.sif\npython -m pipekit run\n--contract $SLURM_ARRAY_TASK_ID", shape=ellipse];
+    rec    [label="/tmp/.../<contract_key>/\nquantized .har, log,\nmetrics.json, marker"];
+    back   [label="copy record -> $HOME/results\n(marker last)", shape=ellipse];
+  }
+
+  plan -> bundle -> bdir;
+  bdir -> hb [label="rsync"];
+  hb -> submit -> stage -> run -> rec -> back -> hres;
+  hres -> ingest [label="rsync back"];
+  ingest -> compile;
+}
+#+end_src
+
+Notes:
+- *No shared ledger on the HPC.* Each array task writes only its own record directory. The ledger
+  stays on VM 102 and is updated by =ingest=. This avoids =fcntl= locks across Ceph and many nodes.
+- A record counts as done only if its marker exists and its hashes match =bundle.json=. A job
+  killed mid-copy leaves no marker and is re-queued at the next bundle.
+- The QoS is chosen per contract from an estimated runtime: =normal= (≤ 1 h) for small models and
+  low levels, =long= for RTMW-l and levels 3–4. A sweep with both becomes two array jobs.
+- =dfc_env()= still applies inside the container. With a GPU visible, =CUDA_VISIBLE_DEVICES= comes
+  from Slurm. The guard that rejects a GPU contract with the GPU hidden still protects against a
+  job landing without a GPU.
+
+* Open items
+- [X] Default QoS: =normal= (1 h). Long jobs must pass =--qos=long=
+- [X] Fairshare: account NormShares 0.20, user FairShare 0.467. Usage so far is small (RawUsage 66)
+- [ ] Find the per-user quota on =/home= (ask HPC support, or =df= / =lfs=-style tools if
+      documented)
+- [ ] Is there a usage policy for the login node (heavy staging or untarring)?
+- [ ] Install Apptainer on VM 102 (needed to build the image)
+- [ ] Design =bundle= / =ingest= commands and =targets/hpc.yaml= in pipekit
+- [ ] Build the DFC =.sif= on VM 102; run a TF GPU check inside it on an A100
+      (=tf.config.list_physical_devices('GPU')=)
+- [ ] First real job: YOLOv8n, level 2, on A100; compare with the 1504 s CPU baseline
