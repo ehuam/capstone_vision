@@ -11,7 +11,7 @@ ts_host is host CLOCK_MONOTONIC; utc ~= ts_host + manifest.mono_to_utc_offset_s.
 python record.py --write-template sessions/calib_01.yaml
 python record.py --config sessions/calib_01.yaml --take 1 [--seconds 30 ...]
 """
-import argparse, csv, hashlib, json, os, platform, shutil, socket, subprocess, threading, time, datetime as dt
+import argparse, csv, hashlib, json, os, sys, platform, shutil, socket, subprocess, threading, time, datetime as dt
 from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,8 +19,9 @@ from types import SimpleNamespace
 import depthai as dai
 import zstandard as zstd
 
-from capstone_tools.models import session as sess
+from capstone_tools import session as sess
 from capstone_tools.config import CAMERAS
+from capstone_tools.models.session import KINDS, SessionConfig
 from capstone_tools.preflight import check_network
 from pipekit.models.stage import Telemetry
 
@@ -112,6 +113,17 @@ def link_check(q_rgb, q_dep, seconds):
         "passed": fps >= MIN_FPS and gaps(rs) == 0 and gaps(ds) == 0
     }
 
+def device_facts(dev):
+    out = dict()
+    for name, fn in (("device_name", getattr(dev, "getDeviceName", None)),
+                     ("bootloader", getattr(dev, "getBootloaderVersion", None))):
+        try:
+            v = fn() if fn else None
+            out[name] = str(v) if v is not None else None
+        except Exception:
+            out[name] = None
+    return out
+    
 
 def sample_telemetry(dev):
     """
@@ -183,17 +195,17 @@ def run_camera(key, outdir, a, barrier, stop, summary):
                     open(d / "depth.csv", "w", newline="") as cdep, \
                     open(d / "telemetry.csv", "w", newline="") as ctel:
                 fdep = zstd.ZstdCompressor(level=3, threads=2).stream_writer(raw_dep)
-                wr, wd, wt = csv.writer(crgb), csv.writer(cdep), csv.write(ctel)
+                wr, wd, wt = csv.writer(crgb), csv.writer(cdep), csv.writer(ctel)
                 wr.writerow(["idx", "seq", "ts_host", "ts_dev", "bytes", "frame_type"])
                 wd.writerow(["idx", "seq", "ts_host", "ts_dev"])
-                wt.writerow("ts_host", "rgb_frames", "depth_frames", *TELEMETRY_FIELDS)
+                wt.writerow(["ts_host", "rgb_frames", "depth_frames", *TELEMETRY_FIELDS])
                 
                 started = False  # wait for first I-frame to start writing, so we can decode from the start
                 t0 = time.monotonic()
                 next_tel = t0
                 while (not stop.is_set() and p.isRunning()
                        and time.monotonic() - t0 < a.seconds):
-                    if time.monotonic() >= next_tel:
+                    if time.monotonic() >= next_tel:                # ~1 Hz device health
                         wt.writerow([
                             round(time.monotonic(), 3),
                             len(rseq),
@@ -244,7 +256,7 @@ def main():
     
     # everything below can come from --config; a flag given here overrides it.
     ap.add_argument("--session")                            # calib_01, eval01..
-    ap.add_argument("--kind", choices=sess.KINDS)
+    ap.add_argument("--kind", choices=KINDS)
     ap.add_argument("--subject")
     ap.add_argument("--move")
     ap.add_argument("--lighting")
@@ -267,11 +279,10 @@ def main():
         sess.write_template(Path(a.write_template))
         print(f"[*] wrote {a.write_template}")
         return
-    
-    cfg, cfg_sha = sess.load(Path(a.config)) if a.config else ({}, None)
+        
+    cfg, cfg_sha = sess.load(Path(a.config)) if a.config else (SessionConfig(), None)
     cli = {k: v for k, v in vars(a).items() if k not in ("config", "write_template", "take", "cam")}
-    v, entry = sess.resolve(cli, cfg, a.take)
-    sess.check_required(v)
+    settings, take = sess.resolve(cli, cfg, a.take)
     
     keys, rotation = sess.cameras(",".join(CAMERAS) if a.cam == "both" else a.cam, cfg)
     unknown = [k for k in keys if k not in CAMERAS]
@@ -286,28 +297,43 @@ def main():
         raise SystemExit("[ERROR] preflight failed; nothing recorded. Fix the camera(s) above or pass --cam explicitly.")
 
     start = dt.datetime.now(dt.timezone.utc)
-    outdir = Path(a.root) / a.kind / f"{a.session}_T{a.take:02d}_{a.move}_{start:%Y%m%dT%H%M%SZ}"
+    outdir = (
+        Path(settings.root) / settings.kind / 
+        f"{settings.sesion}_T{settings.take:02d}_{settings.move}_{start:%Y%m%dT%H%M%SZ}"
+    )
     outdir.mkdir(parents=True)
+    if a.config:
+        shutil.copy2(a.config, outdir / "session.yaml")
     
-    version = Path(__file__).with_name("VERSION")
+    repo = Path(__file__).resolve().parent
+    git = git_info(repo)
+    version = repo / "VERSION"
     manifest = {
-        **vars(a), "cameras": keys, "utc_start": start.isoformat(),
-        "mono_to_utc_offset_s": time.time() - time.monotonic(),  # [4]
-        "rgb": {"size": RGB_SIZE, "fps": FPS, "codec": "H265_MAIN", "kbps": a.kbps,
+        **asdict(settings), "cam": ",".join(keys), "cameras": keys, "rotation": rotation,
+        "utc_start": start.isoformat(),
+        "mono_to_utc_offset_s": time.time() - time.monotonic(),
+        "session_file": {"path": a.config, "sha256": cfg_sha, "copy": "session.yaml" if a.config else None},
+        "take_entry": asdict(take) if take else None, "rig": cfg.get("rig"), "session_notes": cfg.get("notes"), 
+        "preflight": pre, "git": git,
+        "host": {
+            "hostname": socket.gethostname(), "python": platform.python_version(), "kernel": platform.release()
+        },
+        "rgb": {"size": RGB_SIZE, "fps": FPS, "codec": "H265_MAIN", "kbps": settings.kbps,
                 "gop": FPS, "b_frames": 0, "rate_control": "VBR"},
         "depth": {"size": DEPTH_SIZE, "stereo_input": STEREO_SIZE, "align": "CAM_A",
                   "format": "uint16 mm, raw concatenated frames, zstd"},
         "depthai": dai.__version__,
-        "code_version": version.read_text().strip() if version.exists() else "unknown",
+        "code_version": git['commit'] or (version.read_text().strip() if version.exists() else "unknown"),
         "chrony": subprocess.run(["chronyc", "-c", "tracking"], capture_output=True, text=True).stdout.strip(),
     }
     
+    a = settings              # resolved values drive the pipeline
     barrier, stop, summary = threading.Barrier(len(keys)), threading.Event(), {}
     threads = [threading.Thread(target=run_camera, args=(k, outdir, a, barrier, stop, summary))
                for k in keys]
     for t in threads:
         t.start()
-    try:  # [2] wait for cameras, not a timer
+    try:  # wait for cameras, not a timer
         for t in threads:
             t.join()
     except KeyboardInterrupt:
@@ -318,9 +344,18 @@ def main():
     
     manifest["utc_end"] = dt.datetime.now(dt.timezone.utc).isoformat()
     manifest["summary"] = summary
-    (outdir / "manifest.json").write_text(json.dumps(manifest, indent=2))
+    failed = { k:s["error"] for k,s in summary.items() if s.get("error")}
+    manifest["status"] = "failed" if failed else "ok"
+    if sys.stdin.isatty():
+        try:
+            manifest["post_note"] = input("Note for this take (Enter to skip): ").strip()
+        except EOFError:
+            manifest["post_note"] = ""
     manifest["files"] = {str(f.relative_to(outdir)): {"bytes": f.stat().st_size, "sha256": sha256(f)}
-                         for f in sorted(outdir.rglob("*")) if f.is_file()}
+                         for f in sorted(outdir.rglob("*")) if f.is_file()}        
+    tmp = outdir / "manifest.json.tmp"
+    tmp.write_text(json.dumps(manifest, indent=2))
+    os.replace(tmp, outdir / "manifest.json")               # last: a folder without it is considered incomplete
     
     print(f"\n{outdir}")
     for k, s in summary.items():
@@ -329,6 +364,8 @@ def main():
         else:
             print(f"  {k:<6} rgb {s['rgb_frames']} (gaps {s['rgb_gaps']}, skipped-to-I {s['rgb_skipped_to_I']})  "
                   f"depth {s['depth_frames']} (gaps {s['depth_gaps']})")
+    if failed:
+        raise SystemExit(f"[ERROR] take failed: {failed}. Re-run the take")
 
 
 if __name__ == "__main__":
