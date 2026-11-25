@@ -4,10 +4,11 @@ Nothing else
 """
 import traceback
 from pathlib import Path
-from typing import Optional
+from typing import Iterable, Optional
 
+from pipekit.core.capabilities import probe
 from pipekit.core.logging_config import get_logger
-from pipekit.models.contract import ContractRecord, HostInfo, Status
+from pipekit.models.contract import Contract, ContractRecord, HostInfo, Status, utc_now
 from pipekit.models.settings import HostSettings
 from pipekit.models.stage import StageContext
 
@@ -16,16 +17,33 @@ from .pipeline import Pipeline, StageFailed
 
 logger = get_logger(None, __name__)
 
+ATTEMPT_SCHEMA = 1
+
 class Executor:
     def __init__(self,
         ledger: Ledger,
         work_root: Path,
-        settings: HostSettings
+        settings: HostSettings,
+        tags: Iterable[str] = (),
     ):
         self.ledger = ledger
         self.work_root = work_root
         self.settings = settings
         self.host = HostInfo.current()
+        self.profile = probe(tags)              # what this process can use (cgroups, Slurm, CUDA_VISIBLE_DEVICES)
+        
+    def eligible(self, c: Contract) -> bool:
+        return not c.requires.unmet(self.profile)
+    
+    def ineligible(self) -> dict[str, list[str]]:
+        """
+        pending contracts this host may not run, with the reasons
+        """
+        return {
+            r.contract.label or k: why
+            for k, r in self.ledger.records().items()
+            if r.status is Status.PENDING and (why := r.contract.requires.unmet(self.profile))
+        }
         
     def work_dir (self, rec: ContractRecord) -> Path:
         return self.work_root / rec.contract.key / f"attempt-{rec.attempts}"
