@@ -12,7 +12,7 @@ import json
 import os
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterable, Iterator, Optional
+from typing import Callable, Iterable, Iterator, Optional
 
 from pipekit.models.contract import Contract, ContractRecord, HostInfo, Status, utc_now
 
@@ -61,16 +61,71 @@ class Ledger:
                     added += 1
         return added, skipped
     
-    def claim(self, host: HostInfo) -> Optional[ContractRecord]:
+    @staticmethod
+    def _start(rec: ContractRecord, host: HostInfo) -> None:
+        rec.status, rec.host, rec.started_at = Status.RUNNING, host, utc_now()
+        rec.attempts += 1
+        rec.finished_at = rec.failed_stage = rec.error = None
+    
+    def claim(
+            self,
+            host: HostInfo,
+            eligible: Optional[Callable[[Contract], bool]] = None
+    ) -> Optional[ContractRecord]:
+        """
+        first pending contract that 'eligible' accepts (None = any)
+        """
         with self._locked() as records:
             for rec in records.values():
-                if rec.status is Status.PENDING:
-                    rec.status, rec.host, rec.started_at = Status.RUNNING, host, utc_now()
-                    rec.attempts += 1
-                    rec.finished_at = rec.failed_stage = rec.error = None
+                if rec.status is Status.PENDING and (eligible is None or eligible(rec.contract)):
+                    self._start(rec, host)
                     return rec
         return None
     
+    def mark_bundled(self, keys: Iterable[str], bundle_id: str) -> dict[str, int]:
+        """
+        Hand pending contracts to a bundle: running, owned by host 'bundle:<id>'.
+        Returns key -> attempt number; ingest must present the same number to adopt().
+        keys that are missing or no longer pending are left out of the result.
+        """
+        host = HostInfo(f"bundle:{bundle_id}", 0, "", "")
+        out: dict[str, int] = {}
+        with self._locked() as records:
+            for k in keys:
+                r = records.get(k)
+                if r is not None and r.status is Status.PENDING:
+                    self._start(r, host)
+                    out[k] = r.attempts
+        return out
+
+    def adopt(
+            self,
+            key: str,
+            attempt: int,
+            status: Status,
+            host: HostInfo,
+            started_at: Optional[str],
+            finished_at: Optional[str],
+            failed_stage: Optional[str] = None,
+            error: Optional[str] = None,
+    ) -> bool:
+        """
+        record the outcome of an attempt that ran elsewhere (a bundle).
+        false if the contract was reset or reclaimed since it was bundled.
+        """
+        if status not in (Status.DONE, Status.FAILED):
+            raise ValueError(f"adopt needs done or failed, got {status.value}")
+        with self._locked() as records:
+            r = records.get(key)
+            if r is None or not self._owns(r, attempt):
+                return False
+            r.status, r.host = status, host
+            r.started_at, r.finished_at = r.started_at, finished_at
+            r.failed_stage, r.error = failed_stage, error
+            return True
+        
+
+
     @staticmethod
     def _owns(r:ContractRecord, attempt: int) -> bool:
         """
