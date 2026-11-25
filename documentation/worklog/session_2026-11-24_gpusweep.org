@@ -1,0 +1,217 @@
+#+TITLE: DFC Phase 0: Python API Smoke Test (CPU, VM 102)
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-11-24 Tue>
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+Related: [[file:hailo_dfc_workstation_bringup.org]] (DFC env, GPU incompatibility),
+[[file:claude/pilot_data_and_calibration.org]] (calibration-set specification).
+Status: test 1 of 5 done (yolov8n, level 0, 4-bit ratio 0.3). Tests 2 to 5 pending.
+Conventions: "(likely)" marks an interpretation not yet confirmed on the system.
+
+* 1. Purpose
+Before building the pipekit optimize workflow, check on VM 102's CPU (free, minutes) the
+things that workflow depends on, rather than finding them on paid AWS GPU hours.
+| # | Question                                                                 | Test     | Status  |
+|---+--------------------------------------------------------------------------+----------+---------|
+| 1 | Does the DFC Python API (ClientRunner) load a split HAR, optimize it, and run all three emulators? | 1 | Yes |
+| 2 | Does the normalization model-script line make FP_OPTIMIZED(raw) equal NATIVE(normalized)? | 1 | Yes |
+| 3 | Does an explicit 4-bit ratio apply to a small model (YOLOv8n)?           | 1        | Yes (0.31) |
+| 4 | What does DFC log for levels 1 and 2 on CPU? Can level 1 run on VM 102?  | 2, 3     | Pending |
+| 5 | How long does one compile take on CPU?                                   | 4        | Pending |
+| 6 | Does RTMPose (ImageNet mean/std normalization) behave the same?          | 5        | Pending |
+
+* 2. Environment fix: hiding the GPU from DFC
+** Problem
+- VM 102 has the RTX 5070 Ti (Blackwell, sm_120) passed through. DFC 3.34 is pinned to
+  TensorFlow 2.18 / CUDA 12.5 and cannot run kernels on it (=CUDA_ERROR_INVALID_PTX=), so
+  the GPU must be hidden from every DFC process.
+- The bring-up doc planned an =export CUDA_VISIBLE_DEVICES=-1= line in the =hailo-dfc=
+  activate script. It had never been added: =printenv CUDA_VISIBLE_DEVICES= was empty.
+- Not a Proxmox issue: a host's environment never reaches a guest. VM 102's shell gets its
+  variables only from its own =~/.bashrc=, profile files and the venv's =activate= script.
+
+** Fix (2026-11-24)
+For the current shell:
+#+begin_src sh
+export CUDA_VISIBLE_DEVICES=-1
+printenv CUDA_VISIBLE_DEVICES        # -> -1
+#+end_src
+Permanent, for the DFC env only (=workon-torch= is unaffected):
+#+begin_src sh
+grep -n CUDA_VISIBLE_DEVICES ~/envs/hailo-dfc/bin/activate     # was empty
+echo 'export CUDA_VISIBLE_DEVICES=-1' >> ~/envs/hailo-dfc/bin/activate
+#+end_src
+
+** Verification
+- =printenv CUDA_VISIBLE_DEVICES= prints =-1=.
+- =run.log= shows =failed call to cuInit: ... CUDA_ERROR_NO_DEVICE= twice. This is the
+  intended result: the driver (libcuda 580.178.4) is loaded, but no device is visible, so
+  TensorFlow falls back to CPU instead of crashing on the Blackwell GPU.
+
+** Caveats
+- Rebuilding the venv (=uv venv=) regenerates =activate= and drops the line. Re-add it.
+- Calling =~/envs/hailo-dfc/bin/python= or =~/envs/hailo-dfc/bin/hailo= directly, without
+  =workon-hailo=, skips =activate=. Prefix such commands with =CUDA_VISIBLE_DEVICES=-1=.
+- pipekit's =dfc_env()= sets the variable explicitly for every DFC subprocess, so the
+  workflows do not depend on the shell.
+
+** Other fix during the run
+=~/scripts/capstone_vision/setup/smoke_api.py ...= failed with =Permission denied=: the file
+has no execute bit or shebang. Run it through the env's interpreter instead:
+=python ~/scripts/capstone_vision/setup/smoke_api.py ...= (after =workon-hailo=).
+
+* 3. Test 1: yolov8n, level 0, 4-bit ratio 0.3
+** Command
+#+begin_src sh
+workon-hailo
+mkdir -p ~/dfc-test/api/n_l0 && cd ~/dfc-test/api/n_l0
+python ~/scripts/capstone_vision/setup/smoke_api.py \
+  /data/splits/yolov8n_pose_640/08805bf3d3f31d4b/backbone.har 0 0.3 64 2>&1 | tee run.log
+#+end_src
+
+** Inputs
+| Item              | Value                                                                 |
+|-------------------+-----------------------------------------------------------------------|
+| HAR               | =/data/splits/yolov8n_pose_640/08805bf3d3f31d4b/backbone.har= (split workflow output) |
+| Input layer       | =net_00_source/input_layer1=, shape 640x640x3 (read from the HN)       |
+| Calibration data  | 64 random frames, values 0 to 255 as float32, seed 0 (mechanics only, not representative) |
+| Emulator inputs   | first 4 calibration frames                                            |
+| Model script      | below                                                                 |
+#+begin_example
+normalization1 = normalization([0.0, 0.0, 0.0], [255.0, 255.0, 255.0])
+model_optimization_flavor(optimization_level=0, compression_level=0)
+model_optimization_config(compression_params, auto_4bit_weights_ratio=0.3)
+model_optimization_config(calibration, calibset_size=64)
+#+end_example
+
+** Results: run summary
+| Item                          | Value                                                         |
+|-------------------------------+---------------------------------------------------------------|
+| Optimize wall time            | 33 s (CPU)                                                    |
+| Calibration                   | "Using dataset with 64 entries", about 15 s                   |
+| 4-bit layers                  | 6: conv21 (294.91k params), conv23, conv24, conv50, conv61, conv62 (147.46k each) |
+| 4-bit ratio requested/achieved | 0.30 / 0.31 ("Ratio of weights in 4bit is 0.31")             |
+| Algorithms run                | Mixed Precision, Statistics Collector, Fix zp_comp Encoding, MatmulDecomposeFix |
+| Algorithms skipped            | MatmulDecompose, LayerNorm Decomposition, Matmul Equalization, Finetune encoding, Bias Correction, Adaround, Quantization-Aware Fine-Tuning, Layer Noise Analysis |
+| Warning                       | "Running model optimization with zero level of optimization is not recommended for production use" |
+| Output                        | =smoke_l0_r0.3.har=                                           |
+
+** Results: per output
+Output roles are inferred from the YOLOv8-pose head (likely): per scale, 64 channels = box
+distribution (4 x 16 DFL bins), 1 channel = person score, 51 channels = 17 keypoints x (x, y,
+visibility).
+| Out | Shape (N,H,W,C) | Stride | Role (likely)  | native vs FP (rel. max) | FP vs quant SNR (dB) |
+|-----+-----------------+--------+----------------+-------------------------+----------------------|
+|   0 | 4,80,80,64      |      8 | box            |                 1.0e-06 |                 15.5 |
+|   1 | 4,80,80,1       |      8 | person score   |                 7.1e-07 |                 22.8 |
+|   2 | 4,80,80,51      |      8 | keypoints      |                 2.2e-06 |                 10.3 |
+|   3 | 4,40,40,64      |     16 | box            |                 1.6e-06 |                 13.1 |
+|   4 | 4,40,40,1       |     16 | person score   |                 1.6e-06 |                 12.3 |
+|   5 | 4,40,40,51      |     16 | keypoints      |                 2.1e-06 |                  8.4 |
+|   6 | 4,20,20,64      |     32 | box            |                 1.1e-06 |                  8.0 |
+|   7 | 4,20,20,1       |     32 | person score   |                 1.5e-06 |                 12.4 |
+|   8 | 4,20,20,51      |     32 | keypoints      |                 1.3e-06 |                  7.5 |
+
+Metric definitions (as computed by =smoke_api.py=):
+- native vs FP = max |NATIVE(x/255) - FP_OPTIMIZED(x)| / max |NATIVE(x/255)|.
+- SNR = 10 log10( sum FP^2 / sum (FP - QUANT)^2 ). 10 dB means the quantization error
+  carries 10% of the signal's energy; 20 dB means 1%.
+
+* 4. Interpretation
+1. *The Python API path works on CPU.* ClientRunner loaded the split HAR, applied the
+   model script, optimized, saved a HAR and ran SDK_NATIVE, SDK_FP_OPTIMIZED and
+   SDK_QUANTIZED. The optimize workflow can be built on a DFC-venv worker script.
+2. *The normalization gate passes.* Relative differences of 7e-7 to 2.2e-6 are float32
+   round-off. FP_OPTIMIZED fed raw 0-255 frames equals the original model fed frames
+   divided by 255, so the normalization line is right for YOLOv8 and the level-0
+   full-precision changes do not alter the function. This check only proves the line is
+   applied consistently; the /255 value itself comes from Ultralytics' preprocessing.
+3. *The 4-bit ratio axis exists even for the smallest model.* The docs say
+   =compression_level= is skipped on small networks, but the explicit
+   =auto_4bit_weights_ratio= was applied. The achieved ratio is 0.31, not 0.30, because
+   DFC assigns whole layers. Cross-check: 6 layers hold about 1.03M parameters, and
+   1.03M / 0.31 is about 3.3M, the size of YOLOv8n-pose.
+4. *The effective level can be read from which algorithms ran.* The log names each
+   algorithm with "Starting <name>" or "<name> skipped". At level 0, Bias Correction,
+   Finetune, Adaround and QFT were all skipped. This fingerprint is a better check than
+   searching for a "reduced level" warning. Expected from the DFC docs (to confirm in
+   tests 2 and 3): level 1 runs Bias Correction; level 2 runs fine-tuning; levels 3 and 4
+   run Adaround. Note that Equalization, listed in the docs as part of level 0, does not
+   appear in this log; check whether it appears at level 1.
+5. *The SNR numbers are not accuracy results.* Random inputs do not produce the
+   activation distributions of real frames. The pattern is still worth re-checking with
+   the real calibration set: the keypoint outputs and the coarse 20x20 scale have the
+   lowest SNR (7.5 to 10.3 dB), the person score at stride 8 the highest (22.8 dB).
+   Hypothesis: keypoint regression is the most quantization-sensitive branch.
+6. *Log lines that are expected and harmless:* "Could not find cuda drivers ... GPU will
+   not be used", the cuFFT / cuDNN / cuBLAS "Unable to register factory" errors, the
+   oneDNN and CPU-instruction notices, "Local rendezvous is aborting with status:
+   OUT_OF_RANGE: End of sequence" (end of a TensorFlow dataset), and "Found model with 3
+   input channels, using real RGB images for calibration" (DFC confirming it uses the
+   data it was given).
+7. *Layer names carry the prefix =net_00_source/=.* The split workflow parsed
+   =00_source.onnx= without =--net-name=, so DFC named the network after the file. Any
+   per-layer model-script command (for example =quantization_param=) must use this
+   prefix. Passing =--net-name <model_name>= in the split parse would give readable names
+   but changes every HAR hash; defer until after the deadline.
+
+* 5. Decisions for the optimize workflow
+- Run optimize through a worker script in the DFC venv using ClientRunner (confirmed).
+- Gate 1: native vs FP relative difference below 1e-4 on held-out frames, for every
+  output. A failure means the normalization or input handling is wrong.
+- Record the achieved 4-bit ratio and the list of 4-bit layers from the log; analyze
+  results against the achieved ratio, not the requested one.
+- Gate 2: verify the effective optimization level from the algorithm start/skip lines
+  (exact patterns fixed after tests 2 and 3).
+- Record per-output FP vs quant SNR on the probe set as a degradation metric, alongside the
+  saved emulator outputs for later keypoint-level evaluation.
+- Always set =calibset_size= explicitly: the log confirms DFC uses exactly the number
+  requested.
+
+* 6. Remaining Phase 0 tests
+Run each in its own folder so the DFC logs do not mix (=hailo_sdk.client.log= is written
+to the current directory). All after =workon-hailo=.
+#+begin_src sh
+# Test 2: level 1 on CPU
+mkdir -p ~/dfc-test/api/n_l1 && cd ~/dfc-test/api/n_l1
+python ~/scripts/capstone_vision/setup/smoke_api.py \
+  /data/splits/yolov8n_pose_640/08805bf3d3f31d4b/backbone.har 1 0 256 2>&1 | tee run.log
+grep -E "Starting|skipped|optimization level|reduc" hailo_sdk.client.log
+#+end_src
+#+begin_src sh
+# Test 3: level 2 on CPU, capped at 30 minutes (a timeout is also a result)
+mkdir -p ~/dfc-test/api/n_l2 && cd ~/dfc-test/api/n_l2
+timeout 30m python ~/scripts/capstone_vision/setup/smoke_api.py \
+  /data/splits/yolov8n_pose_640/08805bf3d3f31d4b/backbone.har 2 0 1024 2>&1 | tee run.log
+grep -E "Starting|skipped|optimization level|reduc" hailo_sdk.client.log
+#+end_src
+#+begin_src sh
+# Test 4: compile time on CPU
+cd ~/dfc-test/api/n_l0
+bash -c 'time hailo compiler smoke_l0_r0.3.har --hw-arch hailo8 --output-dir .' 2>&1 | tee compile.log
+#+end_src
+#+begin_src sh
+# Test 5: RTMPose at level 0 (confirm mean/std against rtmlib's preprocess first)
+mkdir -p ~/dfc-test/api/rtm_l0 && cd ~/dfc-test/api/rtm_l0
+python ~/scripts/capstone_vision/setup/smoke_api.py \
+  /data/splits/rtmpose_m_halpe26_256x192/578c8726cfccde5f/backbone.har 0 0.3 64 \
+  --mean 123.675,116.28,103.53 --std 58.395,57.12,57.375 2>&1 | tee run.log
+grep -E "Assigning 4bit|Ratio of weights" hailo_sdk.client.log
+#+end_src
+
+* 7. Files
+| Path                                              | Content                               |
+|---------------------------------------------------+---------------------------------------|
+| =~/scripts/capstone_vision/setup/smoke_api.py=    | Test script (commit it with this doc) |
+| =~/dfc-test/api/n_l0/run.log=                     | Console output of test 1              |
+| =~/dfc-test/api/n_l0/hailo_sdk.client.log=        | DFC log of test 1                     |
+| =~/dfc-test/api/n_l0/smoke_result.json=           | Per-output metrics of test 1          |
+| =~/dfc-test/api/n_l0/smoke_l0_r0.3.har=           | Optimized HAR of test 1 (input to test 4) |
+| =~/envs/hailo-dfc/bin/activate=                   | Now ends with =export CUDA_VISIBLE_DEVICES=-1= |
+
+* Activity Log
+| Date       | Entry |
+|------------+-------|
+| 2026-11-24 | CUDA_VISIBLE_DEVICES found unset in the hailo-dfc env; exported and appended to activate |
+| 2026-11-24 | Test 1 passed: API path, normalization gate, 4-bit ratio 0.31 on YOLOv8n, 33 s optimize on CPU |
