@@ -1,13 +1,13 @@
 """
 Builds a SplitRecord (pipekit.models.split_record) from a verified split.
 """
-import subprocess
 from dataclasses import asdict
 from importlib.metadata import PackageNotFoundError, version
-from pathlib import Path
+
 
 from pipekit.core.hashing import sha256_json
 from pipekit.graph.onnx_adapter import graph_from_onnx
+from pipekit.hailo.dfc import dfc_version
 from pipekit.models.split import VerifiedSplit
 from pipekit.models.split_record import SPLIT_RECORD_SCHEMA, SplitRecord
 from pipekit.models.stage import StageContext
@@ -25,24 +25,7 @@ def pkg_version(name: str) -> str:
         return version(name)
     except PackageNotFoundError:
         return "not installed"
-    
-def dfc_version(dfc_bin: Path) -> str:
-    """
-    Hailo DFC version from its own venv (dfc_bin)
-    The DFC isn't importable here, so we run it as a subprocess and parse its output.
-    Raises: the version is part of record_key, so it must be known.
-    """
-    python_stmts = "import importlib.metadata as m; print(m.version('hailo-dataflow-compiler'))"
-    cmd = [str(dfc_bin / "python"), "-c", python_stmts]
-    try:
-        out = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        raise RuntimeError(f"cannot query DFC version via {cmd[0]}: {e}") from e
-    ver = out.stdout.strip()
-    if out.returncode != 0 or not ver:
-        raise RuntimeError(f"cannot query DFC version (rc={out.returncode}): {out.stderr.strip()}")
-    return ver
-    
+        
 def build_split_record(ctx: StageContext, v: VerifiedSplit) -> SplitRecord:
     ex, dec = v.extracted, v.extracted.decision
     p, cut = dec.model.params, dec.search.cut
