@@ -45,7 +45,7 @@ def render_script(p: OptimizeParams) -> str:
     lines = [
         f"normalization1 = normalization({list(p.mean)}, {list(p.std)})",
         f"model_optimization_flavor(optimization_level={p.opt_level}, compression_level=0)",
-        f"model_optimization_config(calibratoin, calibset_size={p.calibset_size})",
+        f"model_optimization_config(calibration, calibset_size={p.calibset_size})",
         *p.script_extra,
     ]
     return "\n".join(lines) + "\n"
@@ -61,7 +61,7 @@ class ResolveOptimize(Stage):
     
     def run(self, ctx: StageContext, data: Contract) -> OptimizeInputs:
         t0, p, tel = time.monotonic(), OptimizeParams.from_params(data.params), self.telemetry
-        if ctx.profile is not None and (why := data.requirements.unmet(ctx_profile)):
+        if ctx.profile is not None and (why := data.requires.unmet(ctx.profile)):
             raise RuntimeError(f"host does not meet requirements: {why}")
         
         root = ctx.settings.artifact_root
@@ -78,7 +78,7 @@ class ResolveOptimize(Stage):
         if split["record_key"] != p.split_key or split["net_name"] != p.model_name:
             raise ValueError(f"{split_dir}/split.json: key/net_name do not match the contract")
         if split["hw_arch"] != p.hw_arch:
-            raise ValueError(f"split hw_arch {split['hw_arch']} != {p.w_hw_arch}")
+            raise ValueError(f"split hw_arch {split['hw_arch']} != {p.hw_arch}")
         
         har = file_fact(split_dir / "backbone.har")
         if har.sha256 != split["har"]["sha256"]:
