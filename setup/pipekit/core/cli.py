@@ -76,12 +76,15 @@ class RunCommand(Command):
         parser.add_argument("--work-root", type=Path, required=True)
         parser.add_argument("--limit", type=int)
         parser.add_argument("--env", type=Path, default=Path(".env"))
+        parser.add_argument("--tag", action="append", default=[],
+                            help="repeatable: host tags matched against requires.tags")
         
     def run(self, args):
         executor = Executor(
             Ledger(args.ledger),
             args.work_root,
-            load_settings(args.env)
+            load_settings(args.env),
+            tags=args.tag,
         )
         logger.info(
             json.dumps(
