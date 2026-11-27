@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Optional
 
 from pipekit.core.hashing import sha256_file
+from pipekit.core.outputs import write_outputs
 from pipekit.core.proc import run_logged
 from pipekit.core.stage import Stage
 from pipekit.graph.boundary import SplitSearchError, search_cut
@@ -274,6 +275,7 @@ class RecordSplit(Stage):
             shutil.copy2(fact.path, dest / name)
         tmp = dest / "split.json.tmp"
         tmp.write_text(json.dumps(record.to_dict(), indent=2))
-        os.replace(tmp, record_path) # atomic:
+        os.replace(tmp, record_path)                # atomic:
+        write_outputs(ctx, dest)                    # after the marker: only complete records are listed
         self.telemetry.record_path = str(record_path)
         return record
