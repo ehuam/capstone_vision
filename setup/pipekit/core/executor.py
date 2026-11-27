@@ -2,6 +2,7 @@
 Executor = claim a contract, run its pipeline, report done/failed to ledger.
 Nothing else
 """
+import json
 import traceback
 from pathlib import Path
 from typing import Iterable, Optional
@@ -60,30 +61,59 @@ class Executor:
         if not updated:
             logger.warning(f"{key} attempt {attempt}: superseded (reset/re-claimed); result not recorded")
     
+    def _finish(self, work_dir: Path, rec:ContractRecord, status: Status, stage: Optional[str], error: Optional[str]) -> None:
+        """
+        Attempt .json first (one row per attempt, kept forever),
+        then the ledger (latest only.)
+        """
+        key, attempt = rec.contract.key, rec.attempts
+        (work_dir / "attempt.json").write_text(json.dumps({
+            "schema": ATTEMPT_SCHEMA,
+            "contract_key": key,
+            "workflow": rec.contract.workflow,
+            "label": rec.contract.label,
+            "attempt": attempt,
+            "status": status.value,
+            "failed_stage": stage,
+            "error": error,
+            "started_at": rec.started_at,
+            "finished_at": utc_now(),
+            "host": vars(self.host),
+            "profile": self.profile.to_dict(),
+            "contract": rec.contract.to_dict(),           
+        }, indent=2, default=str))
+        if status is Status.DONE:
+            updated = self.ledger.complete(key, attempt)
+        else:
+            updated = self.ledger.fail(key, attempt, stage, error or "")
+        self._report(updated, key, attempt)
+        
     
     def run_one(self) -> Optional[Status]:
-        rec = self.ledger.claim(self.host)
+        rec = self.ledger.claim(self.host, self.eligible)
         if rec is None:
             return None
         
-        key, contract, attempt = rec.contract.key, rec.contract, rec.attempts
+        contract = rec.contract
         work_dir = self.work_dir(rec)
         work_dir.mkdir(parents=True, exist_ok=True)
-        ctx = StageContext(contract, work_dir, self.host, self.settings)
+        ctx = StageContext(contract, work_dir, self.host, self.settings, self.profile)
+        status, stage, error, = Status.FAILED, None, "interrupted"
         try:
             Pipeline.from_names(contract.stages).run(ctx, contract) # first input is the contract
+            status, error = Status.DONE, None
         except StageFailed as e:
+            stage, error = e.stage, str(e)
             self.write_error(work_dir, e)
-            self._report(self.ledger.fail(key, attempt, e.stage, str(e)), key, attempt)
-            return Status.FAILED
         except BaseException as e:
+            error = f"{e.__class__.__name__}: {e}"
             self.write_error(work_dir, e)
-            self._report(self.ledger.fail(key, attempt, None, f"{e.__class__.__name__}: {e}"), key, attempt)
             if not isinstance(e, Exception):
                 raise
             return Status.FAILED
-        self._report(self.ledger.complete(key, attempt), key, attempt)
-        return Status.DONE
+        finally:
+            self._finish(work_dir, rec, status, stage, error)
+        return status
     
     def run_all(self, limit: Optional[int] = None) -> dict[str, int]:
         counts: dict[str, int] = dict()
@@ -92,5 +122,8 @@ class Executor:
             if status is None:
                 break
             counts[status.value] = counts.get(status.value, 0) + 1
+        if skipped := self.ineligible():
+            reasons = sorted( {w for why in skipped.values() for w in why})
+            logger.info(f"{len(skipped)} pending contract(s) not eligible on {self.host.hostname}: {reasons}")
         return counts
         
