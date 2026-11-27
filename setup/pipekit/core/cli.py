@@ -7,6 +7,7 @@ main() is the entry point and imports this module to register commands.
 
 import argparse
 import json
+import sys
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import ClassVar, Optional
@@ -136,6 +137,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         cmd.add_arguments(p)
         p.set_defaults(_command = cmd)
     args = parser.parse_args(argv)
-    return args._command.run(args)
-    
+    try:
+        return args._command.run(args)
+    except FileNotFoundError as e:  # set up mistakes (missing --env file, ledger dir): one line, no traceback
+        print(f"pipekit {args.command}: {e}", file=sys.stderr)
+        return 2
+        
     
