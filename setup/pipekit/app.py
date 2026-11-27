@@ -14,6 +14,7 @@ from pipekit.core.logging_config import configure_logging
 # importing a workflow registers its stages and cli commands
 WORKFLOWS = (
     "pipekit.workflows.split.plan",
+    "pipekit.workflows.calib.commands",
 )
 
 
