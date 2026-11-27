@@ -1,0 +1,55 @@
+"""
+Builds an OptimizeRecord (pipekit.models.optimize) from a gated optimize run.
+"""
+from dataclasses import asdict
+
+from pipekit.core.hashing import sha256_json
+from pipekit.models.files import FileFact
+from pipekit.models.optimize import OPTIMIZE_RECORD_SCHEMA, GatedOptimize, OptimizeRecord
+from pipekit.models.stage import StageContext
+
+
+def build_optimize_record(ctx: StageContext, g: GatedOptimize, files: dict[str, FileFact]) -> OptimizeRecord:
+    run, inp = g.run, g.run.inputs
+    p = inp.params
+    inputs = {
+        "split_key": p.split_key,
+        "har_sha256": inp.har.sha256,
+        "script_sha256": files["model_script.alls"].sha256,   # level, ratio, calibset_size, normalization
+        "calib_frames_sha256": inp.calib.frames_sha256,
+        "probe_frames_sha256": inp.probe.frames_sha256,
+        "hw_arch": p.hw_arch,
+        "dfc": inp.dfc_version,
+    }
+    profile = ctx.profile
+    return OptimizeRecord(
+        schema=OPTIMIZE_RECORD_SCHEMA,
+        record_key=sha256_json(inputs)[:16],
+        contract_key=ctx.contract.key,
+        model_name=p.model_name,
+        opt_level=p.opt_level,
+        ratio_requested=p.ratio,
+        ratio_achieved=g.facts["ratio_achieved"],
+        four_bit_layers=g.facts["four_bit_layers"],
+        calibset_size=p.calibset_size,
+        calib_set=p.calib_set,
+        probe_set=p.probe_set,
+        synthetic=inp.calib.synthetic,
+        calib_source=inp.calib.source,
+        normalization={"mean": list(p.mean), "std": list(p.std)},
+        script=inp.script,
+        inputs=inputs,
+        gates=g.gates,
+        algorithms={"started": g.facts["started"], "skipped": g.facts["skipped"]},
+        outputs=run.result["outputs"],
+        dfc_snr=g.facts["dfc_snr"],
+        timings_s=run.result["timings_s"],
+        tf_gpus=run.result.get("tf_gpus", []),
+        tools=run.result.get("tools", {}),
+        files={n: {"sha256": f.sha256, "bytes": f.bytes} for n, f in files.items()},
+        created_on={
+            "host": asdict(ctx.host),
+            "gpus": [asdict(x) for x in profile.gpus] if profile else [],
+            "bundle_id": None,     # set by ingest for remote runs (step 4)
+        },
+    )
