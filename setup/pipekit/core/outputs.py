@@ -3,7 +3,7 @@ outputs.json:
 The ARTIFACT_ROOT-relative directories one contract attempt produced.
 Written by a workflow's record stage after its marker; read by bundle export and ingest.
 """
-import json, os
+import json, os, shutil
 from pathlib import Path
 
 from pipekit.models.stage import StageContext
@@ -33,3 +33,14 @@ def write_outputs(ctx: StageContext, *dirs: Path) -> None:
 def read_outputs(work_dir: Path) -> list[str]:
     path = work_dir / OUTPUTS_FILE
     return json.loads(path.read_text())["outputs"] if path.exists() else []
+
+def place(src: Path, dst: Path) -> None:
+    """
+    Put src at dst without using space twice: hardlink on the same filesystem, else copy.
+    Only for files nothing writes to afterwards (finished work-dir outputs).
+    """
+    dst.unlink(missing_ok=True)
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
