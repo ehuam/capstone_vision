@@ -74,7 +74,7 @@ class RunCommand(Command):
         
         parser.add_argument("--work-root", type=Path, required=True)
         parser.add_argument("--limit", type=int)
-        parser.add_argument("--env", type=Path, default=True, help="host settings file, e.g. pipekit/envs/ws.env")
+        parser.add_argument("--env", type=Path, required=True, help="host settings file, e.g. pipekit/envs/ws.env")
         parser.add_argument("--tag", action="append", default=[],
                             help="repeatable: host tags matched against requires.tags")
         
