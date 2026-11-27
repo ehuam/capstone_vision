@@ -83,9 +83,9 @@ def write_set(
                 raise RuntimeError(f"{dest} exists with different frames (sha {existing.frames_sha256}")
             return existing, dest, False
         shutil.rmtree(dest, ignore_errors=True)             # an earlier attempt without its marker
-        os.rename(stagins, dest)
+        os.rename(staging, dest)
     finally:
-        shutil.rmtree(stagin, ignore_errors=True)           # no-op after the rename
+        shutil.rmtree(staging, ignore_errors=True)           # no-op after the rename
         
     rec = CalibSet(
         schema=CALIB_SCHEMA,
