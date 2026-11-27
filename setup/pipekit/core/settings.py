@@ -10,14 +10,13 @@ from pipekit.models.settings import HostSettings
 
 def read_dotenv(path:Path) -> dict[str, str]:
     out: dict[str, str] = dict()
-    if path.exists():
-        for raw in path.read_text().splitlines():
-            line = raw.strip()
-            if line and not line.startswith("#") and "=" in line:
-                k, v = line.split("=", 1)
-                out[k.strip()] = os.path.expandvars(
-                    v.split("#", 1)[0].strip().strip("'\"")
-                )
+    for raw in path.read_text().splitlines():
+        line = raw.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            out[k.strip()] = os.path.expandvars(
+                v.split("#", 1)[0].strip().strip("'\"")
+            )
     return out
 
 def load_settings(dotenv: Path) -> HostSettings:
@@ -25,6 +24,8 @@ def load_settings(dotenv: Path) -> HostSettings:
     the file must exist: a missing .env used to fall back to default silently.
     (2026-11-24: MODEL_CACHE=/data/models instead of ws.env's path).
     """
+    if not dotenv.is_file():
+        raise FileNotFoundError(f"settings file not found: {dotenv}")
     file_vars = read_dotenv(dotenv)
     
     def get(key: str, default: str) -> str:
