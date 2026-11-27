@@ -3,6 +3,7 @@ Executor = claim a contract, run its pipeline, report done/failed to ledger.
 Nothing else
 """
 import json
+import os
 import traceback
 from pathlib import Path
 from typing import Iterable, Optional
@@ -78,8 +79,10 @@ class Executor:
             "error": error,
             "started_at": rec.started_at,
             "finished_at": utc_now(),
+            "bundle_id": os.environ.get("PIPEKIT_BUNDLE_ID"),           # None for local runs
             "host": vars(self.host),
             "profile": self.profile.to_dict(),
+            "settings": self.settings.to_dict(),
             "contract": rec.contract.to_dict(),           
         }, indent=2, default=str))
         if status is Status.DONE:

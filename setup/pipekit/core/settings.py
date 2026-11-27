@@ -20,7 +20,11 @@ def read_dotenv(path:Path) -> dict[str, str]:
                 )
     return out
 
-def load_settings(dotenv: Path = Path(".env")) -> HostSettings:
+def load_settings(dotenv: Path) -> HostSettings:
+    """
+    the file must exist: a missing .env used to fall back to default silently.
+    (2026-11-24: MODEL_CACHE=/data/models instead of ws.env's path).
+    """
     file_vars = read_dotenv(dotenv)
     
     def get(key: str, default: str) -> str:

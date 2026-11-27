@@ -64,8 +64,7 @@ class PlanCommand(Command):
     
 class RunCommand(Command):
     """
-    defaults to cwd; when calling pass --env /path/to/.env explicitly.
-    OR ensure ARTIFACT_ROOT, MODEL_CACHE, and DFC_BIN are exported to shell.
+    --env is required (host paths). Exported [to shell environment] ARTIFACT_ROOT, MODEL_CACHE, and DFC_BIN override the file.
     """
     name = "run"
     help = "claim and execute a single contract from the ledger"
@@ -75,15 +74,20 @@ class RunCommand(Command):
         
         parser.add_argument("--work-root", type=Path, required=True)
         parser.add_argument("--limit", type=int)
-        parser.add_argument("--env", type=Path, default=Path(".env"))
+        parser.add_argument("--env", type=Path, default=True, help="host settings file, e.g. pipekit/envs/ws.env")
         parser.add_argument("--tag", action="append", default=[],
                             help="repeatable: host tags matched against requires.tags")
         
     def run(self, args):
+        settings = load_settings(args.env)
+        logger.info(f"[RUN] settings from {args.env}: {settings.to_dict()}")
+        for name, p in (("MODEL_CACHE", settings.model_cache), ("DFC_BIN", settings.dfc_bin)):
+            if not p.is_dir():
+                logger.warning(f"[RUN] {name}={p} does not exist")
         executor = Executor(
             Ledger(args.ledger),
             args.work_root,
-            load_settings(args.env),
+            settings,
             tags=args.tag,
         )
         logger.info(
