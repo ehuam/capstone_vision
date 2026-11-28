@@ -1,0 +1,381 @@
+#+TITLE: Session log 2026-11-27/28: pipekit optimize and compile workflows
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-11-28 Sat>
+#+FILETAGS: :pipekit:dfc:optimize:compile:
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+Related: [[file:claude/session_log_2026-11-25.org]] (record.py), [[file:claude/session_log_2026-11-24.org]]
+(split re-run, dfc_env), [[file:claude/dfc_phase0_tests_2-5.org]] (level fingerprints, CPU cost),
+[[file:claude/hpc_cluster.org]] (HPC capabilities), [[file:claude/capstone_proposal.org]].
+Host: VM 102 (=capstone-ws=). Code edited on the Mac Studio, pulled on VM 102.
+Repo: =~/scripts/capstone_vision= (branches =optimize=, then =compile=).
+Times are the VM clock, taken from command output.
+Conventions: "(confirm)" marks something not verified in this session; "(estimate)" a number not measured.
+
+* 1. Summary
+- pipekit gained three workflows: *calibration sets* (format, store, =calib-synthetic=),
+  *optimize* (DFC Python API worker, four stages, gates) and *compile* (DFC CLI, four stages, log parser).
+- The core gained: claim by host eligibility, =attempt.json= and =outputs.json= per attempt,
+  ledger operations for bundles (=mark_bundled=, =adopt=), a required =--env=, and a =disk_gb= requirement.
+- A full synthetic sweep ran on VM 102: 5 optimize contracts done (levels 0 and 1, ratios 0 and 0.3,
+  yolov8n and rtmpose_m). The first compile (rtmpose_m L0 r0) is done; the other 4 compiles were
+  started at the end of the session.
+- The gates caught two real bugs before any result was trusted: a model script missing its 4-bit
+  line (ratio gate) and a calibration set wrongly marked non-synthetic.
+- Bias Correction writes its scratch (yolov8n, 1,024 frames: announced 18.45 GB, about 11 GB seen)
+  into the worker's working directory and removes it at the end.
+- HPC packaging changed from "manual once" to a standard bundle format for any target (HPC, AWS,
+  local). Design agreed; implementation is step 4.
+
+* 2. Design decisions
+** Packaging: one bundle format for every target
+- The user reversed the "manual HPC packaging" plan: the package format must not depend on the target,
+  so AWS or another site can take the same bundle.
+- Target profiles (=pipekit/targets/<name>.yaml=) declare hardware, runtime (apptainer or venv) and a
+  launch template. =pipekit bundle= selects pending contracts whose =requires= the target profile meets.
+- Bundled contracts are marked =running= with host =bundle:<id>=, so VM 102 cannot claim them twice.
+- =run_one.sh= is the same on every target; only the launch template differs.
+- =pipekit ingest= checks markers and hashes, copies records and work dirs, and calls =Ledger.adopt()=.
+- Remote attempts are numbered at the source: the bundle writes each task's private ledger with
+  =attempts = N-1=, so the remote claim produces =attempt-N= and no file is edited at ingest.
+  =PIPEKIT_BUNDLE_ID= is recorded in =attempt.json= (null for local runs).
+
+** Existing tools used instead of new code
+| Need                      | Tool                                  |
+|---------------------------+---------------------------------------|
+| HPC fan-out               | Slurm job arrays (=sbatch --array=)   |
+| Runtime                   | Apptainer =exec --nv=                 |
+| File transfer             | =rsync --files-from=                  |
+| Integrity                 | =SHA256SUMS= + =sha256sum -c=         |
+| Source snapshot           | =git archive HEAD=                    |
+| AWS / local launcher      | =xargs -P= or GNU parallel            |
+Not used: Snakemake, Nextflow, Parsl (would replace the ledger and records), DVC (duplicates the
+content-addressed record keys).
+
+** JSON records for the future Postgres database (VM 104)
+- Every JSON file carries =schema= and its natural key (=contract_key=, =attempt=, =record_key=);
+  timestamps are ISO UTC; keys never contain host paths.
+- =attempt.json= (one per attempt) is the future =attempts= table row; the ledger keeps only the latest.
+- Remote results are ingested into the VM 102 tree, so a later =collate= step walks one tree and
+  feeds the database. No database connection anywhere in the pipeline.
+
+** Proposal check (objectives vs plan)
+- YOLOv8s levels 3-4 at all three ratios became a must (completes the primary grid of 15).
+- =calibset_size= fixed at 1,024 for every level.
+- Probe set from held-out calibration-session frames, not from evaluation footage.
+- Every model's L0 r0 control compiles first (proposal's "stock models first" mitigation).
+- Still unscheduled and tied to the success criteria: OpenVINO CPU baseline on the board, board
+  bring-up, codec controls (PSNR/SSIM, 1 Hz jitter check), RTMPose detector on the edge, proposal text
+  update (model decision, split design, compile table).
+
+** DFC venv freeze (=~/envs/hailo-dfc=) and the container image
+| Finding                                    | Consequence |
+|--------------------------------------------+-------------|
+| No =nvidia-*= wheels                       | CUDA 12.5 + cuDNN 9 must come from the base image: =nvidia/cuda:12.5.1-cudnn-runtime-ubuntu22.04= |
+| DFC wheel is =py3-none-linux_x86_64=       | Python version free; keep 3.10 to match VM 102 |
+| =pygraphviz==2.0.4= (no wheel)             | Image needs =graphviz=, =libgraphviz-dev=, =gcc= |
+| DFC first-run check                        | Image needs =python3.10-dev=, =python3.10-venv= |
+| pyyaml, onnx 1.16.0, onnxruntime 1.18.0, onnxsim 0.6.3 present | All pipekit workflows import inside the container |
+Lock rule: =requirements.lock= = the freeze minus the =hailo-dataflow-compiler @ file://...= line; the
+wheel is installed after the lock with =--no-deps=.
+
+* 3. Disk layout (additions)
+#+BEGIN_SRC txt
+/data/
+├── ledgers/
+│   ├── split_v3.json
+│   ├── optimize_synth.json             # cpu + gpu contracts together; claim filters by host
+│   └── compile_synth.json
+├── work/<contract_key>/attempt-N/
+│   ├── telemetry/NN_<stage>.json
+│   ├── attempt.json                    # one row per attempt (future attempts table)
+│   ├── outputs.json                    # ARTIFACT_ROOT-relative record dirs this attempt produced
+│   ├── error.txt                       # only on failure
+│   └── dfc/                            # optimize/compile worker cwd: job.json, result.json, logs,
+│                                       #   bias_correction_cache_* while Bias Correction runs
+├── calib/<set_key>/{frames.npy, calib.json}     # calib.json = marker, written last
+├── probe/<set_key>/{frames.npy, calib.json}
+├── optimized/<model>/<record_key>/     # optimized.har, model_script.alls, hailo_sdk.client.log,
+│                                       #   result.json, probe_outputs.npz, optimize.json (last)
+├── optimized_superseded/               # 3 synthetic records whose scripts lacked the ratio line
+├── compiled/<model>/<record_key>/      # <model>.hef, <model>_compiled.har, compile.log,
+│                                       #   hailo_sdk.client.log, compile.json (last)
+└── bundles/<bundle_id>/                # step 4
+#+END_SRC
+Note: =models/= defaults to =/data/models=; =pipekit/envs/ws.env= sets =MODEL_CACHE=/home/max/capstone/models=.
+
+* 4. Code changes
+** Step 1: core (eligibility, attempt records, bundle ledger ops)
+| File                                 | Change |
+|--------------------------------------+--------|
+| =core/outputs.py= (new)              | =write_outputs()= / =read_outputs()=; later =place()= (hardlink, else copy) |
+| =core/ledger.py=                     | =claim(host, eligible)=, =_start()=, =mark_bundled()=, =adopt()= |
+| =core/executor.py=                   | Probes the host (=capabilities.probe=), claims only eligible contracts, passes =profile= into =StageContext=, writes =attempt.json= in a =finally=, logs ineligible reasons |
+| =core/cli.py=                        | =--tag= for =run= |
+| =app.py=                             | Workflows imported in =try/except ImportError= (=WORKFLOWS= tuple) |
+| =workflows/split/stages.py=          | =RecordSplit= writes =outputs.json= after =split.json= |
+
+** Step 1b: settings
+| File                    | Change |
+|-------------------------+--------|
+| =core/settings.py=      | =load_settings()= raises =FileNotFoundError= if the =.env= file is missing |
+| =models/settings.py=    | =HostSettings.to_dict()= |
+| =core/cli.py=           | =--env= required; resolved settings logged; warnings if =MODEL_CACHE= / =DFC_BIN= missing |
+| =core/executor.py=      | =attempt.json= gains =settings= and =bundle_id= |
+
+** Step 2a: calibration and probe sets
+| File                                 | Change |
+|--------------------------------------+--------|
+| =models/calib.py= (new)              | =CalibSet= (schema 1): role, source, frames sha, shape, preprocessing, items, seed; =synthetic=, =hwc=, =refs()= |
+| =workflows/calib/store.py= (new)     | =write_set()= (staging dir, rename, marker last), =load_set()=, =verify_set()=, =set_dir()= |
+| =workflows/calib/commands.py= (new)  | =calib-synthetic= command |
+
+** Step 2b: optimize workflow
+| File                                   | Change |
+|----------------------------------------+--------|
+| =hailo/dfc.py=                         | =dfc_version()= moved here; =dfc_env(ctx, tmpdir)= sets =TMPDIR= |
+| =workflows/split/record.py=            | imports =dfc_version= from =hailo.dfc= |
+| =hailo/dfc_log.py= (new)               | =parse_optimize_log()=, =LEVEL_RULES=, =level_ok()= |
+| =hailo/optimize_worker.py= (new)       | Runs in the DFC venv, no pipekit imports: load HAR, model script, =optimize()=, save HAR, NATIVE/FP/QUANT emulation on the probe set, =result.json= |
+| =models/optimize.py= (new)             | =OptimizeParams= (strict =from_params=, canonical =to_params=), stage data, telemetry, =OptimizeRecord= |
+| =workflows/optimize/stages.py= (new)   | =optimize_resolve=, =optimize_run=, =optimize_gate=, =optimize_record= |
+| =workflows/optimize/record.py= (new)   | =build_optimize_record()=; record key = split key, HAR sha, script sha, calib/probe frame shas, hw_arch, DFC version |
+| =workflows/optimize/plan.py= (new)     | =optimize-plan=: models x grid, targets by level, claim order level, ratio, model |
+| =config/optimize_synthetic.yaml= (new) | 5-contract smoke sweep on the synthetic sets |
+
+** Step 2b follow-ups: disk, scratch, memory
+| File                          | Change |
+|-------------------------------+--------|
+| =models/requirements.py=      | =disk_gb= (not part of the contract key) |
+| =models/host.py=              | =HostProfile.disk_free_gb= |
+| =core/capabilities.py=        | =probe(tags, disk_path)= measures free space at the work root |
+| =core/executor.py=            | creates the work root, =probe(tags, disk_path=work_root)= |
+| =hailo/dfc_log.py=            | =scratch_gb_announced= from "The algorithm X will use up to N GB of storage space" |
+| =hailo/optimize_worker.py=    | =peak_rss_gb= (=ru_maxrss=), written even on failure |
+| =workflows/optimize/stages.py= | =disk_gb= checked on the work dir's filesystem; =ARTIFACT_MIN_FREE_GB= 5 for records; leftover =*_cache_*= dirs removed and measured after the worker exits |
+| =models/optimize.py=          | =OPTIMIZE_RECORD_SCHEMA= 2: =resources {peak_rss_gb, scratch_gb_announced, scratch_left_bytes}= |
+| =config/optimize_synthetic.yaml= | =disk_gb=: cpu 60, gpu 120 (starting values) |
+
+** Step 2c: compile workflow
+| File                                  | Change |
+|---------------------------------------+--------|
+| =models/compile.py= (new)             | =CompileParams=, stage data, telemetry, =CompileRecord= (schema 1) |
+| =hailo/dfc_log.py=                    | =parse_compile_log()=: contexts, single-context outcome, partition / allocation / compilation times, resource limits, per-context utilization tables, bandwidth |
+| =workflows/compile/stages.py= (new)   | =compile_resolve=, =compile_run= (=hailo compiler= CLI), =compile_parse=, =compile_record= |
+| =workflows/compile/plan.py= (new)     | =compile-plan=: one contract per complete optimize record; =--include-synthetic=, =--model= |
+
+* 5. Chronology
+** Step 1 verified (2026-11-27, 14:59)
+- Split ledger =split_v3= reset and re-run from =onnx-tools=: =done: 5= in about 23 s (attempt 3).
+- =outputs.json= keys equal the 2026-11-24 record keys (=5285770169457dce=, =13198bbd946dee30=,
+  =b902b6223f2d5808=, =f901f7e0d2337c8a=, =a58e4f51ffcbcac0=).
+- =attempt.json= profile lists the RTX 5070 Ti (compute capability 12.0) because the =onnx-tools=
+  shell leaves =CUDA_VISIBLE_DEVICES= unset. GPU optimize contracts therefore name
+  =gpu_compute_caps: ["8.0", "9.0"]=.
+- onnxruntime "Removing initializer" warnings come from =split_verify=: harmless.
+
+** Step 1b verified (17:15 to 17:20)
+- First attempt: =run= without =--env= reached =load_settings= and failed with
+  =AttributeError: 'bool' object has no attribute 'exists'=; =--env nope.env= ran with the defaults.
+  Cause: the diffs had not landed as written. Fixed by replacing =core/settings.py= and =RunCommand= whole.
+- After the fix: no =--env= gives a usage error; =nope.env= gives =FileNotFoundError=; =ws.env= logs
+  =model_cache=/home/max/capstone/models=.
+
+** Step 2a: synthetic sets (17:24 to 17:26)
+| Input     | Calibration (1,024)  | Probe (32)           | Size on disk |
+|-----------+----------------------+----------------------+--------------|
+| 640x640   | =3f837df26c479c57=   | =a9d3126bc694a999=   | 1.2 GB       |
+| 256x192   | =6467e5e20b9023ff=   | =68aa08c4b0172128=   | 145 MB       |
+| 384x288   | =9244364b9995e59f=   | =4d2a7ad61ea1b3fe=   | 325 MB       |
+Calibration seed 0, probe seed 1. Re-running the first command printed ="created": false= with the same key.
+
+** Step 2b: first optimize runs (2026-11-28, 04:14 to 04:27)
+- =optimize-plan= failed: =OptimizeParams({...})= instead of =OptimizeParams.from_params({...})=
+  (transcription). After the fix: 5 contracts, claim order L0 r0 controls first.
+- Attempt 1 failed in =optimize_run= within 1.3 s: =run_logged()= was called without its =cwd=
+  argument (transcription). =optimize_resolve= had already passed (requirements, disk, DFC version,
+  split HAR hash, both set checks).
+- Attempt 2 (04:18 to 04:21), yolov8n L0 r0: done in 141.96 s (import 3.3, load 1.1, optimize 116.5,
+  emulate 20.1). All four gates true; level fingerprint identical to Phase 0 test 1; =tf_gpus= empty;
+  hardlink confirmed (link count 2). Optimize took 116 s against test 1's 33 s because of 1,024
+  calibration frames instead of 64.
+- Bug: the record said =synthetic: false= for a synthetic set. Cause: =CalibSet.synthetic= compared
+  =role= instead of =source=. Fixed (and the constant's comment); the re-run at 04:24 still showed
+  =false= because it ran before the fix was pulled.
+
+** Ratio gate failure and the missing script line (04:31 to 04:54)
+- Full run: =done: 2, failed: 2=. Both ratio-0.3 contracts failed =optimize_gate= with
+  =gates failed ['ratio']=, =ratio_achieved=None=, no 4-bit layers.
+- =model_script.alls= had 3 lines: the
+  =model_optimization_config(compression_params, auto_4bit_weights_ratio=...)= line was missing from
+  =render_script= (transcription). Phase 0 test 1's log, for comparison, shows six
+  "Assigning 4bit weights to layer ..." lines and "Ratio of weights in 4bit is 0.31".
+- Without the gate, those runs would have produced records saying =ratio_requested: 0.3= for
+  all-8-bit models.
+- Fix: line restored; =render_script= now raises if any required directive is missing (catches the
+  ratio-0 case, which the gate cannot see).
+- The three "done" records also lacked the line; their script hash changed, so they were moved to
+  =/data/optimized_superseded/= and all five contracts were re-run.
+
+** Bias Correction scratch investigation (05:08 to 05:20)
+- =~/.cache= was 18 GB, matching the announced 18.45 GB, but =du= showed it was =~/.cache/uv=
+  (package cache from venv rebuilds): a coincidence. Reclaim with =uv cache clean= if needed.
+- Watching the running worker (=/proc/<pid>/cwd=, =df=, =du=, =VmRSS=/=VmHWM=, =lsof=):
+  | Moment                      | =/data= used | attempt =dfc/= | Peak RSS |
+  |-----------------------------+--------------+----------------+----------|
+  | L0 (yolov8n, rtmpose)       | 21-22 GB     | 72-148 KB      | 7.8 / 2.3 GB |
+  | L1, in Bias Correction      | 32 GB        | 11 GB          | 9.1 GB   |
+  | L1, later in Bias Correction | 30 GB       | 7.9 GB         | 9.2 GB   |
+- The cache is =dfc/bias_correction_cache_*/quant_cache*/.../data_0/*.npz= in the worker's cwd, not in
+  =TMPDIR= (so =tmp_bytes_left: 0= was correct). DFC removes it at the end: the earlier L1 attempt's
+  =dfc/= is 185 MB with no cache left.
+- DFC also appends to a second log inside its venv: =/home/max/envs/hailo-dfc/etc/hailo/dfc/hailo_sdk.client.log=.
+  In the read-only =.sif= this path will need a writable bind (HPC check).
+- My first =watch= command matched its own shell with =pgrep -f optimize_worker.py=; fixed by matching
+  =hailo-dfc/bin/python .*optimize_worker\.py=.
+
+** Re-run of all five (05:05 to 05:31) and follow-ups (05:56 to 06:29)
+- Re-run after the script fix: =done: 5=. Ratio lines: yolov8n 0.31, rtmpose_m 0.30 (Phase 0 values).
+- Offline parse of the L1 log: =scratch_gb_announced = {'Bias Correction': 18.45}=; started steps add
+  Bias Correction and Layer Noise Analysis.
+- Schema-2 re-run of yolov8n L0 r0 (05:56 to 05:59): =resources.peak_rss_gb 9.13=. =ru_maxrss= covers the
+  whole worker including emulation, hence higher than the 7.8 GB sampled during calibration.
+- Disk gate, first try (06:01): an impossible =disk_gb: 99999= ledger gave =failed: 5= (caught by the
+  live check in =optimize_resolve=) instead of skipping. Cause: =probe()= accepted =disk_path= but did
+  not pass =disk_free_gb= to =HostProfile=. Fixed.
+- Disk gate, second try (06:05): ={}= and
+  "5 pending contract(s) not eligible on capstone-ws: ['disk 149 GB free at work < 99999 GB needed']".
+  149 GB is =/= (work root under =/tmp=), not =/data= (724.7 GB): the probe measures the right filesystem.
+- Remaining four contracts (06:06 to 06:29): =done: 4=.
+
+** Step 2c: compile (07:18 to 07:33)
+- =compile-plan= failed: =CompileParams.to_params()= missing (transcription). Added.
+- First run failed in =compile_resolve= in 0.2 s: =KeyError: 'optmized.har'= (typo, fixed by the user).
+- A grep of quoted file names in the compile code found no other typos.
+- First compile, rtmpose_m L0 r0 (07:26 to 07:33): done in 410.98 s.
+- The parser's first version got =single_context_failed= and =partition_iterations= right, but
+  =contexts= came out null: =\bcontext= cannot match =_context_0= or =Context:0/2=. Rewritten from the
+  real log lines (section 6); offline re-parse gave every value correctly.
+- All five compiles were started two at a time at the end of the session (results to be added).
+
+* 6. Results
+** Optimize records (synthetic, schema 2)
+| Model      | Level | Ratio req / achieved | 4-bit layers | Peak RSS | Announced scratch |
+|------------+-------+----------------------+--------------+----------+-------------------|
+| rtmpose_m  |     0 | 0 / -                | 0            | 3.12 GB  | -                 |
+| rtmpose_m  |     0 | 0.3 / 0.30           | 2 (confirm)  | 3.12 GB  | -                 |
+| yolov8n    |     0 | 0 / -                | 0            | 9.13 GB  | -                 |
+| yolov8n    |     0 | 0.3 / 0.31           | 6 (confirm)  | 9.14 GB  | -                 |
+| yolov8n    |     1 | 0 / -                | 0            | 11.69 GB | Bias Correction 18.45 GB |
+Optimize times at 1,024 frames (runs before the script fix, same work): yolov8n L0 about 116-118 s,
+rtmpose_m L0 about 105 s, yolov8n L1 945 s (15.8 min). Layer counts marked "(confirm)" come from
+Phase 0; check =four_bit_layers= in the records.
+
+** First compile: rtmpose_m L0 r0 (record =45c8eb759a5a77a4=)
+| Item                    | Value |
+|-------------------------+-------|
+| Wall time               | 410.98 s (user 1,545 s, sys 65.9 s: about 3.8 cores busy) |
+| Peak RSS (children)     | 2.37 GB |
+| Single-context flow     | failed ("Recoverable single context error"), multi-context used |
+| Contexts                | 3 (partitioner went 2 -> 3 contexts at iteration 59) |
+| Partitioner             | 137 iterations, 273.8 s |
+| Allocation (mapping)    | 366 s; compilation 18 s |
+| Resource limits         | 60% for control, compute, 16-bit compute, memory (weights), input aligner, APU |
+| HEF / compiled HAR      | 12,858,496 B / 274,472,960 B |
+| Bandwidth (per frame)   | inputs 1.125 Mbps, outputs 0.0095 Mbps, inter-context 4.359 Mbps, DDR 0 |
+Per-context totals (control / compute / memory):
+| Context | Control | Compute | Memory | Clusters |
+|---------+---------+---------+--------+----------|
+|       0 | 59.4%   | 40.0%   | 38.5%  | 8        |
+|       1 | 58.6%   | 40.4%   | 41.7%  | 8        |
+|       2 | 26.6%   | 9.4%    | 29.3%  | 6        |
+
+** Compile log patterns (DFC 3.34)
+| Fact              | Line |
+|-------------------+------|
+| Contexts          | =Applying selected partition to N contexts...= (fallback: =Context:i/N=) |
+| Single context    | =Single context flow failed: Recoverable single context error= |
+| Partitioner       | =Partitioner finished after N iterations, Time it took: 4m 33s 845ms= |
+| Utilization       | =<net>_context_K utilization:= then =\| cluster_k \| a% \| b% \| c% \|= rows and a =Total= row |
+| Bandwidth         | =Bandwidth of model inputs: X Mbps, outputs: Y Mbps=, =... DDR buffers=, =... inter context tensors= |
+| Times             | =Successful Mapping (allocation time: ...)=, =Successful Compilation (compilation time: ...)= |
+
+* 7. Incidents and fixes
+| # | Symptom | Cause | Fix |
+|---+---------+-------+-----|
+| 1 | =run= without =--env= reached settings; =nope.env= ran with defaults | diffs did not land as written | =core/settings.py= and =RunCommand= replaced whole |
+| 2 | =OptimizeParams.__init__() missing 9 arguments= | =OptimizeParams(...)= instead of =from_params= | =from_params= (also canonicalizes ints to floats) |
+| 3 | =run_logged() missing 'log'= | =cwd= argument dropped | =run_logged(cmd, data.dfc_dir, log, ...)= |
+| 4 | =synthetic: false= on a synthetic set | property compared =role= | compares =source= |
+| 5 | ratio gate failed on both r0.3 contracts | =compression_params= line missing from =render_script= | line restored; =render_script= checks required directives |
+| 6 | =jq '{label, ...}'= syntax error | =label= is a jq keyword | ={label: .label, ...}= |
+| 7 | =watch= reported a pid with cwd =/home/max= | =pgrep -f= matched =watch='s own shell | match =hailo-dfc/bin/python .*optimize_worker\.py= |
+| 8 | impossible disk requirement gave =failed: 5= | =probe()= did not pass =disk_free_gb= | kwarg added; contracts now skipped as ineligible |
+| 9 | =CompileParams= has no =to_params= | method missing | added |
+| 10 | =KeyError: 'optmized.har'= | typo | fixed |
+| 11 | =contexts: null= in the compile record | regex word boundary | parser rewritten from real log lines |
+Most of these were transcription slips from copying code by hand. Two checks now run before a first
+contract: an import check of the new modules and a grep of quoted file names.
+
+* 8. State at end of session
+** Ledgers
+| Ledger                              | State |
+|-------------------------------------+-------|
+| =/data/ledgers/split_v3.json=       | 5 done (attempt 3, step 1 check) |
+| =/data/ledgers/optimize_synth.json= | 5 done |
+| =/data/ledgers/compile_synth.json=  | rtmpose_m L0 r0 done; all 5 restarted after the parser rewrite (results pending) |
+
+** Records
+- Optimize: 5 schema-2 records under =/data/optimized/{yolov8n_pose_640,rtmpose_m_halpe26_256x192}/=,
+  all =synthetic: true=. yolov8n L0 r0 = =5117569695373046=.
+- Superseded: =/data/optimized_superseded/= (3 records from scripts without the ratio line).
+- Compile: rtmpose_m L0 r0 = =45c8eb759a5a77a4= (to be rewritten by the parser re-run, same key).
+
+** Work dirs (contract keys)
+| Contract                    | Key |
+|-----------------------------+-----|
+| yolov8n L0 r0.3             | =1e56720be864304b= |
+| rtmpose_m L0 r0.3           | =5b67f5dc85b6a233= |
+| yolov8n L1 r0               | =d00d7fb0558a3c0e= |
+| rtmpose_m L0 r0             | =bc06658f6e817106= |
+| rtmpose_m L0 r0 compile     | =9c2332c4f4bdae38= |
+
+** Shell variables
+#+BEGIN_SRC sh
+# setup/pipekit/envs/vars_synth.sh   (suggested; source it in each new shell)
+E=pipekit/envs/ws.env
+L=/data/ledgers/optimize_synth.json;  W=/data/work/optimize_synth
+C=/data/ledgers/compile_synth.json;   CW=/data/work/compile_synth
+#+END_SRC
+
+* 9. Next
+1. [ ] Record the five compile results: contexts per model and ratio, utilization totals, bandwidth,
+       times. Does yolov8n L0 r0 give 2 contexts (Phase 0 test 4)? Does 4-bit change the context count?
+2. [ ] Step 4: =core/bundle.py=, =core/ingest.py=, =run_one.sh=, =targets/local.yaml=; private ledgers
+       with =attempts = N-1=; optimize record =bundle_id= from =PIPEKIT_BUNDLE_ID= (now a =None=
+       placeholder); round-trip test on VM 102 alone.
+3. [ ] Step 5 (HPC): install Apptainer on VM 102; build the image (cudnn base, python3.10-dev,
+       graphviz-dev + gcc, lock + wheel =--no-deps=); =targets/hpc.yaml=; writable bind for
+       =/opt/dfc/etc/hailo/dfc=; confirm the cache lands in node =/tmp= and is cleaned; confirm the
+       Adaround fingerprint for levels 3 and 4; first job yolov8n L2 against the 1,504 s CPU baseline.
+4. [ ] Size requirements from records: yolov8m L1 memory (the cpu target's =mem_gb: 16= may be tight;
+       yolov8n L1 peaked at 11.7 GB); =disk_gb= from =scratch_gb_announced=.
+5. [ ] Calibration builders after calib_01: YOLO letterbox (pad 114, centred), RTMPose detector crops;
+       real sweep YAML with real set keys; confirm RTMW normalization.
+6. [ ] Optional: one-line error for setup mistakes in =cli.main= (=FileNotFoundError= -> exit 2).
+7. [ ] Optional: =uv cache clean= (18 GB on =/=).
+8. [ ] Update the layout doc: =models/= default vs =ws.env='s =MODEL_CACHE=.
+9. [ ] Merge =optimize= and =compile= branches (confirm current state).
+
+* Activity Log
+| Date       | Entry |
+|------------+-------|
+| 2026-11-27 | Step 1 (eligible claim, attempt.json, outputs.json, bundle ledger ops) verified on split_v3 |
+| 2026-11-27 | Step 1b (required --env, settings logged) verified after replacing settings.py and RunCommand |
+| 2026-11-27 | Synthetic calibration and probe sets created for 640x640, 256x192, 384x288 |
+| 2026-11-28 | Optimize workflow: first done run (yolov8n L0 r0, 142 s); synthetic flag bug fixed |
+| 2026-11-28 | Ratio gate caught the missing compression_params line; fixed and all 5 re-run: done 5 |
+| 2026-11-28 | Bias Correction scratch located in the worker cwd; DFC cleans it up; 18.45 GB announced |
+| 2026-11-28 | disk_gb requirement, scratch and peak-RSS facts, schema 2 records; disk gate verified |
+| 2026-11-28 | Compile workflow: first compile rtmpose_m L0 r0 (411 s, 3 contexts); parser fitted to real log |
