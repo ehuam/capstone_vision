@@ -104,7 +104,7 @@ def _deadline() -> Optional[float]:
     s = _slurm_duration(left)
     return None if s is None else time.time() + s
 
-def _disK_free_gb(Path: Optional[Path]) -> Optional[float]:
+def _disK_free_gb(path: Optional[Path]) -> Optional[float]:
     if path is None:
         return None
     try:
@@ -123,5 +123,6 @@ def probe(tags: Iterable[str] = (), disk_path: Optional[Path] = None) -> HostPro
         deadline=_deadline(),
         scheduler="slurm" if "SLURM_JOB_ID" in os.environ else "none",
         tags=frozenset(tags),
+        disk_free_gb=_disK_free_gb(disk_path),
     )
     
