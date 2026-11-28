@@ -11,7 +11,7 @@ from typing import Optional
 
 CALIB_SCHEMA = 1
 ROLE_DIRS = {"calibration": "calib", "probe": "probe"} # role -> dir under ARTIFACT_ROOT
-SYNTHETIC = "synthetic" # role for synthetic calib sets, which are not stored in ARTIFACT_ROOT
+SYNTHETIC = "synthetic" # value of 'source' for random sets (they are stored in ARTIFACT_ROOT like real ones)
 
 @dataclass(frozen=True)
 class CalibSet:
@@ -29,7 +29,7 @@ class CalibSet:
     
     @property
     def synthetic(self) -> bool:
-        return self.role == SYNTHETIC
+        return self.source == SYNTHETIC
     
     @property
     def hwc(self) -> tuple[int, int, int]:
