@@ -64,7 +64,7 @@ class ResolveCompile(Stage):
         if opt.get("schema") not in OPTIMIZE_SCHEMAS or opt["record_key"] != p.optimize_key:
             raise ValueError(f"{odir}/optimize.json: schema {opt.get('schema')} / key mismatch")
         har = file_fact(odir / "optimized.har")
-        if har.sha256 != opt["files"]["optmized.har"]["sha256"]:
+        if har.sha256 != opt["files"]["optimized.har"]["sha256"]:
             raise ValueError(f"{har.path}: sha256 differs from optimize.json")
         tel.har_sha256, tel.synthetic = har.sha256, opt["synthetic"]
         
