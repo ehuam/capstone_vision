@@ -1,0 +1,17 @@
+# Local target: Tests bundle -> run -> ingest without leaving the machine.
+name: local
+profile:                       # declared; used only to choose contracts at bundle time
+  platform: linux-x86_64
+  cpus: 16
+  mem_gb: 40
+  disk_gb: 600                 # free space at launch.scratch
+  gpus: []                     # the 5070 Ti is unusable by DFC 3.34
+  tags: []
+runtime:
+  kind: venv
+  python: /home/max/envs/onnx-tools/bin/python     # runs pipekit (stdlib only)
+  dfc_bin: /home/max/envs/hailo-dfc/bin
+launch:
+  kind: local
+  parallel: 1                  # CPU optimize uses every core: one at a time
+  scratch: /data/scratch/pipekit
