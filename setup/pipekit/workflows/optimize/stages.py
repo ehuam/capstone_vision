@@ -132,56 +132,56 @@ class ResolveOptimize(Stage):
                               script, script_path, job_path, dfc_dir, tel.dfc_version)
     
     
-    class RunOptimize(Stage):
-        name = "optimize_run"
-        telemetry_type = OptRunTelemetry
+class RunOptimize(Stage):
+    name = "optimize_run"
+    telemetry_type = OptRunTelemetry
+    
+    
+    @staticmethod
+    def _timeout(ctx: StageContext) -> Optional[float]:
+        left = ctx.profile.seconds_left() if ctx.profile is not None else None
+        return None if left is None else max(60.0, left - DEADLINE_MARGIN_S)
+    
+    def run(self, ctx: StageContext, data:OptimizeInputs) -> OptimizeRun:
+        t0, tel = time.monotonic(), self.telemetry
+        tmp = data.dfc_dir / "tmp"
+        tmp.mkdir(exist_ok=True)
+        tel.timeout_s = self._timeout(ctx)
+        cmd = [str(ctx.settings.dfc_bin / "python"), str(WORKER), str(data.job_path)]
+        try:
+            rc, _ = run_logged(cmd, data.dfc_dir, data.dfc_dir / "worker.log",
+                               env=dfc_env(ctx, tmpdir=tmp), timeout=tel.timeout_s)
+        finally:
+            tel.tmp_bytes = _dir_bytes(tmp)
+            shutil.rmtree(tmp, ignore_errors=True)
+            for d in data.dfc_dir.glob(SCRATCH_GLOB):
+                if d.is_dir():
+                    tel.scratch_left_bytes += _dir_bytes(d)
+                    shutil.rmtree(d, ignore_errors=True)
+        tel.rc, tel.seconds = rc, round(time.monotonic() - t0, 2)
         
-        
-        @staticmethod
-        def _timeout(ctx: StageContext) -> Optional[float]:
-            left = ctx.profile.seconds_left() if ctx.profile is not None else None
-            return None if left is None else max(60.0, left - DEADLINE_MARGIN_S)
-        
-        def run(self, ctx: StageContext, data:OptimizeInputs) -> OptimizeRun:
-            t0, tel = time.monotonic(), self.telemetry
-            tmp = data.dfc_dir / "tmp"
-            tmp.mkdir(exist_ok=True)
-            tel.timeout_s = self._timeout(ctx)
-            cmd = [str(ctx.settings.dfc_bin / "python"), str(WORKER), str(data.job_path)]
-            try:
-                rc, _ = run_logged(cmd, data.dfc_dir, data.dfc_dir / "worker.log",
-                                   env=dfc_env(ctx, tmpdir=tmp), timeout=tel.timeout_s)
-            finally:
-                tel.tmp_bytes = _dir_bytes(tmp)
-                shutil.rmtree(tmp, ignore_errors=True)
-                for d in data.dfc_dir.glob(SCRATCH_GLOB):
-                    if d.is_dir():
-                        tel.scratch_left_bytes += _dir_bytes(d)
-                        shutil.rmtree(d, ignore_errors=True)
-            tel.rc, tel.seconds = rc, round(time.monotonic() - t0, 2)
-            
-            result_path = data.dfc_dir / "result.json"
-            if not result_path.exists():
-                raise RuntimeError(f"worker rc={rc} and no result.json (killed or crashed): see dfc/worker.log")
-            result = json.loads(result_path.read_text())
-            tel.tf_gpus = result.get("tf_gpus", [])
-            tel.optimize_seconds = result.get("timings_s", {}).get("optimize")
-            tel.peak_rss_gb = result.get("peak_rss_gb")
-            tel.error = result.get("error")
-            if rc != 0 or not result.get("ok"):
-                raise RuntimeError(f"worker rc={rc}: {result.get('error')}")
-            log = data.dfc_dir / "hailo_sdk.client.log"
-            if not log.exists():
-                raise RuntimeError(f"no DFC log at {log}")
-            return OptimizeRun(
-                data,
-                result,
-                file_fact(data.dfc_dir / "optimized.har"),
-                log, 
-                rc, 
-                tel.seconds,
-                tel.scratch_left_bytes
-            )
+        result_path = data.dfc_dir / "result.json"
+        if not result_path.exists():
+            raise RuntimeError(f"worker rc={rc} and no result.json (killed or crashed): see dfc/worker.log")
+        result = json.loads(result_path.read_text())
+        tel.tf_gpus = result.get("tf_gpus", [])
+        tel.optimize_seconds = result.get("timings_s", {}).get("optimize")
+        tel.peak_rss_gb = result.get("peak_rss_gb")
+        tel.error = result.get("error")
+        if rc != 0 or not result.get("ok"):
+            raise RuntimeError(f"worker rc={rc}: {result.get('error')}")
+        log = data.dfc_dir / "hailo_sdk.client.log"
+        if not log.exists():
+            raise RuntimeError(f"no DFC log at {log}")
+        return OptimizeRun(
+            data,
+            result,
+            file_fact(data.dfc_dir / "optimized.har"),
+            log, 
+            rc, 
+            tel.seconds,
+            tel.scratch_left_bytes
+        )
             
 class GateOptimize(Stage):
     name = "optimize_gate"
