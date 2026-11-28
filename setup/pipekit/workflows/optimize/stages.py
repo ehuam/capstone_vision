@@ -37,8 +37,10 @@ from pipekit.workflows.calib.store import FRAMES, set_dir, verify_set
 from .record import build_optimize_record
 
 WORKER = Path(_hailo.__file__).resolve().parent / "optimize_worker.py"
-MIN_FREE_GB = 20.0              # ARTIFACT_ROOT free space required before starting
+ARTIFACT_MIN_FREE_GB = 5.0         # records only (HARs, probe outputs); DFC scratch is checked via requires.disk_gb
 DEADLINE_MARGIN_S = 600         # under Slurm: leave this much to copy results back
+SCRATCH_GLOB = "*_cache_*"          # DFC caches in the worker cwd, e.g. bias_correction_cache_g95fsafq
+
 
 
 def render_script(p: OptimizeParams) -> str:
@@ -71,10 +73,12 @@ class ResolveOptimize(Stage):
             raise RuntimeError(f"host does not meet requirements: {why}")
         
         root = ctx.settings.artifact_root
-        tel.free_gb = round(shutil.disk_usage(root).free / 2**30, 1)
-        if tel.free_gb < MIN_FREE_GB:
-            raise RuntimeError(f"{root}: {tel.free_gb} GB free < {MIN_FREE_GB} GB required")
-        
+        tel.work_free_gb = round(shutil.disk_usage(ctx.work_dir).free / 2 ** 30,1)
+        tel.artifact_free_gb = round(shutil.disk_usage(root).free / 2 ** 30,1)
+        if data.requires.disk_gb and tel.work_free_gb < data.requires.disk_gb:
+            raise RuntimeError(f"{root}: {tel.work_free_gb} GB free < {data.requires.disk_gb} GB required")
+        if tel.artifact_free_gb < ARTIFACT_MIN_FREE_GB:
+            raise RuntimeError(f"{root}: {tel.artifact_free_gb} GB free < {ARTIFACT_MIN_FREE_GB} GB")
         tel.dfc_version = dfc_version(ctx.settings.dfc_bin)
         if tel.dfc_version != p.dfc_version:
             raise RuntimeError(f"DFC {tel.dfc_version} at {ctx.settings.dfc_bin} != contract {p.dfc_version}")
@@ -150,6 +154,10 @@ class ResolveOptimize(Stage):
             finally:
                 tel.tmp_bytes = _dir_bytes(tmp)
                 shutil.rmtree(tmp, ignore_errors=True)
+                for d in data.dfc_dir.glob(SCRATCH_GLOB):
+                    if d.is_dir():
+                        tel.scratch_left_bytes += _dir_bytes(d)
+                        shutil.rmtree(d, ignore_errors=True)
             tel.rc, tel.seconds = rc, round(time.monotonic() - t0, 2)
             
             result_path = data.dfc_dir / "result.json"
@@ -158,6 +166,7 @@ class ResolveOptimize(Stage):
             result = json.loads(result_path.read_text())
             tel.tf_gpus = result.get("tf_gpus", [])
             tel.optimize_seconds = result.get("timings_s", {}).get("optimize")
+            tel.peak_rss_gb = result.get("peak_rss_gb")
             tel.error = result.get("error")
             if rc != 0 or not result.get("ok"):
                 raise RuntimeError(f"worker rc={rc}: {result.get('error')}")
@@ -170,7 +179,8 @@ class ResolveOptimize(Stage):
                 file_fact(data.dfc_dir / "optimized.har"),
                 log, 
                 rc, 
-                tel.seconds
+                tel.seconds,
+                tel.scratch_left_bytes
             )
             
 class GateOptimize(Stage):
