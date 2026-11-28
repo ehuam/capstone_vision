@@ -14,10 +14,20 @@ _LAYER = re.compile(r"\blayers?\s+['\"]?(?P<name>[\w./-]+)")
 _REDUCED = re.compile(r"reduc\w*.{0,40}optimization level|optimization level.{0,40}reduc\w*", re.IGNORECASE)
 _SNR = re.compile(r"(?P<layer>output_layer\d+)\D{0,40}?(?P<snr>-?\d+\.\d+)")
 _SCRATCH = re.compile(r"The algorithm (?P<alg>.+?) will use up to (?P<gb>\d+(?:\.\d+)?) GB of storage space")
+# --- compile log (hailo compiler CLI, DFC 3.34); patterns from rtmpose_m L0, 2026-11-28 ---
 _CTX_SELECTED = re.compile(r"Applying selected partition to (\d+) contexts?")
-_CTX_MAP = re.compile(r"Context:\d+/(\d+)")                       # "Context:0/2" = index 0 of last index 2
+_CTX_MAP = re.compile(r"Context:\d+/(\d+)")                        # "Context:0/2" = index 0 of last index 2
 _PART_DONE = re.compile(r"Partitioner finished after (\d+) iterations, Time it took: (.+)$")
 _LIMITS = re.compile(r"(max_[a-z0-9_]+_utilization(?: \(weights\))?)=(\d+)%")
+_UTIL_HDR = re.compile(r"_context_(\d+) utilization:")
+_UTIL_ROW = re.compile(r"\|\s*(cluster_\d+|Total)\s*\|\s*([\d.]+)%\s*\|\s*([\d.]+)%\s*\|\s*([\d.]+)%\s*\|")
+_BW_IO = re.compile(r"Bandwidth of model inputs: ([\d.]+) Mbps, outputs: ([\d.]+) Mbps")
+_BW_DDR = re.compile(r"Bandwidth of DDR buffers: ([\d.]+) Mbps")
+_BW_IC = re.compile(r"Bandwidth of inter context tensors: ([\d.]+) Mbps")
+_ALLOC = re.compile(r"Successful Mapping \(allocation time: (.+?)\)")
+_COMPILED = re.compile(r"Successful Compilation \(compilation time: (.+?)\)")
+_DUR = re.compile(r"(\d+(?:\.\d+)?)(ms|h|m|s)\b")
+_UNIT_S = {"h": 3600.0, "m": 60.0, "s": 1.0, "ms": 0.001}
 
 
 
@@ -34,43 +44,74 @@ LEVEL_RULES: dict[int, dict[str, tuple[str, ...]]] = {
 def _unique(seq) -> list:
     return list(dict.fromkeys(seq))
 
+def _seconds(text: str):
+    """'4m 33s 845ms' -> 273.845; None if nothing parses"""
+    parts = _DUR.findall(text)
+    return round(sum(float(v) * _UNIT_S[u] for v, u in parts), 3) if parts else None
+
+
+def _pct_row(m) -> dict:
+    return {"control": float(m.group(2)), "compute": float(m.group(3)), "memory": float(m.group(4))}
+
 def parse_compile_log(text: str) -> dict:
     """
-    Patterns checked on the first real compile (rtmpose_m L0, 2026-11-28). Raw lines are kept.
-    contexts: "Applying selected partition to N contexts"; fallback: highest N in "Context:i/N" + 1.
+    Facts from `hailo compiler` output. Bandwidth is per frame, as DFC prints it.
+    utilization: one entry per context, its Total row plus every cluster row (Hailo-8: up to 8 clusters).
     """
-    single, util, bw, ctx_lines = [], [], [], []
-    selected, map_last, iters, part_time, limits = None, None, None, None, dict()
+    single, util_lines, limits = [], [], {}
+    selected = map_last = iters = part_time = alloc = comp = None
+    bandwidth: dict = {}
+    util: dict[int, dict] = {}
+    cur = None
     for line in text.splitlines():
         s = line.strip()
         low = s.lower()
         if "single context" in low and ("error" in low or "fail" in low):
             single.append(s)
-        if m:= _CTX_SELECTED.search(s):
+        if m := _CTX_SELECTED.search(s):
             selected = int(m.group(1))
-        if m:= _CTX_MAP.search(s):
+        if m := _CTX_MAP.search(s):
             map_last = max(map_last or 0, int(m.group(1)))
-        if m:= _PART_DONE.search(s):
+        if m := _PART_DONE.search(s):
             iters, part_time = int(m.group(1)), m.group(2).strip()
-        for k,v in _LIMITS.findall(s):
+        for k, v in _LIMITS.findall(s):
             limits[k] = int(v)
-        if "context" in low and "_to_" not in low and "Trying parallel" not in s:
-            ctx_lines.append(s)                     # skip the per-edge "Pass" and mapping-retry noise.
-        if "%" in s and any(k in low for k in ("control", "compute", "memory")) and not _LIMITS.search(s):
-            util.append(s)
-        if "mbps" in low or "bandwidth" in low:
-            bw.append(s)
-        
+        if m := _UTIL_HDR.search(s):
+            cur = int(m.group(1))
+            util[cur] = {"context": cur, "total": None, "clusters": {}}
+        elif cur is not None and (m := _UTIL_ROW.search(s)):
+            util_lines.append(s)
+            if m.group(1) == "Total":
+                util[cur]["total"] = _pct_row(m)
+                cur = None                                             # table ends at its Total row
+            else:
+                util[cur]["clusters"][m.group(1)] = _pct_row(m)
+        if m := _BW_IO.search(s):
+            bandwidth["inputs_mbps"], bandwidth["outputs_mbps"] = float(m.group(1)), float(m.group(2))
+        if m := _BW_DDR.search(s):
+            bandwidth["ddr_mbps"] = float(m.group(1))
+        if m := _BW_IC.search(s):
+            bandwidth["inter_context_mbps"] = float(m.group(1))
+        if m := _ALLOC.search(s):
+            alloc = m.group(1)
+        if m := _COMPILED.search(s):
+            comp = m.group(1)
+
+    contexts = selected if selected is not None else (map_last + 1 if map_last is not None else None)
+    tables = [util[k] for k in sorted(util)]
     return {
-        "contexts": selected if selected is not None else(map_last + 1 if map_last is not None else None),
+        "contexts": contexts,
+        "contexts_consistent": contexts is not None and contexts == len(tables),   # partition line vs tables
         "single_context_failed": bool(single),
         "single_context_lines": single[:20],
         "partition_iterations": iters,
-        "partition_time": part_time,   
-        "resource_limits_pct": limits,                       # the 60% caps the compiler used
-        "utilization_lines": util[:100],
-        "bandwidth_lines": bw[:50],
-        "context_lines": ctx_lines[:200],
+        "partition_s": _seconds(part_time) if part_time else None,
+        "allocation_s": _seconds(alloc) if alloc else None,
+        "compilation_s": _seconds(comp) if comp else None,
+        "resource_limits_pct": limits,
+        "utilization": tables,
+        "utilization_lines": util_lines[:100],
+        "bandwidth": bandwidth,                                         # Mbps, single frame
     }
 
 def parse_optimize_log(text:str) -> dict:
