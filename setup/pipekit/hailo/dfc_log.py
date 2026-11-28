@@ -13,6 +13,8 @@ _FOURBIT = re.compile(r"Assigning 4bit", re.IGNORECASE)
 _LAYER = re.compile(r"\blayers?\s+['\"]?(?P<name>[\w./-]+)")
 _REDUCED = re.compile(r"reduc\w*.{0,40}optimization level|optimization level.{0,40}reduc\w*", re.IGNORECASE)
 _SNR = re.compile(r"(?P<layer>output_layer\d+)\D{0,40}?(?P<snr>-?\d+\.\d+)")
++_SCRATCH = re.compile(r"The algorithm (?P<alg>.+?) will use up to (?P<gb>\d+(?:\.\d+)?) GB of storage space")
+
 
 
 BC, QFT, ADAROUND = "Bias Correction", "Quantization-Aware Fine-Tuning", "Adaround"
@@ -30,6 +32,7 @@ def _unique(seq) -> list:
 
 def parse_optimize_log(text:str) -> dict:
     started, skipped, four_bit, reduced, snr_lines = [], [], [], [], []
+    scratch: dict[str, float] = dict()
     ratio = None
     for line in text.splitlines():
         msg = _MSG.split(line)[-1].strip()
@@ -45,6 +48,8 @@ def parse_optimize_log(text:str) -> dict:
             reduced.append(line.strip())
         if "SNR" in line or "snr" in line:
             snr_lines.append(line.strip())
+        if m:= _SCRATCH.search(line):
+            scratch[m["alg"].strip() ] = float(m["gb"])
     snr = {m["layer"]: float(m["snr"]) for l in snr_lines if (m := _SNR.search(l))}
     layers = _unique(m["name"] for l in four_bit if (m := _LAYER.search(l)))
     return {
@@ -56,6 +61,7 @@ def parse_optimize_log(text:str) -> dict:
         "level_reduced": reduced,
         "dfc_snr": snr,
         "snr_lines": snr_lines[:200],
+        "scratch_gb_announced": scratch,            # DFC's upper bound per algorithm note - 18.45 announced, ~11 seen.
     }
   
 def level_ok(level:int, facts: dict) -> tuple[bool, str]:

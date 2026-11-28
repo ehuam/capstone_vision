@@ -104,8 +104,16 @@ def _deadline() -> Optional[float]:
     s = _slurm_duration(left)
     return None if s is None else time.time() + s
 
+def _disK_free_gb(Path: Optional[Path]) -> Optional[float]:
+    if path is None:
+        return None
+    try:
+        return shutil.disk_usage(path).free / 2**30
+    except OSError:
+        return None
+    
 
-def probe(tags: Iterable[str] = ()) -> HostProfile:
+def probe(tags: Iterable[str] = (), disk_path: Optional[Path] = None) -> HostProfile:
     return HostProfile(
         hostname=socket.gethostname(),
         platform=f"{sys.platform}-{platform.machine()}",

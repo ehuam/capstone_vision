@@ -12,6 +12,7 @@ class Requirements:
     gpus: int = 0
     gpu_compute_caps: tuple[str, ...] = field(default_factory=tuple)           # empty tuple means any architecture is fine
     gpu_mem_gb: float = 0.0
+    disk_gb: float = 0.0                                                  # free space needed at the work root (DFC scratch); 0-> don't check
     walltime_h: float = 0.0                                               # estimation ; 0 -> don't check / no limit
     platform: str = "linux-x86_64"                      
     tags: frozenset[str] = field(default_factory=frozenset)
@@ -49,6 +50,8 @@ class Requirements:
         left = h.seconds_left()
         if self.walltime_h and left is not None and left < self.walltime_h * 3600:
             why.append(f"{left/3600:.1f} h left < {self.walltime_h} h estimated")
+        if self.disk_gb and h.disk_free_gb is not None and h.disk_free_gb < self.disk_gb:
+            why.append(f"disk {h.disk_free_gb:.0f} GB free at work < {self.disk_gb} GB needed")
         if missing := self.tags - h.tags:
             why.append(f"missing tags {sorted(missing)}")
         return why

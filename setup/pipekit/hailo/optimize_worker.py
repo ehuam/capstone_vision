@@ -7,7 +7,7 @@ cwd = the attempt's dfc/dir, so hailo_sdk.client.log lands there.
 Always writes job["result"];
 exit 0 = optimized and emulated, 1 = failed (error + traceback inside).
 """
-import json, os, sys, time, traceback
+import json, os, sys, time, traceback, resource
 from importlib.metadata import PackageNotFoundError, version
 
 WORKER_SCHEMA=1
@@ -121,6 +121,7 @@ def main(job_path: str) -> int:
         result["traceback"] = traceback.format_exc()
     finally:
         result["timings_s"]["total"] = round(time.monotonic() - t_all, 2)
+        result["peak_rss_gb"] = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2 ** 20, 2) # Linux: kb
         tmp = job["result"] + ".tmp"
         with open(tmp, "w") as f:
             json.dump(result, f, indent=2)

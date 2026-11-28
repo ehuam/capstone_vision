@@ -15,7 +15,7 @@ from .files import FileFact
 from .stage import Telemetry
 
 
-OPTIMIZE_RECORD_SCHEMA = 1
+OPTIMIZE_RECORD_SCHEMA = 2
 
 @dataclass(frozen=True)
 class OptimizeParams:
@@ -103,7 +103,7 @@ class OptimizeRun:
     log: Path                            # hailo_sdk.client.log
     rc: int
     seconds: float
-
+    scratch_left_bytes: int              # DFC cache left in dfc/ after exit ( 0 unless killed), then deleted
 
 @dataclass(frozen=True)
 class GatedOptimize:
@@ -135,6 +135,7 @@ class OptimizeRecord:
     outputs: list                        # per-output native/fp/quant metrics on the probe set
     dfc_snr: dict                        # DFC's own Layer Noise Analysis SNR, where printed
     timings_s: dict
+    resources: dict                      # peak_rss_gb, scratch_gb_announced, scratch_left_bytes
     tf_gpus: list
     tools: dict
     files: dict                          # name -> {sha256, bytes}
@@ -147,7 +148,9 @@ class OptimizeRecord:
 @dataclass
 class OptResolveTelemetry(Telemetry):
     dfc_version: str = ""
-    free_gb: float = 0.0
+    work_free_gb: float = 0.0
+    artifact_free_gb: float = 0.0
+    
     har_sha256: str = ""
     calib_set: str = ""
     probe_set: str = ""
@@ -161,8 +164,10 @@ class OptRunTelemetry(Telemetry):
     seconds: float = 0.0
     timeout_s: Optional[float] = None
     optimize_seconds: Optional[float] = None
+    peak_rss_gb: Optional[float] = None
     tf_gpus: list = field(default_factory=list)
     tmp_bytes_left: int = 0              # > 0 means DFC wrote scratch to TMPDIR
+    scratch_left_bytes: int = 0          # > 0 means a killed worker left a DFC cache behind
     error: Optional[str] = None
 
 

@@ -32,7 +32,8 @@ class Executor:
         self.work_root = work_root
         self.settings = settings
         self.host = HostInfo.current()
-        self.profile = probe(tags)              # what this process can use (cgroups, Slurm, CUDA_VISIBLE_DEVICES)
+        self.work_root.mkdir(parents=True, exist_ok=True)
+        self.profile = probe(tags, disk_path=work_root)              # what this process can use (cgroups, Slurm, CUDA_VISIBLE_DEVICES)
         
     def eligible(self, c: Contract) -> bool:
         return not c.requires.unmet(self.profile)

@@ -21,6 +21,7 @@ class HostProfile:
     deadline: Optional[float]   # epoch s; None = no limit
     scheduler: str                   # slurm | none
     tags: frozenset[str] = frozenset()
+    disk_free_gb: Optional[float]= None # at the work root (where DFC writes its scratch); None = unknown
     
     def seconds_left(self) -> Optional[float]:
         return None if self.deadline is None else self.deadline - time.time()

@@ -42,7 +42,8 @@ grid: # smoke only: 3 level-0 runs + 1 level-1 run
 targets:
   cpu:
     levels: [ 0, 1 ]
-    requires: { cpus: 4, mem_gb: 16 }
+    requires: {cpus: 4, mem_gb: 16, disk_gb: 60}       # L1 Bias Correction: yolov8n announced 18.45 GB at 1024 frames
+
   gpu:
     levels: [ 2, 3, 4 ]
-    requires: { cpus: 8, mem_gb: 48, gpus: 1, gpu_compute_caps: [ "8.0", "9.0" ], gpu_mem_gb: 20 }
+    requires: {cpus: 8, mem_gb: 48, gpus: 1, gpu_compute_caps: ["8.0", "9.0"], gpu_mem_gb: 20, disk_gb: 120}
