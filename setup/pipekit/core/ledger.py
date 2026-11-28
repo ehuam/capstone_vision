@@ -149,6 +149,19 @@ class Ledger:
             r.status, r.finished_at, r.failed_stage, r.error = Status.FAILED, utc_now(), stage, error
             return True
     
+    
+def release(self, key: str, attempt: int) -> bool:
+        """
+        A bundled attempt that never ran (the target host could not run it): back to pending.
+        The attempt number stays used; the next bundle or claim gets attempt + 1.
+        """
+        with self._locked() as records:
+            r = records.get(key)
+            if r is None or not self._owns(r, attempt):
+                return False
+            r.status, r.host, r.started_at = Status.PENDING, None, None
+            return True    
+    
     def reset(self, statuses: Iterable[Status]) -> int:
         """
         Send contracts in the given statuses back to pending.
