@@ -29,8 +29,9 @@ Times are the VM 102 clock.
   | 3 | DFC first-run check needs a writable venv | run the check at build time |
   | 4 | TensorFlow JIT needs =ptxas= / =libdevice= | CUDA =-devel= base image |
   | 5 | cuDNN 9.2.1 in the base image | pin cuDNN 9.3.0.75 |
-- State at writing: on the A100, TensorFlow in the image sees the GPU and runs =Log= and =conv2d= with
-  cuDNN 9.3.0 (image =fd22ba98ba76=). The first full level-2 job (array job 138271) is submitted.
+- State at writing: the first level-2 optimize ran end to end on an A100 (job 138271, image =fd22ba98ba76=):
+  all gates passed, 319 s for =optimize()= against 1,504 s on VM 102's CPU, ingested into the main
+  ledger with its =bundle_id=.
 
 * 2. Why the HPC, and why this way
 ** Why a GPU host at all
@@ -178,12 +179,28 @@ Lessons:
 | =Log= on GPU with devel image | gpu1 (138263) | passed: =[0. 0.6931472]= |
 | third L2 job | gpu1 (138265) | failed: cuDNN 9.2.1 (fix 8) |
 | convolution on GPU with cuDNN 9.3.0 | gpu1 (138270) | passed: =conv on GPU: (1, 64, 64, 8)= |
-| fourth L2 job (bundle =hpc-20261128T115146Z-ad6486=): =done=, =tf_gpus= set, QFT started, time vs 1,504 s | job 138271 | submitted, result pending |
+| fourth L2 job (bundle =hpc-20261128T115146Z-ad6486=) | gpu1 (138271) | *passed*: =done=, attempt 4, all gates true, =tf_gpus= =/physical_device:GPU:0=, QFT started; ingested =done: 1=; record =optimized/yolov8n_pose_640/10c6bca2269be8c7= |
+
+** First GPU result: yolov8n L2 r0 (synthetic calibration)
+| Step | VM 102 CPU (Phase 0 test 3) | A100 (job 138271) |
+|------+-----------------------------+-------------------|
+| Statistics collection, 1,024 frames | ~69 s | ~30 s |
+| Quantization-Aware Fine-Tuning (4 x 128 steps) | 22 min 47 s (~3 s/step) | 3 min 0 s (173 ms/step) |
+| Layer Noise Analysis | 48 s | 65 s (CPU-bound; GPU idle) |
+| *optimize()* | *1,504 s* | *319.4 s (4.7x faster)* |
+| Worker total (import, load, optimize, emulate) | - | 361.9 s |
+| Peak RSS | - | 12.35 GB |
+| GPU memory during QFT | - | 4.5 GB of 80 GB, 84-89 % utilization |
+| DFC scratch left in the work dir | - | 0 bytes |
+Observations:
+- Fine-tuning gains most (7.6x); Layer Noise Analysis runs on the CPU and was slower on the EPYC 7513
+  than on VM 102's i9-13900H. For larger models, the non-QFT steps will be a growing share of the time.
+- Peak RSS 12.4 GB fits the GPU target's =mem_gb: 48= and the job's =--mem=64G= with room for yolov8m.
+- Results copied back at about 50-75 MB/s (195 MB, mostly =probe_outputs.npz= and the HAR).
 
 * 8. Open items
 - [X] Convolution test with the cuDNN 9.3.0 image (5.8 GB, =fd22ba98ba76=): passed.
-- [ ] First successful L2 job (138271): optimize time on the A100 vs 1,504 s on CPU; =scratch_left_bytes= 0; the work
-      dir under =/tmp/pipekit-...=.
+- [X] First successful L2 job (138271): optimize 319 s on the A100 vs 1,504 s on CPU; =scratch_left_bytes= 0.
 - [ ] First L3 job: confirm the Adaround fingerprint in =LEVEL_RULES= (levels 3 and 4 are still "confirm").
 - [ ] Memory and disk sizing from real records (=peak_rss_gb=, =scratch_gb_announced=) for yolov8m and rtmw_l.
 - [ ] Delete superseded images (=a54ba86b7758=, =827a4f8d84da=) on both machines once a job has passed.
@@ -199,4 +216,5 @@ Lessons:
 | 2026-11-28 | Image built (runtime base), GPU smoke test passed on gpu1 |
 | 2026-11-28 | Slurm launcher; jobs 138257 (exec bit), 138261 (JIT), 138265 (cuDNN) fixed one by one |
 | 2026-11-28 | Image rebuilt on the devel base with cuDNN 9.3.0 (=fd22ba98ba76=); convolution on the A100 passed |
-| 2026-11-28 | =build.sh= and =current.json=: targets use =image: current=; L2 job 138271 submitted |
+| 2026-11-28 | =build.sh= and =current.json=: targets use =image: current= |
+| 2026-11-28 | First GPU optimize: yolov8n L2 r0 on gpu1, 319 s (CPU: 1,504 s), all gates, ingested |
