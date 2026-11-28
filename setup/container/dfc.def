@@ -26,6 +26,14 @@ From: nvidia/cuda:12.5.1-cudnn-devel-ubuntu22.04
         graphviz libgraphviz-dev pkg-config gcc g++ \
         ca-certificates curl \
         lsb-release python3-tk bsdextrautils
+    # cuDNN 9.3.0 for TF 2.18 (the 12.5.1 base ships 9.2.1: "Loaded runtime CuDNN library: 9.2.1 but
+    # source was compiled with: 9.3.0" -> "No DNN in stream executor" on the A100, 2026-11-28).
+    # Upgrade every installed libcudnn9 package to the same version so -dev and runtime match.
+    CUDNN=9.3.0.75-1
+    apt-get install -y --allow-change-held-packages \
+        $(dpkg-query -W -f '${Package}\n' 'libcudnn9*' | sed "s/\$/=$CUDNN/")
+    apt-mark hold $(dpkg-query -W -f '${Package}\n' 'libcudnn9*')
+    dpkg-query -W 'libcudnn9*'    
     rm -rf /var/lib/apt/lists/*
 
     curl -LsSf https://astral.sh/uv/0.13.6/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
@@ -59,6 +67,8 @@ From: nvidia/cuda:12.5.1-cudnn-devel-ubuntu22.04
     cd /tmp
     test -f /opt/dfc/etc/hailo/check_system_requirements_was_called
     test -x /usr/local/cuda/bin/ptxas && test -d /usr/local/cuda/nvvm/libdevice
+    dpkg-query -W -f '${Package} ${Version}\n' 'libcudnn9*' | grep -v ' 9\.3\.0' && exit 1 || true
+    
     
     CUDA_VISIBLE_DEVICES=-1 /opt/dfc/bin/python -c "import tensorflow as tf, numpy, hailo_sdk_client; print('tf', tf.__version__, 'numpy', numpy.__version__)"
 
