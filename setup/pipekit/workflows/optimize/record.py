@@ -1,6 +1,7 @@
 """
 Builds an OptimizeRecord (pipekit.models.optimize) from a gated optimize run.
 """
+import os
 from dataclasses import asdict
 
 from pipekit.core.hashing import sha256_json
@@ -55,6 +56,6 @@ def build_optimize_record(ctx: StageContext, g: GatedOptimize, files: dict[str, 
         created_on={
             "host": asdict(ctx.host),
             "gpus": [asdict(x) for x in profile.gpus] if profile else [],
-            "bundle_id": None,     # set by ingest for remote runs (step 4)
+            "bundle_id": os.environ.get("PIPEKIT_BUNDLE_ID"),       # set by task-run; None for local runs
         },
     )
