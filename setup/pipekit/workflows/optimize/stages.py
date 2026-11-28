@@ -45,10 +45,16 @@ def render_script(p: OptimizeParams) -> str:
     lines = [
         f"normalization1 = normalization({list(p.mean)}, {list(p.std)})",
         f"model_optimization_flavor(optimization_level={p.opt_level}, compression_level=0)",
+        f"model_optimization_config(compression_params, auto_4bit_weights_ratio={p.ratio})",
         f"model_optimization_config(calibration, calibset_size={p.calibset_size})",
         *p.script_extra,
     ]
-    return "\n".join(lines) + "\n"
+    script = "\n".join(lines) + "\n"
+    for needed in ("normalization(", "optimization_level=", "compression_level=0",
+                   "auto_4bit_weights_ratio=", "calibset_size="):
+        if needed not in script:
+            raise ValueError(f"model script is missing {needed!r}:\n{script}")
+    return script
 
 def _dir_bytes(d: Path) -> int:
     return sum(
