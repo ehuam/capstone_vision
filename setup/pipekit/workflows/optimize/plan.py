@@ -23,3 +23,62 @@ OPTIMIZE_STAGES= (
     "optimize_gate",
     "optimize_record")
 
+class OptimizeScheduler(Scheduler):
+    def __init__(self, config: Path):
+        self.config = config
+        
+        
+    def contracts(self) -> list[Contract]:
+        import yaml
+        raw = yaml.safe_load(self.config.read_text())
+        defaults, models = raw.get("defaults", {}), raw["models"]
+        
+        by_level: dict[int, tuple[str, Requirements]] = {}
+        for tname, t in raw["targets"].items():
+            for lv in t["levels"]:
+                if lv in by_level:
+                    raise ValueError(f"level {lv} is in targets {by_level[lv][0]} and {tname}")
+                by_level[lv] = (tname, Requirements.from_dict(t.get("requires", {})))
+        
+        out, seen = [], set()
+        for g in raw["grid"]:
+            for m in g["models"]:
+                mc = models[m]
+                for lv in g["levels"]:
+                    if lv not in by_level:
+                        raise ValueError(f"level {lv} has no target")
+                    for r in g["ratios"]:
+                        p = OptimizeParams({
+                            **defaults,
+                            "model_name": m,
+                            "split_key": mc["split_key"],
+                            "calib_set": mc["calib_set"],
+                            "probe_set": mc["probe_set"],
+                            "mean": mc["normalization"]["mean"],
+                            "std": mc["normalization"]["std"],
+                            "opt_level": lv,
+                            "ratio": r,
+                            **mc.get("overrides", {}),                        
+                        })
+                        c = Contract("optimize", OPTIMIZE_STAGES, p.to_params(),
+                                     f"{m}_L{lv}_r{p.ratio:g}", by_level[lv][1])
+                        if c.key not in seen:
+                            seen.add(c.key)
+                            out.append(c)
+        order = {m: i for i, m in enumerate(models)}
+        out.sort(key=lambda c: (c.params["opt_level"], c.params["ratio"], order[c.params["model_name"]]))
+        return out
+    
+class OptimizePlanCommand(PlanCommand):
+    name = "optimize-plan"
+    help = "plan optimize contracts from a sweem YAML (models x levels x ratios)"
+    
+    def add_arguments(self, parser: argparse.ArgumentParser) -> None:
+        super().add_arguments(parser)
+        parser.add_argument("--config", type=Path, required=True)
+        
+    def scheduler(self, args: argparse.Namespace) -> Scheduler:
+        return OptimizeScheduler(args.config)
+        
+        
+            
