@@ -177,7 +177,7 @@ class GateOptimize(Stage):
         rels = [ o["native_vs_fp_rel"] for o in data.result["outputs"]]
         lvl_ok, tel.level_detail = level_ok(p.opt_level, facts)
         gates = {
-            "normalization": bool(rels) and max(rels) <= p.native_fp_tol
+            "normalization": bool(rels) and max(rels) <= p.native_fp_tol,
             "level": lvl_ok,
             "ratio": p.ratio == 0 or facts["ratio_achieved"] is not None,
             "gpu": ctx.contract.requires.gpus == 0 or bool(data.result.get("tf_gpus")),
