@@ -15,6 +15,7 @@ from pipekit.core.logging_config import configure_logging
 WORKFLOWS = (
     "pipekit.workflows.split.plan",
     "pipekit.workflows.calib.commands",
+    "pipekit.workflows.optimize.plan",
 )
 
 
