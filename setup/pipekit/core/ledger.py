@@ -43,9 +43,14 @@ class Ledger:
         if not self.path.exists():
             return dict()
         raw = json.loads(self.path.read_text())
-        return {
-            k: ContractRecord.from_dict(v) for k, v in raw.items()
-        }
+        records = {k: ContractRecord.from_dict(v) for k, v in raw.items()}
+        if bad := [k for k, r in records.items() if r.contract.key != k]:
+            raise ValueError(
+                f"{self.path}: {len(bad)} entr(y/ies) whose key no longer matches the contract, e.g. {bad[0]} "
+                f"-> {records[bad[0]].contract.key}. The params were changed outside pipekit "
+                f"(jq rewrites numbers such as 0.0 -> 0). Rebuild the ledger with pipekit or Python."
+            )
+        return records    
         
     def add(self, contracts: Iterable[Contract]) -> tuple[int, int]:
         """
