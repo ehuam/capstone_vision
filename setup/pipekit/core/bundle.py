@@ -153,7 +153,6 @@ exec ${{WRAP:-}} "${{PIPEKIT_PYTHON:?}}" -m pipekit task-run --bundle "$BUNDLE" 
     --scratch "${{SCRATCH:-${{TMPDIR:-/tmp}}}}" --results "${{RESULTS:-$BUNDLE/results}}" \\
     --dfc-bin "${{DFC_BIN:?}}"
 """
-
 LAUNCH_LOCAL = """#!/usr/bin/env bash
 # Local launcher, target {name}: check the bundle, then run {n} task(s), {parallel} at a time.
 set -euo pipefail
@@ -161,8 +160,38 @@ cd "$(dirname "$0")"
 sha256sum --quiet -c SHA256SUMS
 export PIPEKIT_PYTHON={python} DFC_BIN={dfc_bin} SCRATCH={scratch}
 mkdir -p "$SCRATCH"
+{wrap_lines}
 seq 0 {last} | xargs -P {parallel} -I{{}} ./run_one.sh {{}}
 """
+
+# apptainer runtime: check the image hash, give DFC a writable dir for its global logs, set WRAP
+IMAGE_CHECK = """IMAGE={image}
+[ "$(sha256sum "$IMAGE" | cut -d' ' -f1)" = {image_sha256} ] || {{ echo "image sha256 mismatch: $IMAGE" >&2; exit 1; }}
+export DFC_ETC="$SCRATCH/dfc_etc"
+mkdir -p "$DFC_ETC"
+export WRAP="apptainer exec {flags} --bind $DFC_ETC:{dfc_etc_dir} $IMAGE"
+"""
+
+
+def _wrap_lines(target: Target) -> str:
+    """
+    shell lines that make run_one.sh run pipekit inside the target's runtime ("" for a plain venv)
+    """
+    rt = target.runtime
+    kind = rt.get("kind", "venv")
+    if kind == "venv":
+        return ""
+    if kind == "apptainer":
+        for k in ("image", "image_sha256"):
+            if k not in rt:
+                raise ValueError(f"target {target.name}: runtime.{k} is required for kind apptainer")
+        return IMAGE_CHECK.format(
+            image=shlex.quote(str(rt["image"])),
+            image_sha256=shlex.quote(str(rt["image_sha256"])),
+            flags=" ".join(rt.get("flags", [])),
+            dfc_etc_dir=(Path(rt["dfc_bin"]).parent / "etc" / "hailo" / "dfc").as_posix(),
+        )
+    raise ValueError(f"target {target.name}: unknown runtime kind {kind!r}")
 
 
 def _render(bdir: Path, target: Target, src: dict, n: int) -> None:
@@ -174,6 +203,7 @@ def _render(bdir: Path, target: Target, src: dict, n: int) -> None:
             python=shlex.quote(str(target.runtime["python"])),
             dfc_bin=shlex.quote(str(target.runtime["dfc_bin"])),
             scratch=shlex.quote(str(target.launch.get("scratch", "/tmp"))),
+            wrap_lines=_wrap_lines(target),
         )
     else:
         raise NotImplementedError(f"launch kind {kind!r}: the slurm launcher comes with step 5")
