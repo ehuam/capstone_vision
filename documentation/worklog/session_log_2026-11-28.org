@@ -5,9 +5,9 @@
 #+STARTUP: overview
 #+PROPERTY: header-args :eval no
 
-Related: [[file:claude/session_log_2026-11-25.org]] (record.py), [[file:claude/session_log_2026-11-24.org]]
-(split re-run, dfc_env), [[file:claude/dfc_phase0_tests_2-5.org]] (level fingerprints, CPU cost),
-[[file:claude/hpc_cluster.org]] (HPC capabilities), [[file:claude/capstone_proposal.org]].
+Related: [[file:/session_log_2026-11-25.org]] (record.py), [[file:/session_log_2026-11-24.org]]
+(split re-run, dfc_env), [[file:/dfc_phase0_tests_2-5.org]] (level fingerprints, CPU cost),
+[[file:/hpc_cluster.org]] (HPC capabilities), [[file:/capstone_proposal.org]].
 Host: VM 102 (=capstone-ws=). Code edited on the Mac Studio, pulled on VM 102.
 Repo: =~/scripts/capstone_vision= (branches =optimize=, then =compile=).
 Times are the VM clock, taken from command output.
@@ -27,7 +27,7 @@ Conventions: "(confirm)" marks something not verified in this session; "(estimat
   into the worker's working directory and removes it at the end.
 - HPC packaging changed from "manual once" to a standard bundle format for any target (HPC, AWS,
   local). Design agreed; implementation is step 4.
-
+  
 * 2. Design decisions
 ** Packaging: one bundle format for every target
 - The user reversed the "manual HPC packaging" plan: the package format must not depend on the target,
