@@ -29,8 +29,8 @@ Times are the VM 102 clock.
   | 3 | DFC first-run check needs a writable venv | run the check at build time |
   | 4 | TensorFlow JIT needs =ptxas= / =libdevice= | CUDA =-devel= base image |
   | 5 | cuDNN 9.2.1 in the base image | pin cuDNN 9.3.0.75 |
-- State at writing: GPU smoke tests pass (TensorFlow sees the A100, =Log= runs on it). The image with
-  cuDNN 9.3.0 is built. The convolution test on the A100 and the first full level-2 job are pending.
+- State at writing: on the A100, TensorFlow in the image sees the GPU and runs =Log= and =conv2d= with
+  cuDNN 9.3.0 (image =fd22ba98ba76=). The first full level-2 job (array job 138271) is submitted.
 
 * 2. Why the HPC, and why this way
 ** Why a GPU host at all
@@ -112,8 +112,10 @@ Executor claims it as attempt N, runs optimize (or compile), and exports =result
 | =core/bundle.py= | =_wrap_lines()=: =WRAP="apptainer exec <flags> --bind $SCRATCH/dfc_etc:/opt/dfc/etc/hailo/dfc $IMAGE"= | pipekit runs under the image's python; DFC's global logs need a writable dir |
 | =core/bundle.py= | =run_one.sh= chmod 755 again; launchers call =bash ./run_one.sh= | job 138257 failed with exit 126 (no execute bit) |
 | =core/bundle_cli.py= | =--qos=, =--time=, =--max-parallel= overrides, recorded in =bundle.json= | one QoS per array job; short bundles can use =normal= |
-| =targets/hpc.yaml= (new) | A100 profile, image + sha256, =--nv=, account / partition / gres / QoS / time | selection and launch for the cluster |
-| =targets/local-apptainer.yaml= (new) | VM 102 running everything in the image (CPU) | tests the image end to end before the HPC |
+| =targets/hpc.yaml= (new) | A100 profile, =image_dir= + =image: current=, =--nv=, account / partition / gres / QoS / time | selection and launch for the cluster |
+| =targets/local-apptainer.yaml= (new) | VM 102 running everything in the image (CPU), also =image: current= | tests the image end to end before the HPC |
+| =setup/container/build.sh= (new) | build, name by hash, check against =~/envs/hailo-dfc=, write =current.json=; =--push= copies and verifies on the HPC | the image steps were done by hand three times on 2026-11-28 |
+| =setup/container/current.json= (new) | file name + sha256 of the current image, committed | one place for the image; targets resolve =image: current= from it at bundle time, and =bundle.json= stores the resolved name and hash |
 | =config/optimize_synthetic.yaml= | grid entry yolov8n L2 r0 | first GPU job |
 Unchanged and already working in the container: =CUDA_VISIBLE_DEVICES= from Slurm passes into
 Apptainer and =dfc_env()= keeps it; =nvidia-smi= under =--nv= feeds the GPU probe and claim filter;
@@ -137,7 +139,7 @@ the GPU contracts' =gpu_compute_caps: ["8.0", "9.0"]= match A100 and H100.
 |-------+------+-------------------+--------|
 | runtime base | 3.6 GB | =a54ba86b7758= | GPU listed by TF; =Log= on GPU failed: JIT needs =ptxas= / =libdevice= |
 | devel base | 5.8 GB | =827a4f8d84da= | =Log= ran on the A100; convolution failed: cuDNN 9.2.1 < 9.3.0 |
-| devel + cuDNN 9.3.0 | (record) | (record) | build OK, =%test= OK; GPU convolution test pending |
+| devel + cuDNN 9.3.0 | 5.8 GB | =fd22ba98ba76= | =Loaded cuDNN version 90300=; =Log= and =conv2d= ran on the A100 (job 138270). Current image |
 Copy time to the cluster: about 11.5 to 12 MB/s through the gateway (3.6 GB in 5 min 17 s,
 5.8 GB in 8 min 9 s, bundle of 1.3 GB in about 1 min 50 s).
 
@@ -175,12 +177,12 @@ Lessons:
 | second L2 job | gpu1 (138261) | failed: JIT (fix 7) |
 | =Log= on GPU with devel image | gpu1 (138263) | passed: =[0. 0.6931472]= |
 | third L2 job | gpu1 (138265) | failed: cuDNN 9.2.1 (fix 8) |
-| convolution on GPU with cuDNN 9.3.0 | gpu | pending |
-| fourth L2 job: =done=, =tf_gpus= set, QFT started, time vs 1,504 s | gpu | pending |
+| convolution on GPU with cuDNN 9.3.0 | gpu1 (138270) | passed: =conv on GPU: (1, 64, 64, 8)= |
+| fourth L2 job (bundle =hpc-20261128T115146Z-ad6486=): =done=, =tf_gpus= set, QFT started, time vs 1,504 s | job 138271 | submitted, result pending |
 
 * 8. Open items
-- [ ] Convolution test with the cuDNN 9.3.0 image; record its size and sha256 in section 5.
-- [ ] First successful L2 job: optimize time on the A100 vs 1,504 s on CPU; =scratch_left_bytes= 0; the work
+- [X] Convolution test with the cuDNN 9.3.0 image (5.8 GB, =fd22ba98ba76=): passed.
+- [ ] First successful L2 job (138271): optimize time on the A100 vs 1,504 s on CPU; =scratch_left_bytes= 0; the work
       dir under =/tmp/pipekit-...=.
 - [ ] First L3 job: confirm the Adaround fingerprint in =LEVEL_RULES= (levels 3 and 4 are still "confirm").
 - [ ] Memory and disk sizing from real records (=peak_rss_gb=, =scratch_gb_announced=) for yolov8m and rtmw_l.
@@ -196,4 +198,5 @@ Lessons:
 | 2026-11-28 | Bundle / task-run / ingest; local and local-container round trips passed |
 | 2026-11-28 | Image built (runtime base), GPU smoke test passed on gpu1 |
 | 2026-11-28 | Slurm launcher; jobs 138257 (exec bit), 138261 (JIT), 138265 (cuDNN) fixed one by one |
-| 2026-11-28 | Image rebuilt on the devel base with cuDNN 9.3.0; GPU convolution test pending |
+| 2026-11-28 | Image rebuilt on the devel base with cuDNN 9.3.0 (=fd22ba98ba76=); convolution on the A100 passed |
+| 2026-11-28 | =build.sh= and =current.json=: targets use =image: current=; L2 job 138271 submitted |

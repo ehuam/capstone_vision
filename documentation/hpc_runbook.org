@@ -12,7 +12,7 @@ Run everything below on VM 102 (=capstone-ws=) unless a step says otherwise, fro
 * 0. What goes where
 | What | VM 102 | HPC | How often |
 |------+--------+-----+-----------|
-| Container image | =/data/containers/dfc-3.34.0_<sha12>.sif= | =~/containers/= | once per DFC / CUDA change |
+| Container image | =/data/containers/dfc-3.34.0_<sha12>.sif= (named in =setup/container/current.json=) | =~/containers/= | once per DFC / CUDA / package change |
 | Bundle | =/data/bundles/<bundle_id>/= | =~/bundles/<bundle_id>/= | once per sweep / batch |
 | Results | =/data/bundles/<bundle_id>/results/= | =~/bundles/<bundle_id>/results/= | after the jobs finish |
 | Ledger | =/data/ledgers/*.json= | never | - |
@@ -59,43 +59,41 @@ ssh hpc 'mkdir -p ~/containers ~/bundles'
 Use =rsync -avP=: archive mode keeps the execute bits; =-P= resumes an interrupted copy and shows
 progress. Compression (=-z=) does not help: the image is SquashFS and the frames are binary.
 
-* 2. The image (once per DFC / CUDA change)
-** 2.1 Build on VM 102
+* 2. The image (once per DFC / CUDA / package change)
+The current image is named in =setup/container/current.json= (file name + sha256). Both
+Apptainer targets say =image: current=, so they never need editing; =pipekit bundle= resolves the
+name and hash and stores them in each =bundle.json=.
+#+begin_src json
+{ "name": "dfc-3.34.0_fd22ba98ba76.sif",
+  "sha256": "fd22ba98ba76b513e62ceebf3f7c49a8357dcc1ba85ec2d39ceaab357df992ab",
+  "dfc": "3.34.0", "built_utc": "2026-11-28T11:32:00Z" }
+#+end_src
+
+** 2.1 Build, check and copy: =setup/container/build.sh=
 #+begin_src sh
-cd ~/scripts/capstone_vision/setup/container       # dfc.def, requirements.lock, wheel symlink
+cd ~/scripts/capstone_vision/setup/container       # dfc.def, requirements.lock, DFC wheel symlink
 # only if the DFC venv changed:
 #   uv pip freeze --python ~/envs/hailo-dfc/bin/python | grep -v '^hailo-dataflow-compiler' > requirements.lock
-set -o pipefail
-sudo APPTAINER_TMPDIR=/data/tmp apptainer build --force /data/containers/dfc-3.34.0.sif dfc.def 2>&1 | tee build.log \
-  && echo BUILD_OK || echo BUILD_FAILED
-grep -nE "libcudnn9-.*9\.3|wrong cuDNN|\[Error\]|Dataflow Compiler v|^tf " build.log | tail
+bash build.sh --push                               # sudo password once; ~15-25 min incl. the copy
 #+end_src
-Proceed only after =BUILD_OK=.
+What =build.sh= does, stopping at the first failure:
+1. =sudo apptainer build= (log in =build.log=, layers in =/data/tmp=).
+2. Renames the image =dfc-3.34.0_<sha12>.sif= in =/data/containers/=.
+3. Checks on VM 102: =hailo --version= is 3.34.0 without "First time"; packages equal
+   =~/envs/hailo-dfc= (DFC wheel line excluded); DFC's log lands in the bound directory.
+4. Writes =current.json=.
+5. With =--push=: copies the image to =hpc:~/containers/= and compares its sha256 there.
+Without =--push= it stops after step 4; copy later with
+=rsync -avP /data/containers/<name> hpc:containers/=.
+Environment overrides: =IMAGE_DIR= (default =/data/containers=), =APPTAINER_TMPDIR= (=/data/tmp=),
+=HPC_HOST= (=hpc=).
 
-** 2.2 Name by hash and check on VM 102
+** 2.2 GPU test on a compute node (TensorFlow ops, including a convolution)
 #+begin_src sh
-S=$(sha256sum /data/containers/dfc-3.34.0.sif | cut -c1-12)
-mv /data/containers/dfc-3.34.0.sif /data/containers/dfc-3.34.0_$S.sif
-IMG=/data/containers/dfc-3.34.0_$S.sif; ls -lh $IMG; sha256sum $IMG
-
-mkdir -p /data/scratch/dfc_etc; B1="--bind /data/scratch/dfc_etc:/opt/dfc/etc/hailo/dfc"
-apptainer exec $B1 --env CUDA_VISIBLE_DEVICES=-1 $IMG hailo --version          # v3.34.0, no "First time"
-diff <(apptainer exec $IMG uv pip freeze --python /opt/dfc/bin/python | sort) \
-     <(uv pip freeze --python ~/envs/hailo-dfc/bin/python | sort)               # only the wheel path differs
-ls /data/scratch/dfc_etc                                                        # hailo_sdk.client.log
-#+end_src
-
-** 2.3 Copy and verify on the cluster
-#+begin_src sh
-rsync -avP $IMG hpc:~/containers/
-ssh hpc "sha256sum ~/containers/$(basename $IMG)"                               # same as on VM 102
-#+end_src
-
-** 2.4 GPU test on a compute node (TensorFlow ops, including a convolution)
-#+begin_src sh
+IMG=$(python -c "import json; print(json.load(open('$HOME/scripts/capstone_vision/setup/container/current.json'))['name'])")
 ssh hpc "cat > ~/gpu_op.sh" <<EOF
 #!/usr/bin/env bash
-IMG=~/containers/$(basename $IMG)
+IMG=~/containers/$IMG
 E=/tmp/dfc_etc_\$SLURM_JOB_ID; mkdir -p \$E; trap 'rm -rf \$E' EXIT
 A="apptainer exec --nv --bind \$E:/opt/dfc/etc/hailo/dfc \$IMG"
 \$A sh -c 'which ptxas; ls /usr/local/cuda/nvvm/libdevice; dpkg-query -W "libcudnn9-cuda-12"'
@@ -114,13 +112,39 @@ Pass: =ptxas= and =libdevice.10.bc= found, =libcudnn9-cuda-12 9.3.0.75-1=, =log 
 =conv on GPU: (1, 64, 64, 8)=, =Hailo Dataflow Compiler v3.34.0= without "First time", and no
 =Loaded runtime CuDNN library= or =libdevice= warnings.
 
-** 2.5 Point the targets at the new image
-Edit =image= and =image_sha256= in both files, then commit and push from the Mac and pull on VM 102:
-| File | =image= |
-|------+---------|
-| =pipekit/targets/hpc.yaml= | =/home/ehuama1/containers/dfc-3.34.0_<sha12>.sif= |
-| =pipekit/targets/local-apptainer.yaml= | =/data/containers/dfc-3.34.0_<sha12>.sif= |
-Delete superseded images on both machines once a real job has passed with the new one.
+** 2.3 Commit the new image
+#+begin_src sh
+git -C ~/scripts/capstone_vision add setup/container/current.json
+git -C ~/scripts/capstone_vision commit -m "image: $(python -c "import json; print(json.load(open('$HOME/scripts/capstone_vision/setup/container/current.json'))['name'])")"
+git -C ~/scripts/capstone_vision push
+#+end_src
+Commit only after the GPU test passes: bundles made from that commit on use the new image.
+Check what the targets resolve to:
+#+begin_src sh
+python -c "
+from pathlib import Path
+from pipekit.core.bundle import load_target
+for t in ('hpc', 'local-apptainer'):
+    rt = load_target(Path(f'pipekit/targets/{t}.yaml')).runtime
+    print(t, rt['image'], rt['image_sha256'][:12], rt.get('image_ref'))"
+#+end_src
+
+** 2.4 Targets
+| File | =runtime= |
+|------+-----------|
+| =pipekit/targets/hpc.yaml= | =image_dir: /home/ehuama1/containers=, =image: current=, =flags: ["--nv"]= |
+| =pipekit/targets/local-apptainer.yaml= | =image_dir: /data/containers=, =image: current=, =flags: ["--bind /data"]= |
+To pin an older image for one target, replace =image: current= with its full path and add
+=image_sha256=. Do not set =image_sha256= together with =image: current=; =load_target= refuses that.
+
+** 2.5 Old images
+Delete superseded images on both machines once a real job has passed with the new one:
+#+begin_src sh
+ls -lh /data/containers/; ssh hpc 'ls -lh ~/containers/'
+# rm /data/containers/<old>.sif; ssh hpc 'rm ~/containers/<old>.sif'
+#+end_src
+Image history: =a54ba86b7758= (runtime base, no JIT), =827a4f8d84da= (devel, cuDNN 9.2.1),
+=fd22ba98ba76= (devel + cuDNN 9.3.0, current). See [[file:hpc_deployment.org]] section 5.
 
 * 3. Each sweep or batch
 ** 3.1 Variables
@@ -217,7 +241,11 @@ Keep it on VM 102 until the records are checked.
 |---------+-------+--------|
 | =tail: ... bundles//logs/...= | =$ID= empty in a new shell | =source pipekit/envs/vars_synth.sh= or set =ID= by hand |
 | =sha256sum: WARNING ... did NOT match= in =launch.sh= | incomplete bundle copy | rerun the =rsync= |
-| =image sha256 mismatch= | image on the cluster differs from the target file | copy the image again, or fix =image_sha256= |
+| =image sha256 mismatch= | image on the cluster differs from =current.json= (or a pinned =image_sha256=) | copy the image again (=build.sh --push=, or rsync + =sha256sum=) |
+| =current.json missing: run setup/container/build.sh= | file not created or not committed | create it (section 2) and commit |
+| =image_sha256 set together with image: current= | both in a target file | remove =image_sha256=, or pin a full image path instead |
+| =build.sh=: =packages differ from ~/envs/hailo-dfc= | lock and venv out of step | regenerate =requirements.lock= (section 2.1) and rebuild |
+| =build.sh=: =first-run marker missing= | =%post= did not run DFC's check with =VIRTUAL_ENV= set | check =dfc.def= (see hpc_deployment.org, problem 3) |
 | =./run_one.sh: Permission denied= (exit 126) | bundle made before the 2026-11-28 fix | make a new bundle |
 | =JIT compilation failed=, =libdevice not found= | image without the CUDA toolkit | use the devel-based image |
 | =No DNN in stream executor=, =Loaded runtime CuDNN library: 9.2.1= | image with cuDNN 9.2 | use the cuDNN 9.3.0 image |
