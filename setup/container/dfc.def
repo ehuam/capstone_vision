@@ -1,0 +1,46 @@
+Bootstrap: docker
+From: nvidia/cuda:12.5.1-cudnn-runtime-ubuntu22.04
+
+# Hailo DFC 3.34.0 runtime: TF 2.18 / CUDA 12.5 / cuDNN 9, system python 3.10 (as on VM 102), uv venv /opt/dfc.
+# pipekit is NOT in the image; it comes with each bundle.
+
+%files
+    requirements.lock /opt/build/requirements.lock
+    hailo_dataflow_compiler-3.34.0-py3-none-linux_x86_64.whl /opt/build/
+
+%environment
+    export VIRTUAL_ENV=/opt/dfc
+    export PATH=/opt/dfc/bin:$PATH
+    export CUDA_DEVICE_ORDER=PCI_BUS_ID
+    export LC_ALL=C.UTF-8 LANG=C.UTF-8
+
+%post
+    set -eux
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    apt-get install -y --no-install-recommends \
+        python3.10 python3.10-venv python3.10-dev \
+        graphviz libgraphviz-dev pkg-config gcc g++ \
+        ca-certificates curl
+    rm -rf /var/lib/apt/lists/*
+
+    curl -LsSf https://astral.sh/uv/0.13.6/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
+    uv venv --python /usr/bin/python3.10 /opt/dfc
+    uv pip install --python /opt/dfc/bin/python --no-cache -r /opt/build/requirements.lock
+    uv pip install --python /opt/dfc/bin/python --no-cache --no-deps /opt/build/hailo_dataflow_compiler-*.whl
+
+    # DFC's first-run system check, here, so a missing system package fails the build, not a job
+    CUDA_VISIBLE_DEVICES=-1 /opt/dfc/bin/hailo --version
+
+    # DFC appends global logs here; at run time a writable dir from scratch is bound over it
+    mkdir -p /opt/dfc/etc/hailo/dfc
+    rm -f /opt/dfc/etc/hailo/dfc/*.log
+    rm -rf /opt/build
+
+%test
+    /opt/dfc/bin/python -c "import tensorflow as tf, numpy, hailo_sdk_client; print('tf', tf.__version__, 'numpy', numpy.__version__)"
+
+%labels
+    hailo-dataflow-compiler 3.34.0
+    tensorflow 2.18.0
+    cuda 12.5.1-cudnn9
