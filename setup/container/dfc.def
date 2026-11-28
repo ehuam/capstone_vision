@@ -21,7 +21,8 @@ From: nvidia/cuda:12.5.1-cudnn-runtime-ubuntu22.04
     apt-get install -y --no-install-recommends \
         python3.10 python3.10-venv python3.10-dev \
         graphviz libgraphviz-dev pkg-config gcc g++ \
-        ca-certificates curl
+        ca-certificates curl \
+        lsb-release python3-tk bsdextrautils
     rm -rf /var/lib/apt/lists/*
 
     curl -LsSf https://astral.sh/uv/0.13.6/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
@@ -41,6 +42,7 @@ From: nvidia/cuda:12.5.1-cudnn-runtime-ubuntu22.04
     export VIRTUAL_ENV=/opt/dfc PATH=/opt/dfc/bin:$PATH
     CUDA_VISIBLE_DEVICES=-1 /opt/dfc/bin/python -c "import hailo_sdk_client"
     test -f /opt/dfc/etc/hailo/check_system_requirements_was_called
+    ! grep -h "\[Error\]" /tmp/.install_logs/*.log    # any requirement error fails the build
     CUDA_VISIBLE_DEVICES=-1 /opt/dfc/bin/hailo --version
     rm -rf /tmp/.install_logs /tmp/hailo_system_check.txt /tmp/*.log
     cd /

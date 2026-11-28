@@ -222,8 +222,9 @@ __marimo__/
 # macos
 .DS_STORE
 
-# project speciific
+# project specific
 corpus/ 
+setup/container/*.whl
 
 # --- LaTeX / latexmk build artifacts ---
 *.aux
