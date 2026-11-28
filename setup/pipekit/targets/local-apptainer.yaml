@@ -1,7 +1,20 @@
+# VM 102, but everything runs in the DFC container (CPU): tests the image before the HPC.
+name: local-apptainer
+profile:                       # declared; used only to choose contracts at bundle time
+  platform: linux-x86_64
+  cpus: 16
+  mem_gb: 40
+  disk_gb: 600
+  gpus: []
+  tags: []
 runtime:
   kind: apptainer
   image: /data/containers/dfc-3.34.0_a54ba86b7758.sif
   image_sha256: a54ba86b775832498be6187de80affb0571787661ccbec77691b1606f6fce443
-  flags: ["--bind /data"]
-  python: /opt/dfc/bin/python
+  flags: ["--bind /data"]      # bundle and scratch live on /data; on the HPC $HOME and /tmp are automatic
+  python: /opt/dfc/bin/python  # pipekit runs under the container's python
   dfc_bin: /opt/dfc/bin
+launch:
+  kind: local
+  parallel: 1
+  scratch: /data/scratch/pipekit
