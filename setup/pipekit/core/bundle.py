@@ -161,7 +161,8 @@ sha256sum --quiet -c SHA256SUMS
 export PIPEKIT_PYTHON={python} DFC_BIN={dfc_bin} SCRATCH={scratch}
 mkdir -p "$SCRATCH"
 {wrap_lines}
-seq 0 {last} | xargs -P {parallel} -I{{}} ./run_one.sh {{}}
+seq 0 {last} | xargs -P {parallel} -I{{}} bash ./run_one.sh {{}}
+
 """
 
 LAUNCH_SLURM_SUBMIT = """#!/usr/bin/env bash
@@ -205,7 +206,8 @@ mkdir -p "$SCRATCH"
 trap 'rm -rf "$SCRATCH"' EXIT
 {wrap_lines}
 echo "task $SLURM_ARRAY_TASK_ID on $(hostname) CUDA_VISIBLE_DEVICES=${{CUDA_VISIBLE_DEVICES:-unset}} deadline=${{PIPEKIT_DEADLINE:-none}}"
-./run_one.sh "$SLURM_ARRAY_TASK_ID"
+bash ./run_one.sh "$SLURM_ARRAY_TASK_ID"     # via bash: $HOME may be mounted noexec on compute nodes
+
 """
 
 IMAGE_HASH = """IMAGE={image}
@@ -279,6 +281,7 @@ def _render(bdir: Path, target: Target, src: dict, n: int, bundle_id: str) -> No
     for name, text in files.items():
         (bdir / name).write_text(text)
         (bdir / name).chmod(0o755)
+    (bdir / "run_one.sh").chmod(0o755)
 
 # ---------- build ----------
 def build_bundle(
