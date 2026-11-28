@@ -16,6 +16,7 @@ WORKFLOWS = (
     "pipekit.workflows.split.plan",
     "pipekit.workflows.calib.commands",
     "pipekit.workflows.optimize.plan",
+    "pipekit.workflows.compile.plan",
 )
 
 
