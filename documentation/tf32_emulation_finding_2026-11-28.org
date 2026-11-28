@@ -1,0 +1,208 @@
+#+TITLE: Finding: TF32 on the A100 broke the normalization gate (and hid it on yolov8n)
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-11-28 Sat>
+#+FILETAGS: :hpc:dfc:optimize:tf32:gates:finding:
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+Related: [[file:hpc_deployment.org]] (design, problems 11-13), [[file:hpc_runbook.org]] (commands),
+[[file:session_log_2026-11-28.org]] (optimize workflow and gates).
+Conventions: "(confirm)" marks something not yet verified; "(estimate)" a number not measured.
+
+* 1. Summary
+- yolov8s L3 (job 138366) ran to the end (56 min 45 s, AdaRound included) and then failed the
+  *normalization gate*: max =native_vs_fp_rel= = 4.0e-3 against a tolerance of 1e-4.
+- Cause: *TF32*. On Ampere GPUs, TensorFlow runs float32 convolutions and matrix multiplies in
+  TF32 by default (10-bit mantissa, relative error around 1e-3). The gate compares two different
+  graphs (native with normalization done by hand, FP-optimized with normalization built in), and
+  their TF32 rounding differs.
+- The two earlier GPU records (yolov8n L2, L3) had shown =native_vs_fp_rel= = *exactly 0* on every
+  output. Two different graphs never agree to the last bit, so on those runs the gate compared
+  nothing. Their pass was vacuous.
+- Fix: the worker turns TF32 off for the emulation step only (optimization keeps TF32), copies
+  every output array as soon as it comes back, and records =emulation.tf32=. Two new gate checks
+  fail a run whose outputs are all identical or whose emulation used TF32.
+- Verified with yolov8s L2 (job 138393): all 9 outputs at 1.0-5.6e-6, none zero, =tf32: false=,
+  the same range as yolov8n on VM 102's CPU. Emulation cost: 30.7 s.
+- Side finding: a failed attempt's =optimized.har= was not exported, so a 57-minute failure could
+  not be inspected. Failed attempts now keep every file.
+
+* 2. What the normalization gate measures
+The worker runs the probe frames through three DFC emulation contexts:
+| Context | Input | What it is |
+|---------+-------+------------|
+| =SDK_NATIVE= | =(probe - mean) / std= | the split HAR as parsed, normalization done by hand |
+| =SDK_FP_OPTIMIZED= | =probe= (0-255) | the optimized model in full precision, normalization layer folded in |
+| =SDK_QUANTIZED= | =probe= | the quantized model, emulated |
+=native_vs_fp_rel= = max |native - fp| / max |native| per output. It checks that the
+normalization in the model script matches what the native model expects. In float32 the two
+agree to rounding: about 1e-6 on VM 102. Tolerance =native_fp_tol= = 1e-4.
+
+* 3. Investigation
+** 3.1 The failure (job 138366, bundle =hpc-20261128T201620Z-e8da03=)
+#+begin_example
+failed_stage: optimize_gate
+gates failed ['normalization']: max native_vs_fp_rel=0.004012..., level 3 missing=[] forbidden=[],
+started=[..., 'Adaround', 'Layer Noise Analysis'], tf_gpus=['/physical_device:GPU:0']
+#+end_example
+The other gates (level, ratio, gpu) passed. The two =FAILED= steps in =sacct= (=.0=, =.3=) were
+monitoring =srun --overlap= calls (a =grep= with no match), not the job.
+
+** 3.2 Every output is affected
+| Output | Shape | native_vs_fp_rel |
+|--------+-------+------------------|
+| 0 | 32x80x80x64 (box, DFL) | 1.34e-3 |
+| 1 | 32x80x80x1 (score) | 0.83e-3 |
+| 2 | 32x80x80x51 (keypoints) | 4.01e-3 |
+| 3 | 32x40x40x64 | 2.95e-3 |
+| 4 | 32x40x40x1 | 1.67e-3 |
+| 5 | 32x40x40x51 | 3.78e-3 |
+| 6 | 32x20x20x64 | 0.87e-3 |
+| 7 | 32x20x20x1 | 1.49e-3 |
+| 8 | 32x20x20x51 | 1.82e-3 |
+A broken layer shows up in one or two outputs. Here all nine are raised. That is
+rounding noise along every path.
+
+** 3.3 The earlier GPU records show exactly 0
+| Record | Model, level | Device | max native_vs_fp_rel |
+|--------+--------------+--------+----------------------|
+| =5117569695373046= | yolov8n L0 | VM 102 CPU | 4.6e-6 (1.1-4.6e-6 per output) |
+| =10c6bca2269be8c7= | yolov8n L2 | A100 | *0* on every output |
+| =7816a1a4a2243a2c= | yolov8n L3 | A100 | *0* on every output |
+| (failed) | yolov8s L3 | A100 | 0.8-4.0e-3 |
+TF32 can only make GPU differences larger than on CPU, never exactly zero, so TF32 alone did
+not explain the table. The worker had not changed between these runs: the only commit since
+2026-11-27 (=d64995c=) added =peak_rss_gb=.
+
+** 3.4 GPU arithmetic is about 1e-3 off float32
+Native outputs of the same yolov8n network on the same probe frames, from the CPU record
+against the GPU L2 record (=probe_outputs.npz=, float16):
+| Output | max_rel | fraction of elements that differ |
+|--------+---------+----------------------------------|
+| native_0 | 2.68e-3 | 0.66 |
+| native_1 | 2.02e-3 | 0.34 |
+| native_2 | 6.70e-3 | 0.85 |
+| native_3 | 3.95e-3 | 0.71 |
+| native_4 | 5.10e-3 | 0.59 |
+| native_5 | 5.72e-3 | 0.87 |
+| native_6 | 2.23e-3 | 0.76 |
+| native_7 | 2.57e-3 | 0.57 |
+| native_8 | 4.40e-3 | 0.85 |
+On the CPU, native and FP agree to 1e-6. So any correct float32 result should match the CPU
+native output within float16 storage rounding, which flips few elements. Most elements
+moved here, by up to 7e-3: the GPU computation itself is off.
+
+** 3.5 Ruling out shared output buffers
+One hypothesis was that =runner.infer= returns views into a buffer that the next call
+overwrites, so native, FP and quant would all end up identical. Checked from the existing
+records:
+| Record | native == quant | distinct native values | distinct quant values | fp/q SNR vs native/q SNR |
+|--------+-----------------+------------------------+-----------------------+--------------------------|
+| CPU L0 | no | 29,502 | 229 | differ in the 7th digit |
+| GPU L2 | no | 29,521 | 238 | *identical to the last digit* |
+| GPU L3 | no | 29,521 | 239 | *identical to the last digit* |
+| GPU yolov8s L3 | - | - | - | differ in the 4th-5th digit |
+- Quant is distinct everywhere (about 230 distinct values: quantized), so quant was never
+  overwritten.
+- On the yolov8n GPU runs, native and FP were bit-identical; on yolov8s they were not. The data
+  cannot tell whether native was overwritten by FP or the GPU path really computed the same
+  thing for both. *Root cause not isolated* (see 5).
+
+** 3.6 Conclusion
+- TF32 explains the yolov8s failure: the size (1e-3), every output affected, the larger
+  error on the wide heads (51 and 64 channels), and the GPU-vs-CPU difference on yolov8n.
+- On yolov8n the identical native/FP pair hid the same error, so the gate passed with nothing
+  compared.
+
+* 4. Changes
+| File | Change |
+|------+--------|
+| =hailo/optimize_worker.py= | =tf.config.experimental.enable_tensor_float_32_execution(False)= before the three =infer= calls; =result["emulation"] = {"tf32": <read back>}= |
+| =hailo/optimize_worker.py= | =infer= returns =np.array(o, dtype=np.float32, copy=True)= for each output: no buffer shared between calls |
+| =hailo/optimize_worker.py= | before the =zip=, check that native, FP and quant have the same output count and shapes (review issue #5) |
+| =workflows/optimize/stages.py= | normalization gate fails when *every* output has =native_vs_fp_rel == 0.0= ("native and fp identical: comparison invalid") |
+| =workflows/optimize/stages.py= | new =emulation= gate: passes only when =emulation.tf32= is =False= (=None= = old worker, fails) |
+| =workflows/optimize/stages.py= | two message fixes: missing =f= on the calib/probe shape error; the disk error names =work_dir= |
+| =core/task.py= | export keeps =optimized.har=, =probe_outputs.npz= etc. when the attempt produced no records |
+| =config/optimize_synthetic.yaml= | yolov8s grid line =levels: [2, 3]=: L2 as a 7-minute check before the hour-long L3 |
+What stays: QFT and AdaRound still run with TF32. That is standard practice for training and is
+what makes the A100 worth using. Only the measurement runs in float32.
+
+* 5. Verification
+Job 138393, bundle =hpc-20261128T232016Z-41bfd8=, yolov8s L2 r0, attempt 1, all gates passed,
+ingested =done: 1=, record =optimized/yolov8s_pose_640/0b2013e1ebb4b54d=.
+| Output | native_vs_fp_rel |
+|--------+------------------|
+| 0 | 1.54e-6 |
+| 1 | 1.01e-6 |
+| 2 | 5.62e-6 |
+| 3 | 3.10e-6 |
+| 4 | 2.14e-6 |
+| 5 | 4.70e-6 |
+| 6 | 1.10e-6 |
+| 7 | 1.87e-6 |
+| 8 | 2.04e-6 |
+| Timing | s |
+|--------+---|
+| import | 16.1 |
+| load | 1.5 |
+| optimize (QFT) | 390.7 |
+| emulate (TF32 off) | 30.7 |
+| total | 441.0 |
+Peak RSS 13.66 GB.
+- All nine outputs are non-zero and in the CPU range (yolov8n CPU: 1.1-4.6e-6).
+- Both changes went in together, so it is not known which one removed the zeros. The new gate
+  fails any future identical-output run, so this no longer affects results.
+
+* 6. Impact on existing records
+| Record | Gate | Numbers |
+|--------+------+---------|
+| yolov8n L2 =10c6bca2269be8c7= | normalization passed vacuously (0) | SNR shift from TF32 about 0.01 dB or less (estimate: quantization noise at 20-36 dB is 1.6-10 % of the signal, TF32 error 0.1-0.3 %) |
+| yolov8n L3 =7816a1a4a2243a2c= | same | same |
+| CPU records (L0, L1) | unaffected | unaffected |
+Decision: keep the two yolov8n GPU records for the synthetic comparison. The real sweep uses real
+calibration sets and starts from new contracts, all with the fixed worker.
+
+The worker's code is not part of the record key, so these fixes did not change any keys. Before
+the real sweep the record key gets a worker hash (deferred review item #3, schema 3).
+
+* 7. Note for the thesis method
+- Optimization runs on two kinds of hardware: levels 0-1 on VM 102's CPU (float32), levels 2-4 on
+  the A100 (QFT and AdaRound in TF32).
+- Within GPU levels every run uses the same precision, so level-to-level comparisons are like
+  for like. All emulation and evaluation outputs are float32 on every host.
+- State it in the method section: "Fine-tuning (QFT, AdaRound) used TensorFlow's default TF32
+  math on NVIDIA A100 GPUs; all emulated inference used IEEE float32."
+
+* 8. AdaRound time per layer (the measurement job 138366 was for)
+| Model | Conv layers | AdaRound | s per layer | optimize() |
+|-------+-------------+----------+-------------+------------|
+| yolov8n L3 | 72 | 31:58 | 26.6 | 2,051.8 s |
+| yolov8s L3 | 72 | 53:03 | 44.2 | (failed run; rerun pending) |
+- yolov8s is 1.66x slower per layer for roughly 3.3x the compute (estimate, from the published
+  GFLOPs of the two pose models). Time grows much more slowly than size: yolov8n leaves the
+  A100 underused.
+- yolov8m (92 layers, about 2.7x yolov8s) on the same trend: about 65-70 s per layer, about 1.7 h
+  of AdaRound, 2-2.5 h per job (estimate). Within the 12 h target time.
+- RTMPose and rtmw_l use 256x192 / 384x288 inputs, not 640x640: measure, do not extrapolate.
+
+* 9. Lessons
+- *A gate that can pass with nothing compared is not a gate.* Check for exact-zero differences
+  wherever two different computations are compared.
+- *GPU defaults change numerics.* Pin the precision of the measurement step explicitly, record it,
+  and gate on it.
+- *Keep everything when an attempt fails.* The failure is when the artifacts are needed most.
+- *Diagnose from the records first.* Every check above came from files already on VM 102
+  (=result.json=, =optimize.json=, =probe_outputs.npz=), no new job needed until the fix.
+- *A cheap level before an expensive one.* L2 checked the fix in 7 minutes before an hour of L3.
+
+* 10. Open items
+- [ ] yolov8s L3 rerun (bundle =hpc-20261128T234348Z-e8da03=, attempt 2): expect all gates, AdaRound
+  about 53 min (second per-layer measurement).
+- [ ] Optional: interactive A100 test on an existing yolov8n HAR with TF32 on/off and with/without
+  the copy, to isolate why native and FP were identical.
+- [ ] Worker hash in the record key before the real sweep (schema 3).
+- [ ] Confirm =RunOptimize= is a top-level class in =stages.py= (it looked nested in the paste):
+  =python -c "from pipekit.workflows.optimize.stages import RunOptimize"=.
+- [ ] Confirm =created_on.bundle_id= is set in HPC records (it is the right field; the earlier
+  =null= came from a wrong jq path).
