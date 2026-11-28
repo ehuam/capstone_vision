@@ -167,7 +167,13 @@ def run_camera(key, outdir, a, barrier, stop, summary):
     cam = CAMERAS[key]
     d = outdir / key
     d.mkdir(parents=True)
-    s = summary[key] = {"ip": cam.target_ip, "error": None, "rgb_skipped_to_I": 0}
+    s = summary[key] = {
+        "ip": cam.target_ip,
+        "error": None,
+        "rgb_skipped_to_I": 0,
+        "requested_s": a.seconds,
+        "stop_reason": None    
+    }
     try:
         with dai.Pipeline(dai.Device(dai.DeviceInfo(cam.target_ip))) as p:
             dev = p.getDefaultDevice()
@@ -189,6 +195,7 @@ def run_camera(key, outdir, a, barrier, stop, summary):
             q_dep.tryGetAll()
             
             rseq, dseq = [], []
+            rfirst = rlast = dfirst = dlast = rhost0 = None             # timestamps of written frames
             with open(d / "rgb.h265", "wb") as frgb, \
                     open(d / "depth.u16.zst", "wb") as raw_dep, \
                     open(d / "rgb.csv", "w", newline="") as crgb, \
@@ -222,9 +229,18 @@ def run_camera(key, outdir, a, barrier, stop, summary):
                             started = True
                         b = f.getData()
                         frgb.write(b)
+                        t_host, t_dev = ts(f)
                         wr.writerow([
-                            len(rseq), f.getSequenceNum(), *ts(f), len(b), str(f.getFrameType())]
-                        )
+                            len(rseq), 
+                            f.getSequenceNum(),
+                            t_host,
+                            t_dev, 
+                            len(b),
+                            str(f.getFrameType())
+                        ])
+                        rfirst = t_dev if rfirst is None else rfirst
+                        rhost0 = t_host if rhost0 is None else rhost0
+                        rlast = t_dev
                         rseq.append(f.getSequenceNum())
                         got = True
                     for f in q_dep.tryGetAll():
@@ -237,10 +253,20 @@ def run_camera(key, outdir, a, barrier, stop, summary):
                         got = True
                     if not got:
                         time.sleep(0.002)
+                # why the loop ended; only 'duration' is a normal end
+                s["stop_reason"] = ("stopped" if stop.is_set() 
+                                    else "pipeline_stopped" if not p.isRunning() else "duration")
                 fdep.flush(zstd.FLUSH_FRAME)
         
+        rspan = (rlast - rfirst) if rfirst is not None else 0.0
+        dspan = (dlast - dfirst) if dfirst is not None else 0.0
         s.update(rgb_frames=len(rseq), depth_frames=len(dseq),
-                 rgb_gaps=gaps(rseq), depth_gaps=gaps(dseq))
+                 rgb_gaps=gaps(rseq), depth_gaps=gaps(dseq),
+                 rgb_span=round(rspan, 3), depth_span=round(dspan, 3),
+                 rgb_fps=round((len(rseq) - 1) / rspan, 2) if rspan > 0 else 0.0,
+                 depth_fps=round((len(dseq) - 1) / dspan, 2) if dspan > 0 else 0.0,
+                 rgb_first_ts_host=rhost0)
+
 
     except threading.BrokenBarrierError:
         s["error"] = "aborted: other camera failed during startup"
