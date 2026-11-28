@@ -14,6 +14,8 @@ _LAYER = re.compile(r"\blayers?\s+['\"]?(?P<name>[\w./-]+)")
 _REDUCED = re.compile(r"reduc\w*.{0,40}optimization level|optimization level.{0,40}reduc\w*", re.IGNORECASE)
 _SNR = re.compile(r"(?P<layer>output_layer\d+)\D{0,40}?(?P<snr>-?\d+\.\d+)")
 _SCRATCH = re.compile(r"The algorithm (?P<alg>.+?) will use up to (?P<gb>\d+(?:\.\d+)?) GB of storage space")
+_CTX_IDX = re.compile(r"\b[Cc]ontext[ _#]?(\d+)\b")
+_ITER = re.compile(r"(\d+)\s+iterations?\b")
 
 
 
@@ -29,6 +31,37 @@ LEVEL_RULES: dict[int, dict[str, tuple[str, ...]]] = {
 
 def _unique(seq) -> list:
     return list(dict.fromkeys(seq))
+
+def parse_compile_log(text: str) -> dict:
+    """
+    Best effort until checked against a real compile log; raw lines are kept so nothing is lost.
+    contexts = highest context index seen + 1 (test 4: 2 contexts after the single-context flow failed).
+    """
+    single, idx, util, bw, ctx_lines = [], set(), [], [], []
+    iters = None
+    for line in text.splitlines():
+        s = line.strip()
+        low = s.lower()
+        if "single context" in low and ("error" in low or "fail" in low):
+            single.append(s)
+        if "context" in low:
+            ctx_lines.append(s)
+            idx.update(int(i) for i in _CTX_IDX.findall(s))
+        if "%" in s and any(k in low for k in ("control", "compute", "memory")):
+            util.append(s)
+        if "mbps" in low or "bandwidth" in low:
+            bw.append(s)
+        if "partition" in low and (m := _ITER.search(s)):
+            iters = int(m.group(1))
+    return {
+        "contexts": max(idx) + 1 if idx else None,
+        "single_context_failed": bool(single),
+        "single_context_lines": single[:20],
+        "partition_iterations": iters,
+        "utilization_lines": util[:100],
+        "bandwidth_lines": bw[:50],
+        "context_lines": ctx_lines[:200],
+    }
 
 def parse_optimize_log(text:str) -> dict:
     started, skipped, four_bit, reduced, snr_lines = [], [], [], [], []
