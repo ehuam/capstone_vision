@@ -108,10 +108,13 @@ class Ledger:
             finished_at: Optional[str],
             failed_stage: Optional[str] = None,
             error: Optional[str] = None,
+            before: Optional[Callable[[], None]] = None
     ) -> bool:
         """
         record the outcome of an attempt that ran elsewhere (a bundle).
         false if the contract was reset or reclaimed since it was bundled.
+        before: runs under the lock, only if this attempt still owns the contract (e.g. install files).
+                If it raises, nothing is written and the contract stays running.
         """
         if status not in (Status.DONE, Status.FAILED):
             raise ValueError(f"adopt needs done or failed, got {status.value}")
@@ -119,8 +122,10 @@ class Ledger:
             r = records.get(key)
             if r is None or not self._owns(r, attempt):
                 return False
+            if before is not None:
+                before()
             r.status, r.host = status, host
-            r.started_at, r.finished_at = r.started_at, finished_at
+            r.started_at, r.finished_at = started_at, finished_at
             r.failed_stage, r.error = failed_stage, error
             return True
         
@@ -150,17 +155,19 @@ class Ledger:
             return True
     
     
-def release(self, key: str, attempt: int) -> bool:
-        """
-        A bundled attempt that never ran (the target host could not run it): back to pending.
-        The attempt number stays used; the next bundle or claim gets attempt + 1.
-        """
-        with self._locked() as records:
-            r = records.get(key)
-            if r is None or not self._owns(r, attempt):
-                return False
-            r.status, r.host, r.started_at = Status.PENDING, None, None
-            return True    
+    def release(self, key: str, attempt: int, before: Optional[Callable[[], None]] = None) -> bool:
+            """
+            A bundled attempt that never ran (the target host could not run it): back to pending.
+            The attempt number stays used; the next bundle or claim gets attempt + 1.
+            """
+            with self._locked() as records:
+                r = records.get(key)
+                if r is None or not self._owns(r, attempt):
+                    return False
+                if before is not None:
+                    before()
+                r.status, r.host, r.started_at = Status.PENDING, None, None
+                return True    
     
     def reset(self, statuses: Iterable[Status]) -> int:
         """
