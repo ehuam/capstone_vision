@@ -13,7 +13,7 @@ _FOURBIT = re.compile(r"Assigning 4bit", re.IGNORECASE)
 _LAYER = re.compile(r"\blayers?\s+['\"]?(?P<name>[\w./-]+)")
 _REDUCED = re.compile(r"reduc\w*.{0,40}optimization level|optimization level.{0,40}reduc\w*", re.IGNORECASE)
 _SNR = re.compile(r"(?P<layer>output_layer\d+)\D{0,40}?(?P<snr>-?\d+\.\d+)")
-+_SCRATCH = re.compile(r"The algorithm (?P<alg>.+?) will use up to (?P<gb>\d+(?:\.\d+)?) GB of storage space")
+_SCRATCH = re.compile(r"The algorithm (?P<alg>.+?) will use up to (?P<gb>\d+(?:\.\d+)?) GB of storage space")
 
 
 
