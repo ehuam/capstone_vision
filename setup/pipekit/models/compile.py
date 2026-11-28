@@ -1,0 +1,128 @@
+""""
+Compile Family:
+contract params, stage-to-stage data, telemetry, and the record (compile.json).
+compile.json is written last and atomically by RecordCompile;
+a dir without it is incomplete.
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field, fields
+from pathlib import Path
+from typing import Any, Optional
+
+from .files import FileFact
+from .stage import Telemetry
+
+COMPILE_RECORD_SCHEMA = 1
+
+
+@dataclass(frozen=True)
+class CompileParams:
+    model_name: str
+    optimize_key: str                   # optimized/<model>/<optimize_key>/
+    dfc_version: str                    # expected; resolve fails if the runtime differs
+    hw_arch: str = "hailo8"
+    compiler_extra: tuple[str, ...] = tuple()   # extra 'hailo compiler' args; empty = default settings (sweep rule)
+    
+    
+    @classmethod
+    def from_params(cls, raw: dict[str, Any]) -> CompileParams:
+        unknown = set(raw) - {f.name for f in fields(cls)}
+        if unknown:
+            raise ValueError(f"unknown compile params: {sorted(unknown)}")
+        p = cls(
+            model_name=str(raw["model_name"]),
+            optimize_key=str(raw["optimize_key"]),
+            dfc_version=str(raw["dfc_version"]),
+            hw_arch=str(raw.get("hw_arch", "hailo8")),
+            compiler_extra=tuple(str(s) for s in raw.get("compiler_extra", ())),
+        )
+        if p.hw_arch != "hailo8":
+            raise ValueError(f"unsupported hw_arch {p.hw_arch}")
+        return p
+    
+@dataclass(frozen=True)
+class CompileRun:
+    inputs: CompileInputs
+    hef: FileFact
+    compiled_har: Optional[FileFact]
+    log: Path                           # compile.log (CLI stdout + stderr)
+    command: tuple[str, ...]
+    rc: int
+    seconds: float
+    cpu: dict                           # user_s, sys_s, peak_rss_gb_children
+    scratch_left_bytes: int
+    
+
+@dataclass(frozen=True)
+class ParsedCompile:
+    run: CompileRun
+    facts: dict                         # parse_compile log output
+    
+    
+@dataclass(frozen=True)
+class CompileRecord:
+    schema: int
+    record_key: str
+    contract_key: str
+    model_name: str
+    optimize_key: str
+    opt_level: int
+    ratio_requested: float
+    ratio_achieved: Optional[float]
+    synthetic: bool
+    hw_arch: str
+    compiler_command: list
+    contexts: Optional[int]
+    single_context_failed: bool
+    facts: dict                         # parsed + raw lines (utilization, bandwith, partiioner)
+    tail: dict                          # {path (ARTIFACT_ROOT-relative), sha256}: the host side of this HEF
+    inputs: dict                        # what record_key was computed from
+    timings_s: dict
+    resources: dict
+    tools: dict
+    files: dict
+    created_on: dict
+    
+    def to_dict(self) -> dict:
+        return asdict(self)
+    
+    
+@dataclass
+class CmpResolveTelemetry(Telemetry):
+    dfc_version: str = ""
+    har_sha256: str = ""
+    synthetic: Optional[bool] = None
+    work_free_gb: float = 0.0
+    seconds: float = 0.0
+    
+
+@dataclass
+class CmpRunTelemetry(Telemetry):
+    rc: Optional[int] = None
+    seconds: float = 0.0
+    timeout_s: Optional[float] = None
+    user_s: float = 0.0
+    sys_s: float = 0.0
+    peak_rss_gb_children: Optional[float] = None
+    hef_bytes: int = 0
+    scratch_left_bytes: int = 0
+    
+    
+@dataclass
+class CmpParseTelemetry(Telemetry):
+    contexts: Optional[int] = None
+    single_context_failed: Optional[int] = None
+    partition_iterations: Optional[int] = None
+    utilization_lines: int = 0 
+    
+    
+@dataclass
+class CmpRecordTelemetry(Telemetry):
+    record_key: str = ""
+    record_path: str = ""
+    
+    
+    
+    
+    
