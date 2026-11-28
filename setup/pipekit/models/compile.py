@@ -41,6 +41,15 @@ class CompileParams:
             raise ValueError(f"unsupported hw_arch {p.hw_arch}")
         return p
     
+    
+    def to_params(self) -> dict[str, Any]:
+        """
+        canonical params (tuples as list): this dict is hashed into the contract key
+        """
+        d = asdict(self)
+        d["compiler_extra"] = list(d["compiler_extra"])
+        return d
+    
 @dataclass(frozen=True)
 class CompileInputs:
     params: CompileParams
