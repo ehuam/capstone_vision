@@ -1,0 +1,7 @@
+runtime:
+  kind: apptainer
+  image: /data/containers/dfc-3.34.0_a54ba86b7758.sif
+  image_sha256: a54ba86b775832498be6187de80affb0571787661ccbec77691b1606f6fce443
+  flags: ["--bind /data"]
+  python: /opt/dfc/bin/python
+  dfc_bin: /opt/dfc/bin
