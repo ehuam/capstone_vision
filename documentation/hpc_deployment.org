@@ -7,7 +7,8 @@
 
 Related: [[file:claude/hpc_cluster.org]] (cluster capabilities, 2026-11-25),
 [[file:claude/session_log_2026-11-28.org]] (optimize, compile, bundle/ingest),
-[[file:claude/dfc_phase0_tests_2-5.org]] (CPU cost per level), [[file:hpc_runbook.org]] (commands).
+[[file:claude/dfc_phase0_tests_2-5.org]] (CPU cost per level), [[file:hpc_runbook.org]] (commands),
+[[file:tf32_emulation_finding_2026-11-28.org]] (TF32 and the normalization gate).
 Conventions: "(confirm)" marks something not yet verified; "(estimate)" a number not measured.
 Times are the VM 102 clock.
 
@@ -32,6 +33,10 @@ Times are the VM 102 clock.
 - State at writing: the first level-2 optimize ran end to end on an A100 (job 138271, image =fd22ba98ba76=):
   all gates passed, 319 s for =optimize()= against 1,504 s on VM 102's CPU, ingested into the main
   ledger with its =bundle_id=.
+- Update: the first yolov8s L3 job (138366) failed the normalization gate because TensorFlow runs
+  float32 in *TF32* on the A100. The worker now emulates in true float32 and two new gate checks
+  catch the problem (problems 11-13). yolov8s L2 (job 138393) passed with the fix; the yolov8s L3
+  rerun is pending.
 
 * 2. Why the HPC, and why this way
 ** Why a GPU host at all
@@ -118,6 +123,10 @@ Executor claims it as attempt N, runs optimize (or compile), and exports =result
 | =setup/container/build.sh= (new) | build, name by hash, check against =~/envs/hailo-dfc=, write =current.json=; =--push= copies and verifies on the HPC | the image steps were done by hand three times on 2026-11-28 |
 | =setup/container/current.json= (new) | file name + sha256 of the current image, committed | one place for the image; targets resolve =image: current= from it at bundle time, and =bundle.json= stores the resolved name and hash |
 | =config/optimize_synthetic.yaml= | grid entry yolov8n L2 r0 | first GPU job |
+| =config/optimize_synthetic.yaml= | grid entries yolov8s L2 and L3 r0 | AdaRound per-layer time for wider models; L2 as a quick check of the TF32 fix |
+| =hailo/optimize_worker.py= | TF32 off before emulation, =emulation.tf32= recorded; outputs copied; output count / shape check | the A100 default (TF32) put 1e-3 errors into the gate's comparison (problem 11) |
+| =workflows/optimize/stages.py= | normalization gate fails on all-zero differences; new =emulation= gate (=tf32= must be =False=) | the yolov8n GPU gates had compared identical arrays (problem 12) |
+| =core/task.py= | failed attempts export every file, including =optimized.har= | a failed 57-minute job could not be inspected (problem 13) |
 Unchanged and already working in the container: =CUDA_VISIBLE_DEVICES= from Slurm passes into
 Apptainer and =dfc_env()= keeps it; =nvidia-smi= under =--nv= feeds the GPU probe and claim filter;
 the GPU contracts' =gpu_compute_caps: ["8.0", "9.0"]= match A100 and H100.
@@ -157,12 +166,18 @@ Copy time to the cluster: about 11.5 to 12 MB/s through the gateway (3.6 GB in 5
 | 8 | job 138265 | =No DNN in stream executor= at the first =Conv2D=; =Loaded runtime CuDNN library: 9.2.1 but source was compiled with: 9.3.0= | the CUDA 12.5.1 base ships cuDNN 9.2.1 | upgrade to cuDNN =9.3.0.75-1= from NVIDIA's apt repository, held |
 | 9 | build | =Version '9.3.0.75-1' for 'libcudnn9' was not found= | the =libcudnn9*= pattern matched virtual package names | pick only installed packages |
 | 10 | build | =libcudnn9-dev-cuda-12 : Depends: libcudnn9-cuda-12 (= 9.3.0.75-1)= | the base image holds the runtime package, shown as =hi=, and the filter required =ii= | match "installed" on the second status letter (=^.i=); =%test= requires at least 2 packages at 9.3.0 |
+| 11 | job 138366 | yolov8s L3 failed =optimize_gate=: =normalization=, max =native_vs_fp_rel= 4.0e-3 > 1e-4, all 9 outputs raised | TensorFlow on Ampere runs float32 conv/matmul in TF32 (relative error ~1e-3) by default | worker disables TF32 for emulation only; QFT / AdaRound keep it |
+| 12 | records =10c6bca2269be8c7=, =7816a1a4a2243a2c= | yolov8n L2 / L3 on the A100 showed =native_vs_fp_rel= exactly 0 on every output | native and FP outputs bit-identical on the GPU (root cause not isolated); the gate compared nothing | outputs copied in the worker; gate fails when every difference is 0 |
+| 13 | job 138366 | the failed attempt's =optimized.har= missing from =results/= | the export left out files assumed to be in a record, but a failed attempt has none | export everything when the attempt produced no records |
 Lessons:
 - Each GPU test passed one layer and failed at the next. TF lists the GPU, then =Log= needs JIT,
   then convolution needs cuDNN. The smoke test now exercises a convolution, which is what DFC's
   statistics collection and fine-tuning mostly run.
 - Every failed job still exported a complete result (traceback, logs, telemetry), and =ingest= recorded
   it as a failed attempt. The failure path works end to end.
+- A gate that can pass with nothing compared is not a gate. GPU defaults (TF32) change numerics, so
+  the measurement step pins its precision, records it, and is gated on it. Full investigation:
+  [[file:tf32_emulation_finding_2026-11-28.org]].
 
 * 7. Verification ladder
 | Step | Where | Result |
@@ -179,7 +194,11 @@ Lessons:
 | =Log= on GPU with devel image | gpu1 (138263) | passed: =[0. 0.6931472]= |
 | third L2 job | gpu1 (138265) | failed: cuDNN 9.2.1 (fix 8) |
 | convolution on GPU with cuDNN 9.3.0 | gpu1 (138270) | passed: =conv on GPU: (1, 64, 64, 8)= |
-| fourth L2 job (bundle =hpc-20261128T115146Z-ad6486=) | gpu1 (138271) | *passed*: =done=, attempt 4, all gates true, =tf_gpus= =/physical_device:GPU:0=, QFT started; ingested =done: 1=; record =optimized/yolov8n_pose_640/10c6bca2269be8c7= |
+| fourth L2 job (bundle =hpc-20261128T115146Z-ad6486=) | gpu1 (138271) | *passed*: =done=, attempt 4, all gates true, =tf_gpus= =/physical_device:GPU:0=, QFT started; ingested =done: 1=; record =optimized/yolov8n_pose_640/10c6bca2269be8c7= (normalization later found vacuous: problem 12) |
+| yolov8n L3 (bundle =hpc-20261128T121723Z-b363a2=) | gpu1 (138275) | passed (normalization vacuous: problem 12) |
+| yolov8s L3 (bundle =hpc-20261128T201620Z-e8da03=) | 138366 | failed =normalization= gate after 56 min 45 s (problem 11); AdaRound timing kept from the log |
+| yolov8s L2 with the TF32 fix (bundle =hpc-20261128T232016Z-41bfd8=) | 138393 | *passed*: =tf32: false=, =native_vs_fp_rel= 1.0-5.6e-6 on all 9 outputs; record =optimized/yolov8s_pose_640/0b2013e1ebb4b54d= |
+| yolov8s L3 rerun (bundle =hpc-20261128T234348Z-e8da03=, attempt 2) | (pending) | (pending) |
 
 ** First GPU result: yolov8n L2 r0 (synthetic calibration)
 | Step | VM 102 CPU (Phase 0 test 3) | A100 (job 138271) |
@@ -236,14 +255,37 @@ Conv layers per model (AdaRound workload), from each split HAR:
 | yolov8m_pose_640 | 92 |
 | rtmw_l_384x288 | 96 |
 yolov8s has yolov8n's layer count with wider layers, so its level-3 time gives the per-layer scaling
-for the larger models. Next measurement: one yolov8s L3 job.
+for the larger models.
+
+** yolov8s results (synthetic calibration)
+| Run | Job | Result | optimize() | Peak RSS |
+|-----+-----+--------+------------+----------|
+| L2 r0 (TF32 fix) | 138393 | passed; record =0b2013e1ebb4b54d= | 390.7 s (QFT); emulate 30.7 s; total 441.0 s | 13.66 GB |
+| L3 r0, attempt 1 | 138366 | failed normalization gate (TF32) | AdaRound 53 min 03 s; job 56 min 45 s | - |
+| L3 r0, attempt 2 | (pending) | | | |
+
+AdaRound time per layer:
+| Model | Conv layers | AdaRound | s per layer |
+|-------+-------------+----------+-------------|
+| yolov8n | 72 | 31:58 | 26.6 |
+| yolov8s | 72 | 53:03 | 44.2 |
+| yolov8m | 92 | about 1.7 h (estimate) | about 65-70 (estimate) |
+- yolov8s is 1.66x slower per layer for roughly 3.3x the compute (estimate): time grows much more
+  slowly than model size, because yolov8n leaves the A100 underused.
+- yolov8m levels 3 and 4: about 2-2.5 h per job (estimate), inside the 12 h target time.
+- L2 on yolov8s takes about 7.5 min, so L2 jobs fit the =normal= QoS (1 h).
+- RTMPose / rtmw_l have smaller inputs (256x192, 384x288): measure them, do not extrapolate.
 
 * 8. Open items
 - [X] Convolution test with the cuDNN 9.3.0 image (5.8 GB, =fd22ba98ba76=): passed.
 - [X] First successful L2 job (138271): optimize 319 s on the A100 vs 1,504 s on CPU; =scratch_left_bytes= 0.
 - [X] First L3 job: Adaround fingerprint confirmed for level 3 (job 138275, 2,052 s).
 - [ ] First L4 job: confirm the Adaround fingerprint for level 4 (still "confirm" in =LEVEL_RULES=).
-- [ ] One yolov8s L3 job: per-layer AdaRound time for the wider models; sets =--time= for levels 3 and 4.
+- [X] One yolov8s L3 job: AdaRound 53 min, 44.2 s per layer (job 138366; failed the gate, timing kept).
+- [X] TF32 fix verified on yolov8s L2 (job 138393).
+- [ ] yolov8s L3 rerun with the TF32 fix (attempt 2): gates pass, second AdaRound timing.
+- [ ] Worker hash in the record key before the real sweep (worker changes do not change keys today).
+- [ ] Optional: isolate why native and FP were identical on the yolov8n GPU runs (problem 12).
 - [ ] Memory and disk sizing from real records (=peak_rss_gb=, =scratch_gb_announced=) for yolov8m and rtmw_l.
 - [ ] Delete superseded images (=a54ba86b7758=, =827a4f8d84da=) on both machines once a job has passed.
 - [ ] Optional: =.gitattributes= =export-ignore= for the PDF / JPG / guide in =setup/pipekit/= (bundle size).
@@ -262,3 +304,7 @@ for the larger models. Next measurement: one yolov8s L3 job.
 | 2026-11-28 | First GPU optimize: yolov8n L2 r0 on gpu1, 319 s (CPU: 1,504 s), all gates, ingested |
 | 2026-11-28 | yolov8n L2 compiled on VM 102: 2 contexts, same mapping as L0 / L1 |
 | 2026-11-28 | First L3: yolov8n L3 r0 on gpu1, Adaround 32 min, optimize 2,052 s, all gates, ingested |
+| 2026-11-28 | yolov8s L3 (138366): AdaRound 53 min (44.2 s/layer); failed normalization gate, 4.0e-3 |
+| 2026-11-28 | Diagnosis from records: TF32 on the A100; yolov8n GPU gates had compared identical outputs |
+| 2026-11-28 | Worker emulates without TF32 and copies outputs; =emulation= and all-zero gate checks; failed attempts keep all files |
+| 2026-11-28 | yolov8s L2 (138393) with the fix: 1.0-5.6e-6, =tf32: false=, all gates, ingested; L3 rerun submitted |

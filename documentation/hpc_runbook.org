@@ -162,17 +162,24 @@ B=$(ls -d /data/bundles/hpc-* 2>/dev/null | tail -1); ID=$(basename "${B:-none}"
 #+begin_src sh
 cd ~/scripts/capstone_vision/setup && source pipekit/envs/vars_synth.sh
 git status --short                                   # must be clean: the bundle ships git HEAD
-python -m pipekit optimize-plan --ledger $L --config pipekit/config/<sweep>.yaml
+python -m pipekit optimize-plan --ledger $L --config pipekit/config/<sweep>.yaml   # no --env here
 python -m pipekit run --ledger $L --work-root $W --env $E      # optional: VM 102 runs what it can (L0, L1)
 python -m pipekit bundle --ledger $L --target pipekit/targets/hpc.yaml --env $E \
   [--label <label> ...] [--qos normal --time 00:50:00] [--max-parallel N] [--limit N]
 source pipekit/envs/vars_synth.sh; echo $ID; du -sh $B
 grep -E "qos|time=|array|IMAGE=" $B/launch.sbatch
+for t in $B/tasks/*/task.json; do jq -c '{label: .label, attempt: .attempt}' "$t"; done
 #+end_src
+Notes:
+- =bundle= takes *pending* contracts only (all of them unless =--label= is given). A failed
+  contract must be reset first (section 3.7).
+- Paste multi-line commands whole. If a =\= continuation breaks, the first line runs on its own:
+  =bundle= without =--label= bundles everything pending.
+- In jq, =label= is a keyword: write ={label: .label}=, not ={label}=.
 Choosing the QoS:
 | QoS | Max wall | Jobs at once | Use for |
 |-----+----------+--------------+---------|
-| =normal= | 1 h | 128 | short jobs (e.g. yolov8n L2); pass =--qos normal --time 00:50:00= |
+| =normal= | 1 h | 128 | short jobs: L2 on yolov8n (6 min) and yolov8s (7.5 min); pass =--qos normal --time 00:50:00= |
 | =long= (target default, 12 h) | 7 days | 20 | yolov8m, rtmw_l, levels 3 and 4, anything that may pass 1 h |
 One bundle = one array job = one QoS. Split short and long contracts into separate bundles with =--label=.
 
@@ -214,8 +221,22 @@ python -m pipekit status --ledger $L
 R=$(jq -r '.outputs[0]' $B/results/*/task_result.json)
 jq '{opt_level, gates, tf_gpus, opt_s: .timings_s.optimize, resources, started: .algorithms.started,
      bundle_id: .created_on.bundle_id}' /data/$R/optimize.json
+jq -c '{tf32: .emulation, rel: [.outputs[].native_vs_fp_rel], t: .timings_s, rss: .peak_rss_gb}' \
+  /data/$R/result.json
 #+end_src
-A GPU record must have =gates.gpu= true and a non-empty =tf_gpus=.
+A GPU record must have =gates.gpu= true and a non-empty =tf_gpus=. Every record from the fixed
+worker must have =emulation.tf32= =false= and =native_vs_fp_rel= around 1e-6 on every output,
+never exactly 0 (see [[file:tf32_emulation_finding_2026-11-28.org]]).
+
+** 3.6a Inspect a failed task
+A failed attempt exports every file, including =optimized.har= and =probe_outputs.npz=:
+#+begin_src sh
+jq -c '{label: .label, status, failed_stage, error}' $B/results/*/task_result.json
+jq -c '.outputs[] | {output, shape, native_vs_fp_rel, fp_q: .fp_vs_quant_snr_db}' $B/results/*/work/dfc/result.json
+grep "is done" $B/results/*/work/dfc/hailo_sdk.client.log          # each algorithm's completion time
+ls -lh $B/results/*/work/dfc/
+#+end_src
+Bundles made before the 2026-11-28 TF32 commit leave the HAR out of failed results.
 
 ** 3.7 Retry failed contracts
 #+begin_src sh
@@ -223,6 +244,11 @@ python -m pipekit ingest --ledger $L --bundle $B --env $E --work-root $W     # r
 python -m pipekit reset  --ledger $L --status failed                         # -> pending (resets ALL failed)
 python -m pipekit bundle --ledger $L --target pipekit/targets/hpc.yaml --env $E --label <label> ...
 #+end_src
+=reset= has no key or label filter: list the failed contracts first and reset only when all of
+them should run again. The retried contract keeps its key and gets the next attempt number.
+Never use =--status running= to retry: it frees contracts that a submitted bundle still owns.
+To test a fix cheaply before an expensive rerun, bundle a short level of the same model first
+(e.g. L2, minutes) and bundle the long one only after it passes.
 A bundle cannot be edited and resubmitted: its scripts are covered by =SHA256SUMS=. Fix the code,
 commit, and make a new bundle.
 
@@ -256,3 +282,10 @@ Keep it on VM 102 until the records are checked.
 | =ingest= says =already_recorded= unexpectedly | the contract was reset or re-bundled after this bundle | expected: the result is stale and nothing is installed |
 | task log ends without a JSON line | job killed (time, memory) | =sacct -j $J=; rebundle with more =--time= or =long= QoS |
 | =srun --overlap= refused | site policy | wait for the job to end and read =results/<key>/work/= |
+| gate =normalization= fails on a GPU job with =native_vs_fp_rel= ~1e-3 on every output | TF32 in emulation: bundle from a commit before the 2026-11-28 fix | make a new bundle from the current commit |
+| gate =normalization=: "native and fp identical: comparison invalid" | native and FP outputs bit-identical | report it: see the finding doc, section 3.5; do not raise the tolerance |
+| gate =emulation= fails, =tf32=None= | worker without the TF32 fix (old bundle) | make a new bundle |
+| gate =emulation= fails, =tf32=True= | TF32 setting did not take effect | check the worker's =enable_tensor_float_32_execution(False)= call |
+| =optimize-plan: unrecognized arguments: --env= | =optimize-plan= reads only the ledger and the config | drop =--env= |
+| =jq: syntax error ... {label, attempt}= | =label= is a jq keyword | ={label: .label, attempt: .attempt}= |
+| =bundle= without =--label= picked one contract unexpectedly | a broken =\= continuation ran the first line alone | paste the whole command again; check =tasks/*/task.json= |
