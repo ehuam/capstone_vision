@@ -77,12 +77,23 @@ def _run(job: dict, result: dict) -> None:
     def infer(kind, x):
         with runner.infer_context(kind) as ctx:
             out = runner.infer(ctx,x)
-        return out if isinstance(out, list) else [out]
+        out = out if isinstance(out, list) else [out]
+        return [np.array(o, dtype=np.float32, copy=True) for o in out]  # own the memory: no buffer shared between calls    
+    
+    # Emulation is the measurement, so it runs in true float32. Ampere GPUs default to TF32 for
+    # conv/matmul (~1e-3 relative error); optimize() above keeps TF32 for speed.
+    tf.config.experimental.enable_tensor_float_32_execution(False)
+    result["emulation"] = {"tf32": bool(tf.config.experimental.tensor_float_32_execution_enabled())}
     
     native = infer(InferenceContext.SDK_NATIVE, (probe - mean) / std)
     fp = infer(InferenceContext.SDK_FP_OPTIMIZED, probe)
     quant = infer(InferenceContext.SDK_QUANTIZED, probe)
     t["emulate"] = round(time.monotonic() - t0, 2)
+    if not len(native) == len(fp) == len(quant):
+        raise ValueError(f"output counts: native {len(native)}, fp {len(fp)}, quant {len(quant)}")
+    for i, (nv, fv, qv) in enumerate(zip(native, fp, quant)):
+        if not nv.shape == fv.shape == qv.shape:
+            raise ValueError(f"output {i} shapes: native {nv.shape}, fp {fv.shape}, quant {qv.shape}")
     
     rows = []
     
