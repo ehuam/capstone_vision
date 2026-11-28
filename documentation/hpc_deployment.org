@@ -1,0 +1,199 @@
+#+TITLE: Deploying the DFC sweep to the Hofstra HPC: design, changes and fixes
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-11-28 Sat>
+#+FILETAGS: :hpc:slurm:apptainer:dfc:pipekit:
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+Related: [[file:claude/hpc_cluster.org]] (cluster capabilities, 2026-11-25),
+[[file:claude/session_log_2026-11-28.org]] (optimize, compile, bundle/ingest),
+[[file:claude/dfc_phase0_tests_2-5.org]] (CPU cost per level), [[file:hpc_runbook.org]] (commands).
+Conventions: "(confirm)" marks something not yet verified; "(estimate)" a number not measured.
+Times are the VM 102 clock.
+
+* 1. Summary
+- Levels 2 to 4 of the DFC sweep need a GPU that TensorFlow 2.18 / CUDA 12.5 supports. VM 102's
+  RTX 5070 Ti (Blackwell) is not supported, so these optimizes run on the HPC's A100s.
+- Deployment has three parts:
+  1. *An Apptainer image* with the DFC runtime only (built once on VM 102, copied once).
+  2. *A bundle per sweep*: pipekit source at a git commit, the inputs, one private ledger per contract,
+     and generated launch scripts. Copied by hand.
+  3. *The ledger stays on VM 102.* Results are copied back by hand and ingested.
+- The same bundle format runs on VM 102 directly, on VM 102 in the container, and on the HPC under
+  Slurm. Only the target file differs.
+- Getting it running took one pipekit bug fix and four image fixes:
+  | # | Problem | Fix |
+  |---+---------+-----|
+  | 1 | =run_one.sh= had no execute bit | =chmod= restored; launchers call it through =bash= |
+  | 2 | Inconsistent package freeze | install the lock exactly, no re-resolve |
+  | 3 | DFC first-run check needs a writable venv | run the check at build time |
+  | 4 | TensorFlow JIT needs =ptxas= / =libdevice= | CUDA =-devel= base image |
+  | 5 | cuDNN 9.2.1 in the base image | pin cuDNN 9.3.0.75 |
+- State at writing: GPU smoke tests pass (TensorFlow sees the A100, =Log= runs on it). The image with
+  cuDNN 9.3.0 is built. The convolution test on the A100 and the first full level-2 job are pending.
+
+* 2. Why the HPC, and why this way
+** Why a GPU host at all
+| Fact | Source |
+|------+--------|
+| DFC 3.34 is pinned to TensorFlow 2.18 / CUDA 12.5; the RTX 5070 Ti fails at the first kernel (=CUDA_ERROR_INVALID_PTX=) | DFC bring-up, 2026-11-10 |
+| Levels 0 and 1 run on CPU in minutes (yolov8n: 33 s / 311 s) | Phase 0 tests 1, 2 |
+| Level 2 runs on CPU but slowly: yolov8n 1,504 s; larger models about 1.3 to 3.5 h each (estimate) | Phase 0 test 3 |
+| Levels 3 and 4 run AdaRound; treated as GPU-only | DFC docs, Phase 0 decisions |
+| YOLOv8s levels 3 and 4 at all three ratios are required by the proposal (primary grid of 15) | proposal check, 2026-11-25 |
+
+** Cluster constraints that shaped the design
+| Constraint | Consequence |
+|------------+-------------|
+| Host OS RHEL 8.10, Python 3.6, glibc 2.28 | DFC cannot run on the host: a container is required |
+| =--fakeroot= not available to our user | the image is built where we have root (VM 102) |
+| Compute nodes have no outbound network | no pip or downloads in jobs: everything travels with the bundle or the image |
+| =$HOME= is Ceph (shared); =/tmp= is node-local (about 484 GB) | inputs and DFC scratch on =/tmp=; only finished results written to =$HOME= |
+| Default QoS =normal= caps jobs at 1 h; =long= allows 7 days but at most 20 jobs | a bundle chooses its QoS and time; default =long=, override per bundle |
+| No shared ledger possible across Ceph and many nodes (=fcntl= locks) | each array task gets its own private ledger; the main ledger stays on VM 102 |
+| Access goes through a gateway with password + OTP | copying is done by hand with one SSH session reused for hours |
+
+** Why bundles, not a checkout on the cluster
+- *Reproducibility.* A bundle ships =git archive HEAD= and refuses uncommitted changes, so every
+  result names the exact commit that produced it. A checkout on the cluster could drift.
+- *Integrity.* Every file is listed in =SHA256SUMS=; =launch.sh= checks it (and the image hash) before
+  submitting. Results come back with their own =SHA256SUMS=, checked by =ingest=.
+- *Host-independent records.* Contract keys exclude host paths and requirements, and record keys hash
+  inputs only. A contract run on the HPC gives the same record key as on VM 102: confirmed by the
+  local and local-container round trips (=43d724be15b9cc35= each time).
+- *One format for every target.* The HPC, AWS (if it is ever needed) and VM 102 differ only in the
+  target file (=targets/*.yaml=): declared hardware, runtime (venv or Apptainer image) and launcher
+  (local loop or Slurm array).
+- *Existing tools for the parts they already do*: Slurm job arrays, Apptainer, =rsync=, =sha256sum=,
+  =git archive=. pipekit only writes manifests, input lists and ledger bookkeeping.
+
+** Why the image holds the DFC runtime only
+- pipekit changes often; the DFC environment almost never. Code travels in each bundle (kilobytes),
+  so a code fix never needs a 6 GB image rebuild and copy.
+- The image is an exact copy of VM 102's DFC venv: =requirements.lock= is its freeze (202 packages),
+  installed without re-resolving. Results from VM 102 (levels 0 and 1) and from the HPC (levels 2 to 4)
+  therefore come from the same DFC, TensorFlow and numpy versions.
+
+* 3. Architecture
+#+begin_src dot :file figures/hpc_deployment.svg :exports results
+digraph hpc {
+  rankdir=LR; node [shape=box, fontname="Helvetica", fontsize=10]; edge [fontname="Helvetica", fontsize=9];
+  subgraph cluster_vm { label="VM 102 (root, ledger, ARTIFACT_ROOT=/data)"; style=rounded;
+    def [label="dfc.def + requirements.lock\n+ DFC wheel"]; build [label="apptainer build", shape=ellipse];
+    sif [label="dfc-3.34.0_<sha>.sif"];
+    ledger [label="ledger\n(optimize_synth.json)"]; bundle [label="pipekit bundle\n--target hpc.yaml"];
+    bdir [label="bundles/<id>/\nSHA256SUMS, tasks/, data/,\nsrc/ (git HEAD), launch.sh, launch.sbatch"];
+    ingest [label="pipekit ingest", shape=ellipse]; recs [label="/data/optimized/...\n/data/work/..."];
+  }
+  subgraph cluster_hpc { label="HPC (login2 + GPU nodes)"; style=rounded;
+    hsif [label="~/containers/<sif>"]; hb [label="~/bundles/<id>/"];
+    sub [label="launch.sh: check sums + image\nsbatch launch.sbatch", shape=ellipse];
+    task [label="array task on gpuN:\ndeadline from squeue, /tmp scratch,\napptainer exec --nv ... run_one.sh", shape=ellipse];
+    res [label="~/bundles/<id>/results/<key>/\n(DONE last)"];
+  }
+  def -> build -> sif; sif -> hsif [label="rsync (once)"];
+  ledger -> bundle -> bdir; bdir -> hb [label="rsync"];
+  hb -> sub -> task -> res; hsif -> task;
+  res -> ingest [label="rsync back"]; ingest -> ledger; ingest -> recs;
+}
+#+end_src
+
+Per task, inside the container: inputs copied to =/tmp=, private ledger at attempt N-1, the
+Executor claims it as attempt N, runs optimize (or compile), and exports =results/<key>/= with
+=task_result.json=, the work dir (without files already in the record), the record dirs,
+=SHA256SUMS= and =DONE=, written last.
+
+* 4. Changes to pipekit for the HPC
+| File | Change | Why |
+|------+--------+-----|
+| =core/bundle.py= | =launch.kind: slurm= renders =launch.sh= (submit) and =launch.sbatch= (array job) | one array task per bundle task |
+| =core/bundle.py= | sbatch reads the job's time left with =squeue= and exports =PIPEKIT_DEADLINE= | =squeue= is not in the image; without a deadline the optimize timeout is off and a walltime kill loses the result |
+| =core/bundle.py= | image hash checked once in =launch.sh= on the login node, not in each task | hashing 6 GB on Ceph per task is wasteful |
+| =core/bundle.py= | =_wrap_lines()=: =WRAP="apptainer exec <flags> --bind $SCRATCH/dfc_etc:/opt/dfc/etc/hailo/dfc $IMAGE"= | pipekit runs under the image's python; DFC's global logs need a writable dir |
+| =core/bundle.py= | =run_one.sh= chmod 755 again; launchers call =bash ./run_one.sh= | job 138257 failed with exit 126 (no execute bit) |
+| =core/bundle_cli.py= | =--qos=, =--time=, =--max-parallel= overrides, recorded in =bundle.json= | one QoS per array job; short bundles can use =normal= |
+| =targets/hpc.yaml= (new) | A100 profile, image + sha256, =--nv=, account / partition / gres / QoS / time | selection and launch for the cluster |
+| =targets/local-apptainer.yaml= (new) | VM 102 running everything in the image (CPU) | tests the image end to end before the HPC |
+| =config/optimize_synthetic.yaml= | grid entry yolov8n L2 r0 | first GPU job |
+Unchanged and already working in the container: =CUDA_VISIBLE_DEVICES= from Slurm passes into
+Apptainer and =dfc_env()= keeps it; =nvidia-smi= under =--nv= feeds the GPU probe and claim filter;
+the GPU contracts' =gpu_compute_caps: ["8.0", "9.0"]= match A100 and H100.
+
+* 5. The image: =setup/container/dfc.def=
+** Final recipe
+| Part | Content |
+|------+---------|
+| Base | =nvidia/cuda:12.5.1-cudnn-devel-ubuntu22.04= |
+| System packages | =python3.10=, =-venv=, =-dev=; =graphviz=, =libgraphviz-dev=, =pkg-config=, =gcc=, =g++= (pygraphviz builds from source); =lsb-release=, =python3-tk=, =bsdextrautils= (DFC system check); =ca-certificates=, =curl= |
+| cuDNN | =libcudnn9-cuda-12= and =libcudnn9-dev-cuda-12= at =9.3.0.75-1=, held |
+| Python | uv 0.13.6; =uv venv --python /usr/bin/python3.10 /opt/dfc=; =uv pip install --no-deps -r requirements.lock=; DFC wheel =--no-deps= |
+| DFC first-run check | run during the build with =VIRTUAL_ENV=/opt/dfc= in =/tmp=; any =[Error]= fails the build; leaves =/opt/dfc/etc/hailo/check_system_requirements_was_called= |
+| Environment | =VIRTUAL_ENV=/opt/dfc=, =/opt/dfc/bin= first on =PATH=, =CUDA_DEVICE_ORDER=PCI_BUS_ID=, =XLA_FLAGS=--xla_gpu_cuda_data_dir=/usr/local/cuda= |
+| =%test= | marker present; =ptxas= and =libdevice= present; at least 2 cuDNN packages, all 9.3.0; =import tensorflow, numpy, hailo_sdk_client= |
+| Not in the image | pipekit (comes with each bundle), the DFC wheel file and lock (removed after install) |
+
+** Image builds
+| Build | Size | sha256 (first 12) | Result |
+|-------+------+-------------------+--------|
+| runtime base | 3.6 GB | =a54ba86b7758= | GPU listed by TF; =Log= on GPU failed: JIT needs =ptxas= / =libdevice= |
+| devel base | 5.8 GB | =827a4f8d84da= | =Log= ran on the A100; convolution failed: cuDNN 9.2.1 < 9.3.0 |
+| devel + cuDNN 9.3.0 | (record) | (record) | build OK, =%test= OK; GPU convolution test pending |
+Copy time to the cluster: about 11.5 to 12 MB/s through the gateway (3.6 GB in 5 min 17 s,
+5.8 GB in 8 min 9 s, bundle of 1.3 GB in about 1 min 50 s).
+
+* 6. Problems found and how they were fixed
+| # | Where | Symptom | Cause | Fix |
+|---+-------+---------+-------+-----|
+| 1 | build | =No solution found= resolving the lock: =nuscenes-devkit= wants =shapely<2.1=, lock has 2.1.2 | VM 102's venv is not self-consistent (also missing =parameterized=); =uv pip check= shows the same 2 issues there | install the lock as-is with =--no-deps=; =uv pip check= printed, not fatal. The image equals the venv package for package |
+| 2 | =%test= | =Read-only file system: /opt/dfc/etc/hailo/check_system_requirements_was_called= | DFC writes a first-run marker inside the venv; the finished image is read-only | run the check in =%post= while writable |
+| 3 | build | marker missing after =import hailo_sdk_client= in =%post= | the check runs only when =VIRTUAL_ENV= is set (read from =hailo_sdk_client/__init__.py=); =%post= lacks =%environment= | =export VIRTUAL_ENV=/opt/dfc PATH=...= before the import. Same mechanism as the 2026-11-24 =onnx-tools= incident |
+| 4 | build | check reported =Unsupported OS=, =python3-tk not found=, =column: command not found= | slim base image lacks =lsb_release=, =python3-tk=, =column= | add =lsb-release python3-tk bsdextrautils=; build fails on any =[Error]= |
+| 5 | run time | DFC writes =<venv>/etc/hailo/dfc/*.log= (client, acceleras, rotating core logs, about 11 MB on VM 102) | global logs inside the read-only image | bind a writable dir from task scratch over =/opt/dfc/etc/hailo/dfc= (not =--writable-tmpfs=, whose small size limit the rotating logs could fill) |
+| 6 | job 138257 | =./run_one.sh: Permission denied=, exit 126 | the Slurm version of =_render()= dropped =run_one.sh= from the =chmod=; =$HOME= is not =noexec= (=findmnt=) | =chmod 755= restored; launchers call =bash ./run_one.sh= |
+| 7 | job 138261 | =JIT compilation failed [Op:Log]=; =libdevice not found= | TF 2.18 compiles some GPU kernels at first use; the =-runtime= image has no =ptxas= / =libdevice= | =-devel= base image and =XLA_FLAGS=--xla_gpu_cuda_data_dir=/usr/local/cuda= |
+| 8 | job 138265 | =No DNN in stream executor= at the first =Conv2D=; =Loaded runtime CuDNN library: 9.2.1 but source was compiled with: 9.3.0= | the CUDA 12.5.1 base ships cuDNN 9.2.1 | upgrade to cuDNN =9.3.0.75-1= from NVIDIA's apt repository, held |
+| 9 | build | =Version '9.3.0.75-1' for 'libcudnn9' was not found= | the =libcudnn9*= pattern matched virtual package names | pick only installed packages |
+| 10 | build | =libcudnn9-dev-cuda-12 : Depends: libcudnn9-cuda-12 (= 9.3.0.75-1)= | the base image holds the runtime package, shown as =hi=, and the filter required =ii= | match "installed" on the second status letter (=^.i=); =%test= requires at least 2 packages at 9.3.0 |
+Lessons:
+- Each GPU test passed one layer and failed at the next. TF lists the GPU, then =Log= needs JIT,
+  then convolution needs cuDNN. The smoke test now exercises a convolution, which is what DFC's
+  statistics collection and fine-tuning mostly run.
+- Every failed job still exported a complete result (traceback, logs, telemetry), and =ingest= recorded
+  it as a failed attempt. The failure path works end to end.
+
+* 7. Verification ladder
+| Step | Where | Result |
+|------+-------+--------|
+| bundle -> =launch.sh= -> ingest, plain venv | VM 102 | passed (attempt 5, =bundle_id= in record and =attempt.json=) |
+| repeat ingest; stale result after reset; empty bundle | VM 102 | refused as designed |
+| same round trip inside the image | VM 102 (=local-apptainer=) | passed (=settings.dfc_bin= = =/opt/dfc/bin=; same record key) |
+| image: =hailo --version= without "First time", package diff, log bind | VM 102 | passed |
+| =nvidia-smi -L=, TF lists GPU, DFC starts, log bind | gpu1 (job 138255) | passed |
+| VM 102 refuses the GPU contract | VM 102 | passed (=usable gpus 0 < 1=, =mem 47.0 < 48 GB=) |
+| bundle copy and submit; image + bundle hashes on login2 | login2 | passed |
+| first L2 job | gpu1 (138257) | failed: exit 126 (fix 6) |
+| second L2 job | gpu1 (138261) | failed: JIT (fix 7) |
+| =Log= on GPU with devel image | gpu1 (138263) | passed: =[0. 0.6931472]= |
+| third L2 job | gpu1 (138265) | failed: cuDNN 9.2.1 (fix 8) |
+| convolution on GPU with cuDNN 9.3.0 | gpu | pending |
+| fourth L2 job: =done=, =tf_gpus= set, QFT started, time vs 1,504 s | gpu | pending |
+
+* 8. Open items
+- [ ] Convolution test with the cuDNN 9.3.0 image; record its size and sha256 in section 5.
+- [ ] First successful L2 job: optimize time on the A100 vs 1,504 s on CPU; =scratch_left_bytes= 0; the work
+      dir under =/tmp/pipekit-...=.
+- [ ] First L3 job: confirm the Adaround fingerprint in =LEVEL_RULES= (levels 3 and 4 are still "confirm").
+- [ ] Memory and disk sizing from real records (=peak_rss_gb=, =scratch_gb_announced=) for yolov8m and rtmw_l.
+- [ ] Delete superseded images (=a54ba86b7758=, =827a4f8d84da=) on both machines once a job has passed.
+- [ ] Optional: =.gitattributes= =export-ignore= for the PDF / JPG / guide in =setup/pipekit/= (bundle size).
+- [ ] Optional: ask HPC support whether SSH keys are accepted on login2 (the gateway OTP stays).
+- [ ] Image labels: update to =cuda 12.5.1-devel=, =cudnn 9.3.0.75=.
+
+* Activity Log
+| Date       | Entry |
+|------------+-------|
+| 2026-11-25 | Cluster capabilities checked; deployment design (image + bundle + ingest) |
+| 2026-11-28 | Bundle / task-run / ingest; local and local-container round trips passed |
+| 2026-11-28 | Image built (runtime base), GPU smoke test passed on gpu1 |
+| 2026-11-28 | Slurm launcher; jobs 138257 (exec bit), 138261 (JIT), 138265 (cuDNN) fixed one by one |
+| 2026-11-28 | Image rebuilt on the devel base with cuDNN 9.3.0; GPU convolution test pending |

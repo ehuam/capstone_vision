@@ -1,0 +1,230 @@
+#+TITLE: Runbook: getting work to the Hofstra HPC and results back
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-11-28 Sat>
+#+FILETAGS: :hpc:runbook:slurm:apptainer:pipekit:
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+Design and history: [[file:hpc_deployment.org]]. Cluster facts: [[file:claude/hpc_cluster.org]].
+Run everything below on VM 102 (=capstone-ws=) unless a step says otherwise, from
+=~/scripts/capstone_vision/setup= in the =onnx-tools= env. Copying is always done by hand.
+
+* 0. What goes where
+| What | VM 102 | HPC | How often |
+|------+--------+-----+-----------|
+| Container image | =/data/containers/dfc-3.34.0_<sha12>.sif= | =~/containers/= | once per DFC / CUDA change |
+| Bundle | =/data/bundles/<bundle_id>/= | =~/bundles/<bundle_id>/= | once per sweep / batch |
+| Results | =/data/bundles/<bundle_id>/results/= | =~/bundles/<bundle_id>/results/= | after the jobs finish |
+| Ledger | =/data/ledgers/*.json= | never | - |
+| pipekit code | git checkout | only inside each bundle (=src/=) | with each bundle |
+Nothing else is installed on the cluster: no venv, no checkout, no ledger.
+
+* 1. One-time setup: SSH through the gateway
+The cluster is reached in two hops:
+1. Gateway =adams20418.hofstra.edu=, port 5010: password + OTP.
+2. Login node =login2.star.hofstra.edu=, port 5010: password.
+One shared connection lets =ssh=, =rsync= and =scp= run for 8 hours without asking again.
+#+begin_src sh
+mkdir -p ~/.ssh && chmod 700 ~/.ssh
+cat >> ~/.ssh/config <<'EOF'
+
+Host hofstra-gw
+    HostName adams20418.hofstra.edu
+    Port 5010
+    User ehuama1
+    ControlMaster auto
+    ControlPath ~/.ssh/cm-%r@%h-%p
+    ControlPersist 8h
+
+Host hpc
+    HostName login2.star.hofstra.edu
+    Port 5010
+    User ehuama1
+    ProxyJump hofstra-gw
+    ControlMaster auto
+    ControlPath ~/.ssh/cm-%r@%h-%p
+    ControlPersist 8h
+EOF
+chmod 600 ~/.ssh/config
+#+end_src
+Each working session:
+#+begin_src sh
+ssh hpc hostname                     # gateway password, OTP, login2 password -> "login2"
+ssh -O exit hpc; ssh -O exit hofstra-gw   # optional: close the shared connection early
+#+end_src
+First time only:
+#+begin_src sh
+ssh hpc 'mkdir -p ~/containers ~/bundles'
+#+end_src
+Use =rsync -avP=: archive mode keeps the execute bits; =-P= resumes an interrupted copy and shows
+progress. Compression (=-z=) does not help: the image is SquashFS and the frames are binary.
+
+* 2. The image (once per DFC / CUDA change)
+** 2.1 Build on VM 102
+#+begin_src sh
+cd ~/scripts/capstone_vision/setup/container       # dfc.def, requirements.lock, wheel symlink
+# only if the DFC venv changed:
+#   uv pip freeze --python ~/envs/hailo-dfc/bin/python | grep -v '^hailo-dataflow-compiler' > requirements.lock
+set -o pipefail
+sudo APPTAINER_TMPDIR=/data/tmp apptainer build --force /data/containers/dfc-3.34.0.sif dfc.def 2>&1 | tee build.log \
+  && echo BUILD_OK || echo BUILD_FAILED
+grep -nE "libcudnn9-.*9\.3|wrong cuDNN|\[Error\]|Dataflow Compiler v|^tf " build.log | tail
+#+end_src
+Proceed only after =BUILD_OK=.
+
+** 2.2 Name by hash and check on VM 102
+#+begin_src sh
+S=$(sha256sum /data/containers/dfc-3.34.0.sif | cut -c1-12)
+mv /data/containers/dfc-3.34.0.sif /data/containers/dfc-3.34.0_$S.sif
+IMG=/data/containers/dfc-3.34.0_$S.sif; ls -lh $IMG; sha256sum $IMG
+
+mkdir -p /data/scratch/dfc_etc; B1="--bind /data/scratch/dfc_etc:/opt/dfc/etc/hailo/dfc"
+apptainer exec $B1 --env CUDA_VISIBLE_DEVICES=-1 $IMG hailo --version          # v3.34.0, no "First time"
+diff <(apptainer exec $IMG uv pip freeze --python /opt/dfc/bin/python | sort) \
+     <(uv pip freeze --python ~/envs/hailo-dfc/bin/python | sort)               # only the wheel path differs
+ls /data/scratch/dfc_etc                                                        # hailo_sdk.client.log
+#+end_src
+
+** 2.3 Copy and verify on the cluster
+#+begin_src sh
+rsync -avP $IMG hpc:~/containers/
+ssh hpc "sha256sum ~/containers/$(basename $IMG)"                               # same as on VM 102
+#+end_src
+
+** 2.4 GPU test on a compute node (TensorFlow ops, including a convolution)
+#+begin_src sh
+ssh hpc "cat > ~/gpu_op.sh" <<EOF
+#!/usr/bin/env bash
+IMG=~/containers/$(basename $IMG)
+E=/tmp/dfc_etc_\$SLURM_JOB_ID; mkdir -p \$E; trap 'rm -rf \$E' EXIT
+A="apptainer exec --nv --bind \$E:/opt/dfc/etc/hailo/dfc \$IMG"
+\$A sh -c 'which ptxas; ls /usr/local/cuda/nvvm/libdevice; dpkg-query -W "libcudnn9-cuda-12"'
+\$A python -c "
+import tensorflow as tf
+b = tf.sysconfig.get_build_info(); print('TF built with CUDA', b.get('cuda_version'), 'cuDNN', b.get('cudnn_version'))
+with tf.device('/GPU:0'):
+    print('log on GPU:', tf.math.log(tf.constant([1.0, 2.0])).numpy())
+    x = tf.random.normal([1, 64, 64, 3]); k = tf.random.normal([3, 3, 3, 8])
+    print('conv on GPU:', tf.nn.conv2d(x, k, 1, 'SAME').shape)"
+cd /tmp && \$A hailo --version
+EOF
+ssh hpc 'srun -A human_pose_estimation -p defq --qos normal --gres=gpu:A100:1 -c 2 --mem=8G -t 00:10:00 bash ~/gpu_op.sh'
+#+end_src
+Pass: =ptxas= and =libdevice.10.bc= found, =libcudnn9-cuda-12 9.3.0.75-1=, =log on GPU: [0. 0.6931472]=,
+=conv on GPU: (1, 64, 64, 8)=, =Hailo Dataflow Compiler v3.34.0= without "First time", and no
+=Loaded runtime CuDNN library= or =libdevice= warnings.
+
+** 2.5 Point the targets at the new image
+Edit =image= and =image_sha256= in both files, then commit and push from the Mac and pull on VM 102:
+| File | =image= |
+|------+---------|
+| =pipekit/targets/hpc.yaml= | =/home/ehuama1/containers/dfc-3.34.0_<sha12>.sif= |
+| =pipekit/targets/local-apptainer.yaml= | =/data/containers/dfc-3.34.0_<sha12>.sif= |
+Delete superseded images on both machines once a real job has passed with the new one.
+
+* 3. Each sweep or batch
+** 3.1 Variables
+=pipekit/envs/vars_synth.sh= (source it in every new shell, and again after making a bundle):
+#+begin_src sh
+E=pipekit/envs/ws.env
+L=/data/ledgers/optimize_synth.json;  W=/data/work/optimize_synth
+C=/data/ledgers/compile_synth.json;   CW=/data/work/compile_synth
+TL=/data/ledgers/bundle_test.json;    TW=/data/work/bundle_test
+B=$(ls -d /data/bundles/hpc-* 2>/dev/null | tail -1); ID=$(basename "${B:-none}")
+#+end_src
+=ws.env= is separate and holds only =ARTIFACT_ROOT=, =MODEL_CACHE= and =DFC_BIN=.
+
+** 3.2 Plan and bundle (VM 102)
+#+begin_src sh
+cd ~/scripts/capstone_vision/setup && source pipekit/envs/vars_synth.sh
+git status --short                                   # must be clean: the bundle ships git HEAD
+python -m pipekit optimize-plan --ledger $L --config pipekit/config/<sweep>.yaml
+python -m pipekit run --ledger $L --work-root $W --env $E      # optional: VM 102 runs what it can (L0, L1)
+python -m pipekit bundle --ledger $L --target pipekit/targets/hpc.yaml --env $E \
+  [--label <label> ...] [--qos normal --time 00:50:00] [--max-parallel N] [--limit N]
+source pipekit/envs/vars_synth.sh; echo $ID; du -sh $B
+grep -E "qos|time=|array|IMAGE=" $B/launch.sbatch
+#+end_src
+Choosing the QoS:
+| QoS | Max wall | Jobs at once | Use for |
+|-----+----------+--------------+---------|
+| =normal= | 1 h | 128 | short jobs (e.g. yolov8n L2); pass =--qos normal --time 00:50:00= |
+| =long= (target default, 12 h) | 7 days | 20 | yolov8m, rtmw_l, levels 3 and 4, anything that may pass 1 h |
+One bundle = one array job = one QoS. Split short and long contracts into separate bundles with =--label=.
+
+** 3.3 Copy and submit
+#+begin_src sh
+rsync -avP $B hpc:~/bundles/
+ssh hpc "bash ~/bundles/$ID/launch.sh"               # checks SHA256SUMS and the image, then sbatch
+#+end_src
+=launch.sh= prints the array job ID and writes it to =~/bundles/<id>/slurm_job_id=.
+
+** 3.4 Monitor
+#+begin_src sh
+ssh hpc 'squeue -u ehuama1'                          # PD (pending) -> R (running) -> gone
+ssh hpc "tail -n 5 ~/bundles/$ID/logs/*_0.out"       # first line: node, CUDA_VISIBLE_DEVICES, deadline
+J=$(ssh hpc "cat ~/bundles/$ID/slurm_job_id")
+ssh hpc "sacct -j $J --format=JobID,State,Elapsed,ExitCode,NodeList"
+#+end_src
+The task log shows only the first line until the task ends (=task-run= prints its summary at the end).
+While a task runs, its DFC output can be read on the node:
+#+begin_src sh
+ssh hpc "srun --jobid=$J --overlap bash -c 'tail -n 5 /tmp/pipekit-*-0/pipekit-0000-*/work/*/attempt-*/dfc/worker.log'"
+ssh hpc "srun --jobid=$J --overlap nvidia-smi --query-gpu=utilization.gpu,memory.used --format=csv"
+#+end_src
+For array index K, replace =-0/pipekit-0000-= with =-K/pipekit-000K-=.
+
+** 3.5 Results back and ingest
+#+begin_src sh
+ssh hpc "ls ~/bundles/$ID/results/*/"                # each finished task: task_result.json work data SHA256SUMS DONE
+rsync -avP hpc:~/bundles/$ID/results/ $B/results/
+python -m pipekit ingest --ledger $L --bundle $B --env $E --work-root $W
+python -m pipekit status --ledger $L
+#+end_src
+=ingest= counts: =done= / =failed= (recorded), =ineligible= (the node could not run it: back to pending),
+=already_recorded= (stale or repeated: nothing installed), =incomplete= (no =DONE= yet),
+=missing= (no result yet: copy again later and re-ingest), =corrupt= (=SHA256SUMS= failed: copy again).
+
+** 3.6 Check a record
+#+begin_src sh
+R=$(jq -r '.outputs[0]' $B/results/*/task_result.json)
+jq '{opt_level, gates, tf_gpus, opt_s: .timings_s.optimize, resources, started: .algorithms.started,
+     bundle_id: .created_on.bundle_id}' /data/$R/optimize.json
+#+end_src
+A GPU record must have =gates.gpu= true and a non-empty =tf_gpus=.
+
+** 3.7 Retry failed contracts
+#+begin_src sh
+python -m pipekit ingest --ledger $L --bundle $B --env $E --work-root $W     # record the failure first
+python -m pipekit reset  --ledger $L --status failed                         # -> pending (resets ALL failed)
+python -m pipekit bundle --ledger $L --target pipekit/targets/hpc.yaml --env $E --label <label> ...
+#+end_src
+A bundle cannot be edited and resubmitted: its scripts are covered by =SHA256SUMS=. Fix the code,
+commit, and make a new bundle.
+
+** 3.8 Abandon a bundle
+#+begin_src sh
+python -m pipekit reset --ledger $L --status running    # contracts the bundle owned -> pending (resets ALL running)
+rm -r $B; ssh hpc "rm -r ~/bundles/$ID"
+#+end_src
+
+** 3.9 Clean up
+After a successful ingest the bundle can be deleted on the cluster (=ssh hpc "rm -r ~/bundles/$ID"=).
+Keep it on VM 102 until the records are checked.
+
+* 4. Troubleshooting
+| Symptom | Cause | Action |
+|---------+-------+--------|
+| =tail: ... bundles//logs/...= | =$ID= empty in a new shell | =source pipekit/envs/vars_synth.sh= or set =ID= by hand |
+| =sha256sum: WARNING ... did NOT match= in =launch.sh= | incomplete bundle copy | rerun the =rsync= |
+| =image sha256 mismatch= | image on the cluster differs from the target file | copy the image again, or fix =image_sha256= |
+| =./run_one.sh: Permission denied= (exit 126) | bundle made before the 2026-11-28 fix | make a new bundle |
+| =JIT compilation failed=, =libdevice not found= | image without the CUDA toolkit | use the devel-based image |
+| =No DNN in stream executor=, =Loaded runtime CuDNN library: 9.2.1= | image with cuDNN 9.2 | use the cuDNN 9.3.0 image |
+| =bundle=: =nothing pending that target hpc can run= | no pending contract meets the target's requirements | check =pipekit status=; for GPU contracts, check =requires= |
+| =bundle=: tracked files have uncommitted changes | the working tree is dirty | commit (and push) first |
+| ledger key mismatch error | a ledger was written with =jq= (numbers rewritten) | rebuild it with Python; never write ledgers with =jq= |
+| contract stuck =running= | bundle never ran or was abandoned | =reset --status running= (section 3.8) |
+| =ingest= says =already_recorded= unexpectedly | the contract was reset or re-bundled after this bundle | expected: the result is stale and nothing is installed |
+| task log ends without a JSON line | job killed (time, memory) | =sacct -j $J=; rebundle with more =--time= or =long= QoS |
+| =srun --overlap= refused | site policy | wait for the job to end and read =results/<key>/work/= |
