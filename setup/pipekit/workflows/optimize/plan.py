@@ -48,7 +48,7 @@ class OptimizeScheduler(Scheduler):
                     if lv not in by_level:
                         raise ValueError(f"level {lv} has no target")
                     for r in g["ratios"]:
-                        p = OptimizeParams({
+                        p = OptimizeParams.from_params({
                             **defaults,
                             "model_name": m,
                             "split_key": mc["split_key"],
