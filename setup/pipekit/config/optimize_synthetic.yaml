@@ -40,7 +40,8 @@ grid: # smoke only: 3 level-0 runs + 1 level-1 run
   - { models: [ yolov8n_pose_640 ], levels: [ 1 ], ratios: [ 0 ] }
   - { models: [ yolov8n_pose_640], levels: [2], ratios: [0]}     # first GPU job (CPU baseline: 1,504 s)
   - { models: [ yolov8n_pose_640], levels: [3], ratios: [0]}     # Adaround fingerprint check
-  - { models: [ yolov8s_pose_640], levels: [3], ratios: [0]}     # AdaRound time per layer, wider model
+  - { models: [ yolov8s_pose_640], levels: [2, 3], ratios: [0]}  # L2: quick TF32/emulation check (~10 min); L3: AdaRound time per layer- 
+  
   
 
 targets:
