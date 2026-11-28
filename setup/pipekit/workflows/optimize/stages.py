@@ -76,7 +76,7 @@ class ResolveOptimize(Stage):
         tel.work_free_gb = round(shutil.disk_usage(ctx.work_dir).free / 2 ** 30,1)
         tel.artifact_free_gb = round(shutil.disk_usage(root).free / 2 ** 30,1)
         if data.requires.disk_gb and tel.work_free_gb < data.requires.disk_gb:
-            raise RuntimeError(f"{root}: {tel.work_free_gb} GB free < {data.requires.disk_gb} GB required")
+            raise RuntimeError(f"{ctx.work_dir}: {tel.work_free_gb} GB free < {data.requires.disk_gb} GB required")
         if tel.artifact_free_gb < ARTIFACT_MIN_FREE_GB:
             raise RuntimeError(f"{root}: {tel.artifact_free_gb} GB free < {ARTIFACT_MIN_FREE_GB} GB")
         tel.dfc_version = dfc_version(ctx.settings.dfc_bin)
@@ -103,7 +103,7 @@ class ResolveOptimize(Stage):
         if calib.synthetic != probe.synthetic:
             raise ValueError("calib and probe sets must both be synthetic or both real")
         if calib.hwc != probe.hwc:
-            raise ValueError("calib {calib.hwc} != probe {probe.hwc}")
+            raise ValueError(f"calib {calib.hwc} != probe {probe.hwc}")
         if calib.shape[0] < p.calibset_size:
             raise ValueError(f"calib set has {calib.shape[0]} frames < calibset_size {p.calibset_size}")
         if overlap := calib.refs() & probe.refs():
@@ -192,8 +192,10 @@ class GateOptimize(Stage):
         facts = parse_optimize_log(data.log.read_text(errors="replace"))
         rels = [ o["native_vs_fp_rel"] for o in data.result["outputs"]]
         lvl_ok, tel.level_detail = level_ok(p.opt_level, facts)
+        identical = bool(rels) and all(r == 0.0 for r in rels)    # two different graphs never agree to the last bit
+        tf32 = data.result.get("emulation", {}).get("tf32")       # None = old worker        
         gates = {
-            "normalization": bool(rels) and max(rels) <= p.native_fp_tol,
+            "normalization": bool(rels) and not identical and max(rels) <= p.native_fp_tol,
             "level": lvl_ok,
             "ratio": p.ratio == 0 or facts["ratio_achieved"] is not None,
             "gpu": ctx.contract.requires.gpus == 0 or bool(data.result.get("tf_gpus")),
@@ -203,7 +205,8 @@ class GateOptimize(Stage):
         tel.max_native_vs_fp_rel = max(rels) if rels else None
         if failed := [k for k, ok in gates.items() if not ok]:
             raise ValueError(
-                f"gates failed {failed}: max native_vs_fp_rel={tel.max_native_vs_fp_rel}, "
+                f"gates failed {failed}: max native_vs_fp_rel={tel.max_native_vs_fp_rel}"
+                f"{' (native and fp identical: comparison invalid)' if identical else ''}, tf32={tf32}, "
                 f"level {p.opt_level} {tel.level_detail}, started={facts['started']}, "
                 f"ratio_achieved={facts['ratio_achieved']}, tf_gpus={data.result.get('tf_gpus')}"
             )

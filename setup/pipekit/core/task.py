@@ -4,7 +4,9 @@ Runs under the target's python (stdlib only; in a container: the DFC venv python
 
 results/<contract_key>/
   task_result.json   status (done | failed | ineligible), attempt, host, profile, outputs
-  work/              the attempt dir (large files already in the record are left out)
+  work/              the attempt dir; when it produced records, files already in them are left out,
+                     when it failed, everything is kept (optimized.har etc. exist nowhere else)
+
   data/<rel>         record dirs listed in outputs.json
   SHA256SUMS
   DONE               written last; the dir is renamed from <key>.partial only after it
@@ -34,8 +36,9 @@ def _export(results: Path, key: str, work: Path, data: Path, result: dict) -> Pa
     outputs: list[str] = []
     attempt_dir = work / "work" / key / f"attempt-{result['attempt']}"
     if attempt_dir.exists():
-        shutil.copytree(attempt_dir, part / "work", ignore=shutil.ignore_patterns(*IN_RECORD))
         outputs = read_outputs(attempt_dir)
+        skip = shutil.ignore_patterns(*IN_RECORD) if outputs else None
+        shutil.copytree(attempt_dir, part / "work", ignore=skip)
         for rel in outputs:
             shutil.copytree(data / rel, part / "data" / rel)
     result["outputs"] = outputs
