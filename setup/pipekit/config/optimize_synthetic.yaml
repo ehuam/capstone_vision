@@ -1,0 +1,48 @@
+# Synthetic smoke sweep: mechanics only (random frames). Records carry synthetic: true.
+# The real sweep uses the same structure with real calib/probe set keys.
+defaults:
+  hw_arch: hailo8
+  dfc_version: "3.34.0"
+  calibset_size: 1024
+  native_fp_tol: 1.0e-4
+  save_probe_outputs: true
+  script_extra: [ ]
+
+models: # order = run order within a level
+  yolov8n_pose_640:
+    split_key: 5285770169457dce
+    calib_set: 3f837df26c479c57
+    probe_set: a9d3126bc694a999
+    normalization: { mean: [ 0, 0, 0 ], std: [ 255, 255, 255 ] }
+  yolov8s_pose_640:
+    split_key: 13198bbd946dee30
+    calib_set: 3f837df26c479c57
+    probe_set: a9d3126bc694a999
+    normalization: { mean: [ 0, 0, 0 ], std: [ 255, 255, 255 ] }
+  yolov8m_pose_640:
+    split_key: b902b6223f2d5808
+    calib_set: 3f837df26c479c57
+    probe_set: a9d3126bc694a999
+    normalization: { mean: [ 0, 0, 0 ], std: [ 255, 255, 255 ] }
+  rtmpose_m_halpe26_256x192:
+    split_key: f901f7e0d2337c8a
+    calib_set: 6467e5e20b9023ff
+    probe_set: 68aa08c4b0172128
+    normalization: { mean: [ 123.675, 116.28, 103.53 ], std: [ 58.395, 57.12, 57.375 ] }
+  rtmw_l_384x288:
+    split_key: a58e4f51ffcbcac0
+    calib_set: 9244364b9995e59f
+    probe_set: 4d2a7ad61ea1b3fe
+    normalization: { mean: [ 123.675, 116.28, 103.53 ], std: [ 58.395, 57.12, 57.375 ] }   # confirm for RTMW
+
+grid: # smoke only: 3 level-0 runs + 1 level-1 run
+  - { models: [ yolov8n_pose_640, rtmpose_m_halpe26_256x192 ], levels: [ 0 ], ratios: [ 0, 0.3 ] }
+  - { models: [ yolov8n_pose_640 ], levels: [ 1 ], ratios: [ 0 ] }
+
+targets:
+  cpu:
+    levels: [ 0, 1 ]
+    requires: { cpus: 4, mem_gb: 16 }
+  gpu:
+    levels: [ 2, 3, 4 ]
+    requires: { cpus: 8, mem_gb: 48, gpus: 1, gpu_compute_caps: [ "8.0", "9.0" ], gpu_mem_gb: 20 }
