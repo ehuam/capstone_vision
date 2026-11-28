@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 
 from pipekit.core.cli import PlanCommand
+from pipekit.core.bundle import register_inputs
 from pipekit.core.logging_config import get_logger
 from pipekit.core.scheduler import Scheduler
 from pipekit.core.settings import load_settings
@@ -21,6 +22,17 @@ logger = get_logger(None, __name__)
 COMPILE_STAGES = ("compile_resolve", "compile_run", "compile_parse", "compile_record")
 COMPILE_REQUIRES = Requirements(cpus=4, mem_gb=16, disk_gb=10)     # CPU only; test 4: ~3.4 cores busy
 
+@register_inputs("compile")
+def compile_inputs(c: Contract, artifact_root: Path) -> list[str]:
+    """
+    exactly what compile_resolve reads (ARTIFACT_ROOT-relative)
+    """
+    p = c.params
+    opt_dir = f"optimized/{p['model_name']}/{p['optimize_key']}"
+    opt = json.loads((artifact_root / opt_dir / "optimize.json").read_text())
+    split = f"splits/{p['model_name']}/{opt['inputs']['split_key']}"
+    return [f"{opt_dir}/optimize.json", f"{opt_dir}/optimized.har",
+            f"{split}/split.json", f"{split}/tail.onnx"]
 
 class CompileScheduler(Scheduler):
     def __init__(self, artifact_root: Path, include_synthetic: bool, models: list[str]):
