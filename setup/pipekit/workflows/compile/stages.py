@@ -25,6 +25,7 @@ from pipekit.models.compile import (
     CmpRunTelemetry,
     CompileInputs,
     CompileParams,
+    CompileRecord,
     CompileRun,
     ParsedCompile
 )
