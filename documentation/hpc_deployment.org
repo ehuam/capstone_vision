@@ -213,6 +213,19 @@ all gates true, ingested =done: 1=; record =optimized/yolov8n_pose_640/7816a1a4a
 AdaRound trains one layer at a time (2,560 batches each). Batch rate rose from about 30/s on the
 early, high-resolution layers to about 125/s on the deeper ones, plus a CPU-side setup per layer
 (GPU near 0 % between layers). The level gate's =Adaround= pattern is now confirmed for level 3.
+Compiled on VM 102 (287.5 s): 2 contexts, compute 37.9 / 53.9 %.
+
+yolov8n compiles, all levels so far (synthetic calibration):
+| Level | Ratio | Contexts | Compute per context (%) | Compile (s) |
+|-------+-------+----------+-------------------------+-------------|
+| 0 | 0   | 2 | 37.9 / 53.9 | 402.8 (2 at once) |
+| 0 | 0.3 | 2 | 37.1 / 53.9 | 387.4 (2 at once) |
+| 1 | 0   | 2 | 37.9 / 53.9 | 295.2 (2 at once) |
+| 2 | 0   | 2 | 37.9 / 53.9 | 270.5 |
+| 3 | 0   | 2 | 37.9 / 53.9 | 287.5 |
+The optimization level changes weight values only: levels 0 to 3 compile to the same layout.
+On the Hailo-8, throughput differences between configurations are therefore expected from the
+4-bit ratio, not the level; accuracy differences from both (confirm on real calibration data).
 
 Conv layers per model (AdaRound workload), from each split HAR:
 | Model | Conv layers |
