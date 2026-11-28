@@ -23,6 +23,7 @@ from capstone_tools import session as sess
 from capstone_tools.config import CAMERAS
 from capstone_tools.models.session import KINDS, SessionConfig
 from capstone_tools.preflight import check_network
+from capstone_tools.take_status import CRITERIA, take_status
 from pipekit.models.stage import Telemetry
 
 RGB_SIZE = (1280, 720)
@@ -361,20 +362,33 @@ def main():
                for k in keys]
     for t in threads:
         t.start()
+    interrupted = False
     try:  # wait for cameras, not a timer
         for t in threads:
             t.join()
     except KeyboardInterrupt:
+        interrupted = True
         print("\nStopping early...")
         stop.set()
         for t in threads:
             t.join(timeout=30)
+    for k, t in zip(keys, threads):
+        if t.is_alive():
+            summary.setdefault(k, {})["error"] = "camera thread did not finish within 30 s"
+            
     
     manifest["utc_end"] = dt.datetime.now(dt.timezone.utc).isoformat()
     manifest["summary"] = summary
-    failed = { k:s["error"] for k,s in summary.items() if s.get("error")}
-    manifest["status"] = "failed" if failed else "ok"
-    if sys.stdin.isatty():
+    status, reasons = take_status(summary, keys, a.seconds, interrupted)
+    firsts = [s["rgb_first_ts_host"] for s in summary.values() if s.get("rgb_first_ts_host") is not None]
+    manifest.update(
+        status=status,
+        reasons=reasons,
+        interrupted=interrupted,
+        criteria=CRITERIA,
+        start_offset_ms=round((max(firsts) - min(firsts)) * 1000, 1) if len(firsts) > 1 else None,
+    )
+    if sys.stdin.isatty() and status != "failed":               # no note prompot for a take to be re-run
         try:
             manifest["post_note"] = input("Note for this take (Enter to skip): ").strip()
         except EOFError:
@@ -392,8 +406,14 @@ def main():
         else:
             print(f"  {k:<6} rgb {s['rgb_frames']} (gaps {s['rgb_gaps']}, skipped-to-I {s['rgb_skipped_to_I']})  "
                   f"depth {s['depth_frames']} (gaps {s['depth_gaps']})")
-    if failed:
-        raise SystemExit(f"[ERROR] take failed: {failed}. Re-run the take")
+    print(f"  status: {status}" + (f"  start offset {manifest['start_offset_ms']} ms" if manifest["start_offset_ms"] is not None else ""))
+    for r in reasons:
+        print(f"    - {r}")
+    if status == "failed":
+        raise SystemExit(f"[ERROR] take failed ({len(reasons)} reason(s)). Re-run the take")
+    if status == "degraded":
+        print("[WARN] take degraded: kept, but calibration builders skip it unless --allow-degraded")
+        raise SystemExit(2)    
 
 
 if __name__ == "__main__":
