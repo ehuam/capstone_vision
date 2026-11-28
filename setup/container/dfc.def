@@ -33,8 +33,10 @@ From: nvidia/cuda:12.5.1-cudnn-devel-ubuntu22.04
     CUDNN=9.3.0.75-1
     apt-cache madison libcudnn9-cuda-12 | grep -q " $CUDNN " \
         || { echo "cuDNN $CUDNN not in repo; available:"; apt-cache madison libcudnn9-cuda-12 | head -30; exit 1; }
-    PKGS=$(dpkg-query -W -f '${db:Status-Abbrev} ${Package}\n' 'libcudnn9*' | awk '$1 == "ii" {print $2}')
+    # status: 2nd letter "i" = installed (the base image holds libcudnn9-cuda-12, so it shows "hi", not "ii")
+    PKGS=$(dpkg-query -W -f '${db:Status-Abbrev} ${Package}\n' 'libcudnn9*' | awk '$1 ~ /^.i/ {print $2}')    
     echo "installed cuDNN packages: $PKGS"
+    echo "$PKGS" | grep -qw libcudnn9-cuda-12 || { echo "runtime cuDNN package not found"; exit 1; }    
     apt-get install -y --allow-change-held-packages $(for p in $PKGS; do echo "$p=$CUDNN"; done)
     apt-mark hold $PKGS
     dpkg-query -W $PKGS
@@ -72,7 +74,9 @@ From: nvidia/cuda:12.5.1-cudnn-devel-ubuntu22.04
     test -f /opt/dfc/etc/hailo/check_system_requirements_was_called
     test -x /usr/local/cuda/bin/ptxas && test -d /usr/local/cuda/nvvm/libdevice
     dpkg-query -W -f '${db:Status-Abbrev} ${Package} ${Version}\n' 'libcudnn9*' \
-        | awk '$1 == "ii" && $3 !~ /^9\.3\.0/ {print "wrong cuDNN:", $2, $3; bad = 1} END {exit bad}'
+        | awk '$1 ~ /^.i/ {n++} $1 ~ /^.i/ && $3 !~ /^9\.3\.0/ {print "wrong cuDNN:", $2, $3; bad = 1}
+               END {if (n < 2) {print "expected >= 2 installed cuDNN packages, found", n; bad = 1}; exit bad}'        
+        
         
     
     CUDA_VISIBLE_DEVICES=-1 /opt/dfc/bin/python -c "import tensorflow as tf, numpy, hailo_sdk_client; print('tf', tf.__version__, 'numpy', numpy.__version__)"
