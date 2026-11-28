@@ -19,15 +19,16 @@ Conventions: "(confirm)" marks something not verified in this session; "(estimat
 - The core gained: claim by host eligibility, =attempt.json= and =outputs.json= per attempt,
   ledger operations for bundles (=mark_bundled=, =adopt=), a required =--env=, and a =disk_gb= requirement.
 - A full synthetic sweep ran on VM 102: 5 optimize contracts done (levels 0 and 1, ratios 0 and 0.3,
-  yolov8n and rtmpose_m). The first compile (rtmpose_m L0 r0) is done; the other 4 compiles were
-  started at the end of the session.
+  yolov8n and rtmpose_m), then all 5 compiles (07:45 to 08:05, two at a time). yolov8n L0 maps to
+  2 contexts with the same compute totals and inter-context bandwidth as Phase 0 test 4; rtmpose_m
+  needs 3. A 4-bit ratio of 0.3 changes the context count for neither model.
 - The gates caught two real bugs before any result was trusted: a model script missing its 4-bit
   line (ratio gate) and a calibration set wrongly marked non-synthetic.
 - Bias Correction writes its scratch (yolov8n, 1,024 frames: announced 18.45 GB, about 11 GB seen)
   into the worker's working directory and removes it at the end.
 - HPC packaging changed from "manual once" to a standard bundle format for any target (HPC, AWS,
   local). Design agreed; implementation is step 4.
-  
+
 * 2. Design decisions
 ** Packaging: one bundle format for every target
 - The user reversed the "manual HPC packaging" plan: the package format must not depend on the target,
@@ -165,6 +166,22 @@ Note: =models/= defaults to =/data/models=; =pipekit/envs/ws.env= sets =MODEL_CA
 | =workflows/compile/stages.py= (new)   | =compile_resolve=, =compile_run= (=hailo compiler= CLI), =compile_parse=, =compile_record= |
 | =workflows/compile/plan.py= (new)     | =compile-plan=: one contract per complete optimize record; =--include-synthetic=, =--model= |
 
+** Step 4: bundle, task-run, ingest
+| File                                       | Change |
+|--------------------------------------------+--------|
+| =core/ledger.py=                           | =release()= (bundled attempt that never ran -> pending); =adopt()= / =release()= take =before=, run under the lock only if the attempt still owns the contract; =_read()= rejects entries whose key no longer matches the contract |
+| =core/bundle.py= (new)                     | =Target= / =load_target()=, =INPUT_RESOLVERS= / =register_inputs()=, =write_sha256sums()= / =verify_sha256sums()=, =source_snapshot()= (refuses uncommitted tracked changes), =build_bundle()=, =run_one.sh= and local =launch.sh= templates |
+| =core/task.py= (new)                       | =task_run()=: stage inputs to scratch, private ledger, =Executor.run_all(1)=, export =results/<key>/= (=DONE= last, renamed from =.partial=) |
+| =core/ingest.py= (new)                     | =ingest()=: =DONE= + =SHA256SUMS= check, install record and work dirs (hardlink or copy) inside =adopt=/=release= |
+| =core/bundle_cli.py= (new)                 | commands =bundle=, =task-run=, =ingest= |
+| =workflows/optimize/plan.py=, =compile/plan.py= | input lists per workflow (exactly what each resolve stage reads) |
+| =workflows/optimize/record.py=             | =created_on.bundle_id= from =PIPEKIT_BUNDLE_ID= |
+| =targets/local.yaml= (new)                 | VM 102 as a target: onnx-tools python, DFC venv, scratch =/data/scratch/pipekit=, parallel 1 |
+
+Bundle layout: =bundle.json=, =SHA256SUMS=, =tasks/NNNN/{task.json, ledger.json}=, =data/<rel>=,
+=src/setup/pipekit= (=git archive HEAD=), =run_one.sh=, =launch.sh=. A task's result:
+=task_result.json=, =work/= (without files already in the record), =data/<record dirs>=, =SHA256SUMS=, =DONE=.
+
 * 5. Chronology
 ** Step 1 verified (2026-11-27, 14:59)
 - Split ledger =split_v3= reset and re-run from =onnx-tools=: =done: 5= in about 23 s (attempt 3).
@@ -257,7 +274,33 @@ Calibration seed 0, probe seed 1. Re-running the first command printed ="created
 - The parser's first version got =single_context_failed= and =partition_iterations= right, but
   =contexts= came out null: =\bcontext= cannot match =_context_0= or =Context:0/2=. Rewritten from the
   real log lines (section 6); offline re-parse gave every value correctly.
-- All five compiles were started two at a time at the end of the session (results to be added).
+- All five compiles (07:45 to 08:05), two =pipekit run= processes on one ledger: =done: 5= (2 + 3),
+  all =contexts_consistent: true= (section 6).
+
+** Step 4: review fixes and the round trip on VM 102 (08:xx to 09:11)
+- Review before the first run found two bugs in the step-4 code as written:
+  1. =ingest= installed record and work dirs before =adopt()= checked ownership, so a stale result could
+     overwrite newer artifacts. Fixed: install runs as =before= inside =adopt()=/=release()=, under the
+     ledger lock, only if the attempt still owns the contract.
+  2. =build_bundle= could publish a bundle with zero tasks if every selected contract was claimed
+     before =mark_bundled()=. Fixed: refuse with =RuntimeError=; inputs of dropped contracts removed
+     before =SHA256SUMS=.
+- First =bundle= refused with "every selected contract was claimed ... before marking" although the test
+  ledger was pending. Cause: the test ledger had been made with =jq=, which rewrites numbers
+  (=0.0= -> =0=), so =Contract.key= recomputed from the params no longer matched the stored key and
+  =mark_bundled()= found nothing. =mark_bundled()= itself was correct (marked attempt 5 on a copy).
+  Fix: test ledger rebuilt with Python; =Ledger._read()= now rejects key mismatches. Rule: read ledgers
+  with =jq=, never write them with it.
+- Round trip with rtmpose_m L0 r0 (contract =bc06658f6e817106=, ledger at attempt 4):
+  | Step                         | Result |
+  |------------------------------+--------|
+  | =bundle= (09:05)             | =local-20261128T090556Z-c2dd2f=, 1 task, attempt 5, commit =706f7ff= on branch =bundle=, =dirty: false=; ledger =running= |
+  | =launch.sh=                  | =sha256sum -c= passed; task =done=, attempt 5, output =optimized/rtmpose_m_halpe26_256x192/43d724be15b9cc35= |
+  | =ingest= (09:09)             | ={"done": 1}=; "replacing" warning (same record key as the local run); ledger =done= |
+  | Provenance                   | =bundle_id= in =optimize.json= and =attempt.json=; work dir =attempt-5= (numbered at the source) |
+  | Ingest again                 | ={"already_recorded": 1}=, nothing installed |
+  | Reset, then ingest (stale)   | ={"already_recorded": 1}=, "no longer owns ... nothing installed"; ledger stays =pending= |
+  | Bundle with nothing pending  | =RuntimeError: nothing pending that target local can run=; no staging dir left |
 
 * 6. Results
 ** Optimize records (synthetic, schema 2)
@@ -291,6 +334,27 @@ Per-context totals (control / compute / memory):
 |       1 | 58.6%   | 40.4%   | 41.7%  | 8        |
 |       2 | 26.6%   | 9.4%    | 29.3%  | 6        |
 
+** All five compiles (synthetic, two at a time)
+| Model     | Level | Ratio | Contexts | Compute total per context | Inter-context (Mbps/frame) | Wall s |
+|-----------+-------+-------+----------+---------------------------+----------------------------+--------|
+| rtmpose_m |     0 | 0     |        3 | 40.0 / 40.4 / 9.4         | 4.359                      | 519.8  |
+| rtmpose_m |     0 | 0.3   |        3 | 41.0 / 42.4 / 9.8         | 4.078                      | 503.2  |
+| yolov8n   |     0 | 0     |        2 | 37.9 / 53.9               | 12.5                       | 402.8  |
+| yolov8n   |     0 | 0.3   |        2 | 37.1 / 53.9               | 12.5                       | 387.4  |
+| yolov8n   |     1 | 0     |        2 | 37.9 / 53.9               | 12.5                       | 295.2  |
+Findings:
+1. *Matches Phase 0.* yolov8n L0 r0.3 gives 2 contexts, compute 37.1% / 53.9% and 12.5 Mbps
+   inter-context: the same as test 4 (CLI, same model and settings).
+2. *4-bit at 0.3 does not reduce contexts.* rtmpose_m stays at 3, with about 6% less inter-context
+   traffic (4.36 to 4.08 Mbps). yolov8n stays at 2, with an unchanged mapping apart from context 0
+   compute (37.9 to 37.1%). Ratio 0.6 is the next test of whether 4-bit can save a context.
+3. *L1 and L0 map identically for yolov8n.* Bias Correction changes values, not the graph, so the
+   mapping does not change.
+4. *Wall times are not comparable across this table.* Two compiles shared the CPU; rtmpose_m L0 r0
+   took 411 s alone and 520 s here. Use the solo figure, or the =user_s= in =resources=, for compile cost.
+5. All values are from synthetic calibration. The mapping depends on the graph and bit widths, so
+   real calibration sets are expected to give the same contexts (confirm on the real sweep).
+
 ** Compile log patterns (DFC 3.34)
 | Fact              | Line |
 |-------------------+------|
@@ -315,6 +379,10 @@ Per-context totals (control / compute / memory):
 | 9 | =CompileParams= has no =to_params= | method missing | added |
 | 10 | =KeyError: 'optmized.har'= | typo | fixed |
 | 11 | =contexts: null= in the compile record | regex word boundary | parser rewritten from real log lines |
+| 12 | (review) stale ingest result could overwrite newer artifacts | install before the ownership check | install inside =adopt()=/=release()= under the lock |
+| 13 | (review) bundle with zero tasks could be published | no check after =mark_bundled()= | refuse; prune unused inputs |
+| 14 | =bundle= refused a pending contract | =jq=-written ledger: numbers rewritten, key mismatch | ledger rebuilt with Python; =_read()= rejects mismatches |
+| 15 | =jq '{label, ...}'= error (again) | =label= is a jq keyword | ={label: .label, ...}= |
 Most of these were transcription slips from copying code by hand. Two checks now run before a first
 contract: an import check of the new modules and a grep of quoted file names.
 
@@ -324,13 +392,14 @@ contract: an import check of the new modules and a grep of quoted file names.
 |-------------------------------------+-------|
 | =/data/ledgers/split_v3.json=       | 5 done (attempt 3, step 1 check) |
 | =/data/ledgers/optimize_synth.json= | 5 done |
-| =/data/ledgers/compile_synth.json=  | rtmpose_m L0 r0 done; all 5 restarted after the parser rewrite (results pending) |
+| =/data/ledgers/compile_synth.json=  | 5 done (after the parser rewrite) |
 
 ** Records
 - Optimize: 5 schema-2 records under =/data/optimized/{yolov8n_pose_640,rtmpose_m_halpe26_256x192}/=,
   all =synthetic: true=. yolov8n L0 r0 = =5117569695373046=.
 - Superseded: =/data/optimized_superseded/= (3 records from scripts without the ratio line).
-- Compile: rtmpose_m L0 r0 = =45c8eb759a5a77a4= (to be rewritten by the parser re-run, same key).
+- Compile: 5 records under =/data/compiled/{yolov8n_pose_640,rtmpose_m_halpe26_256x192}/=;
+  rtmpose_m L0 r0 = =45c8eb759a5a77a4= (rewritten by the parser re-run, same key).
 
 ** Work dirs (contract keys)
 | Contract                    | Key |
@@ -350,12 +419,12 @@ C=/data/ledgers/compile_synth.json;   CW=/data/work/compile_synth
 #+END_SRC
 
 * 9. Next
-1. [ ] Record the five compile results: contexts per model and ratio, utilization totals, bandwidth,
-       times. Does yolov8n L0 r0 give 2 contexts (Phase 0 test 4)? Does 4-bit change the context count?
-2. [ ] Step 4: =core/bundle.py=, =core/ingest.py=, =run_one.sh=, =targets/local.yaml=; private ledgers
-       with =attempts = N-1=; optimize record =bundle_id= from =PIPEKIT_BUNDLE_ID= (now a =None=
-       placeholder); round-trip test on VM 102 alone.
-3. [ ] Step 5 (HPC): install Apptainer on VM 102; build the image (cudnn base, python3.10-dev,
+1. [X] Five compile results recorded (section 6): yolov8n 2 contexts, rtmpose_m 3; ratio 0.3 changes neither.
+2. [X] Step 4: bundle / task-run / ingest; round trip on VM 102 passed (section 5).
+       Test ledger =/data/ledgers/bundle_test.json= is back to pending; bundle
+       =/data/bundles/local-20261128T090556Z-c2dd2f= kept as evidence (delete when no longer needed).
+3. [ ] Step 5 (HPC): Slurm launch kind in =core/bundle.py= (array job, =WRAP= = apptainer exec);
+       install Apptainer on VM 102; build the image (cudnn base, python3.10-dev,
        graphviz-dev + gcc, lock + wheel =--no-deps=); =targets/hpc.yaml=; writable bind for
        =/opt/dfc/etc/hailo/dfc=; confirm the cache lands in node =/tmp= and is cleaned; confirm the
        Adaround fingerprint for levels 3 and 4; first job yolov8n L2 against the 1,504 s CPU baseline.
@@ -379,3 +448,5 @@ C=/data/ledgers/compile_synth.json;   CW=/data/work/compile_synth
 | 2026-11-28 | Bias Correction scratch located in the worker cwd; DFC cleans it up; 18.45 GB announced |
 | 2026-11-28 | disk_gb requirement, scratch and peak-RSS facts, schema 2 records; disk gate verified |
 | 2026-11-28 | Compile workflow: first compile rtmpose_m L0 r0 (411 s, 3 contexts); parser fitted to real log |
+| 2026-11-28 | All 5 synthetic compiles done; yolov8n matches Phase 0 test 4; 4-bit 0.3 saves no context |
+| 2026-11-28 | Step 4: bundle -> launch -> ingest round trip on VM 102 passed; stale and empty cases refused |
