@@ -42,6 +42,17 @@ class CompileParams:
         return p
     
 @dataclass(frozen=True)
+class CompileInputs:
+    params: CompileParams
+    optimize: dict                          # optimize.json as read
+    har: FileFact                           # optimized/<model>/<optimize_key>/optimized.har
+    split: dict                             # split.json of the optimize record's split
+    tail: FileFact                          # splits/<model>/<split_key>/tail.onnx (host side of the HEF)
+    dfc_dir: Path
+    dfc_version: str
+    
+    
+@dataclass(frozen=True)
 class CompileRun:
     inputs: CompileInputs
     hef: FileFact
