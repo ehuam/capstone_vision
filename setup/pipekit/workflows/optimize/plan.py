@@ -7,8 +7,10 @@ import argparse
 from pathlib import Path
 
 from pipekit.core.cli import PlanCommand
+from pipekit.core.bundle import register_inputs
 from pipekit.core.logging_config import get_logger
 from pipekit.core.scheduler import Scheduler
+from pipekit.models.calib import ROLE_DIRS
 from pipekit.models.contract import Contract
 from pipekit.models.optimize import OptimizeParams
 from pipekit.models.requirements import Requirements
@@ -22,6 +24,19 @@ OPTIMIZE_STAGES= (
     "optimize_run",
     "optimize_gate",
     "optimize_record")
+
+@register_inputs("optimize")
+def optimize_inputs(c: Contract, artifact_root: Path) -> list[str]:
+    """
+    exactly what optimize_resolve reads (ARTIFACT_ROOT-relative)
+    """
+    p = c.params
+    split = f"splits/{p['model_name']}/{p['split_key']}"
+    cal = f"{ROLE_DIRS['calibration']}/{p['calib_set']}"
+    prb = f"{ROLE_DIRS['probe']}/{p['probe_set']}"
+    return [f"{split}/split.json", f"{split}/backbone.har",
+            f"{cal}/frames.npy", f"{cal}/calib.json",
+            f"{prb}/frames.npy", f"{prb}/calib.json"]
 
 class OptimizeScheduler(Scheduler):
     def __init__(self, config: Path):
