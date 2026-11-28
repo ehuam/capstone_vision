@@ -36,6 +36,7 @@ from pipekit.models.host import GPU, HostProfile
 logger = get_logger(None, __name__)
 
 BUNDLE_SCHEMA = 1
+CURRENT_IMAGE = Path(pipekit.__file__).resolve().parent.parent / "container" / "current.json"   # setup/container/
 
 # workflow -> function(contract, artifact_root) -> ARTIFACT_ROOT-relative input files
 InputsFn = Callable[[Contract, Path], list[str]]
@@ -58,11 +59,29 @@ class Target:
     launch: dict                       # kind, parallel, scratch, ...
     raw: dict
 
+def _resolve_image(rt: dict, target_name: str) -> dict:
+    """
+    image: current -> <image_dir>/<name> and image_sha256 from setup/container/current.json.
+    A named image with an explicit image_sha256 is used as given (pin an older image).
+    """
+    if rt.get("kind") != "apptainer" or rt.get("image") != "current":
+        return rt
+    if "image_dir" not in rt:
+        raise ValueError(f"target {target_name}: image: current needs runtime.image_dir")
+    if not CURRENT_IMAGE.is_file():
+        raise FileNotFoundError(f"{CURRENT_IMAGE} missing: run setup/container/build.sh")
+    cur = json.loads(CURRENT_IMAGE.read_text())
+    if rt.get("image_sha256") not in (None, cur["sha256"]):
+        raise ValueError(f"target {target_name}: image_sha256 set together with image: current")
+    return {**rt, "image": f"{str(rt['image_dir']).rstrip('/')}/{cur['name']}",
+            "image_sha256": cur["sha256"], "image_ref": "current"}
 
 def load_target(path: Path) -> Target:
     import yaml
     raw = yaml.safe_load(path.read_text())
-    p, rt = raw["profile"], raw["runtime"]
+    rt = _resolve_image(raw["runtime"], raw["name"])
+    raw = {**raw, "runtime": rt}               #  bundle.json records the resolved image and hash     
+    p = raw["profile"]
     for k in ("python", "dfc_bin"):
         if k not in rt:
             raise ValueError(f"{path}: runtime.{k} is required")
