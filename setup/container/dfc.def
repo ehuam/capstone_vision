@@ -12,6 +12,7 @@ From: nvidia/cuda:12.5.1-cudnn-runtime-ubuntu22.04
     export VIRTUAL_ENV=/opt/dfc
     export PATH=/opt/dfc/bin:$PATH
     export CUDA_DEVICE_ORDER=PCI_BUS_ID
+    export XLA_FLAGS=--xla_gpu_cuda_data_dir=/usr/local/cuda
     export LC_ALL=C.UTF-8 LANG=C.UTF-8
 
 %post
@@ -55,6 +56,8 @@ From: nvidia/cuda:12.5.1-cudnn-runtime-ubuntu22.04
 %test
     cd /tmp
     test -f /opt/dfc/etc/hailo/check_system_requirements_was_called
+    test -x /usr/local/cuda/bin/ptxas && test -d /usr/local/cuda/nvvm/libdevice
+    
     CUDA_VISIBLE_DEVICES=-1 /opt/dfc/bin/python -c "import tensorflow as tf, numpy, hailo_sdk_client; print('tf', tf.__version__, 'numpy', numpy.__version__)"
 
 %labels
