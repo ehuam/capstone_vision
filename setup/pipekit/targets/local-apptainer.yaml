@@ -9,8 +9,8 @@ profile:                       # declared; used only to choose contracts at bund
   tags: []
 runtime:
   kind: apptainer
-  image: /data/containers/dfc-3.34.0_fd22ba98ba76.sif
-  image_sha256: fd22ba98ba76b513e62ceebf3f7c49a8357dcc1ba85ec2d39ceaab357df992ab  
+  image_dir: /data/containers
+  image: current
   flags: ["--bind /data"]      # bundle and scratch live on /data; on the HPC $HOME and /tmp are automatic
   python: /opt/dfc/bin/python  # pipekit runs under the container's python
   dfc_bin: /opt/dfc/bin
