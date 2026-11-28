@@ -139,7 +139,7 @@ class ResolveOptimize(Stage):
             tel.timeout_s = self._timeout(ctx)
             cmd = [str(ctx.settings.dfc_bin / "python"), str(WORKER), str(data.job_path)]
             try:
-                rc, _ = run_logged(cmd, data.dfc_dir / "worker.log",
+                rc, _ = run_logged(cmd, data.dfc_dir, data.dfc_dir / "worker.log",
                                    env=dfc_env(ctx, tmpdir=tmp), timeout=tel.timeout_s)
             finally:
                 tel.tmp_bytes = _dir_bytes(tmp)
