@@ -164,53 +164,121 @@ mkdir -p "$SCRATCH"
 seq 0 {last} | xargs -P {parallel} -I{{}} ./run_one.sh {{}}
 """
 
-# apptainer runtime: check the image hash, give DFC a writable dir for its global logs, set WRAP
-IMAGE_CHECK = """IMAGE={image}
+LAUNCH_SLURM_SUBMIT = """#!/usr/bin/env bash
+# Slurm launcher, target {name}. Run on the login node from anywhere: checks the bundle and the
+# image once, then submits {n} task(s) as one array job, at most {max_parallel} at a time.
+set -euo pipefail
+cd "$(dirname "$0")"
+sha256sum --quiet -c SHA256SUMS
+{image_hash}
+mkdir -p logs results
+JOB=$(sbatch --parsable launch.sbatch)
+echo "$JOB" > slurm_job_id
+echo "submitted array job $JOB ({n} task(s)): squeue -j $JOB   logs: $(pwd)/logs"
+"""
+
+LAUNCH_SLURM_SBATCH = """#!/usr/bin/env bash
+#SBATCH --job-name=pk-{job_name}
+#SBATCH --account={account}
+#SBATCH --partition={partition}
+#SBATCH --qos={qos}
+#SBATCH --time={time}
+#SBATCH --gres={gres}
+#SBATCH --cpus-per-task={cpus}
+#SBATCH --mem={mem}
+#SBATCH --array=0-{last}%{max_parallel}
+#SBATCH --output=logs/%A_%a.out
+# One array task = one bundle task. Submitted by launch.sh from the bundle dir.
+set -euo pipefail
+cd "$SLURM_SUBMIT_DIR"
+
+# this job's end time, for pipekit's timeouts (squeue is not in the image, so read it here)
+to_s() {{ local t=$1 d=0 a b c; [[ $t == *-* ]] && {{ d=${{t%%-*}}; t=${{t#*-}}; }}
+  IFS=: read -r a b c <<< "$t"; [ -z "${{c:-}}" ] && {{ c=$b; b=$a; a=0; }}
+  echo $(( ((10#$d*24 + 10#$a)*60 + 10#$b)*60 + 10#$c )); }}
+LEFT=$(squeue -h -j "$SLURM_JOB_ID" -o %L 2>/dev/null || true)
+if [[ "$LEFT" =~ ^[0-9] ]]; then export PIPEKIT_DEADLINE=$(( $(date +%s) + $(to_s "$LEFT") )); fi
+
+export PIPEKIT_PYTHON={python} DFC_BIN={dfc_bin}
+export SCRATCH={scratch}/pipekit-$SLURM_JOB_ID-$SLURM_ARRAY_TASK_ID RESULTS="$SLURM_SUBMIT_DIR/results"
+mkdir -p "$SCRATCH"
+trap 'rm -rf "$SCRATCH"' EXIT
+{wrap_lines}
+echo "task $SLURM_ARRAY_TASK_ID on $(hostname) CUDA_VISIBLE_DEVICES=${{CUDA_VISIBLE_DEVICES:-unset}} deadline=${{PIPEKIT_DEADLINE:-none}}"
+./run_one.sh "$SLURM_ARRAY_TASK_ID"
+"""
+
+IMAGE_HASH = """IMAGE={image}
 [ "$(sha256sum "$IMAGE" | cut -d' ' -f1)" = {image_sha256} ] || {{ echo "image sha256 mismatch: $IMAGE" >&2; exit 1; }}
-export DFC_ETC="$SCRATCH/dfc_etc"
+"""
+
+WRAP_SET = """export DFC_ETC="$SCRATCH/dfc_etc"
 mkdir -p "$DFC_ETC"
 export WRAP="apptainer exec {flags} --bind $DFC_ETC:{dfc_etc_dir} $IMAGE"
 """
 
 
-def _wrap_lines(target: Target) -> str:
+def _q(v) -> str:
+    return shlex.quote(str(v))
+
+
+def _image_hash(target: Target) -> str:
+    rt = target.runtime
+    if rt.get("kind", "venv") != "apptainer":
+        return ""
+    for k in ("image", "image_sha256"):
+        if k not in rt:
+            raise ValueError(f"target {target.name}: runtime.{k} is required for kind apptainer")
+    return IMAGE_HASH.format(image=_q(rt["image"]), image_sha256=_q(rt["image_sha256"]))
+
+
+def _wrap_lines(target: Target, check_image: bool) -> str:
     """
-    shell lines that make run_one.sh run pipekit inside the target's runtime ("" for a plain venv)
+    shell lines that make run_one.sh run pipekit inside the target's runtime ("" for a plain venv).
+    check_image=False: only set IMAGE (the hash was checked once at submit time).
     """
     rt = target.runtime
     kind = rt.get("kind", "venv")
     if kind == "venv":
         return ""
-    if kind == "apptainer":
-        for k in ("image", "image_sha256"):
-            if k not in rt:
-                raise ValueError(f"target {target.name}: runtime.{k} is required for kind apptainer")
-        return IMAGE_CHECK.format(
-            image=shlex.quote(str(rt["image"])),
-            image_sha256=shlex.quote(str(rt["image_sha256"])),
-            flags=" ".join(rt.get("flags", [])),
-            dfc_etc_dir=(Path(rt["dfc_bin"]).parent / "etc" / "hailo" / "dfc").as_posix(),
-        )
-    raise ValueError(f"target {target.name}: unknown runtime kind {kind!r}")
+    if kind != "apptainer":
+        raise ValueError(f"target {target.name}: unknown runtime kind {kind!r}")
+    head = _image_hash(target) if check_image else f"IMAGE={_q(rt['image'])}\n"
+    return head + WRAP_SET.format(
+        flags=" ".join(rt.get("flags", [])),
+        dfc_etc_dir=(Path(rt["dfc_bin"]).parent / "etc" / "hailo" / "dfc").as_posix(),
+    )
 
 
-def _render(bdir: Path, target: Target, src: dict, n: int) -> None:
+def _render(bdir: Path, target: Target, src: dict, n: int, bundle_id: str) -> None:
     (bdir / "run_one.sh").write_text(RUN_ONE.format(pkg_parent=Path(src["path"]).parent.as_posix()))
-    kind = target.launch["kind"]
+    L, rt, kind = target.launch, target.runtime, target.launch["kind"]
     if kind == "local":
-        text = LAUNCH_LOCAL.format(
-            name=target.name, n=n, last=n - 1, parallel=int(target.launch.get("parallel", 1)),
-            python=shlex.quote(str(target.runtime["python"])),
-            dfc_bin=shlex.quote(str(target.runtime["dfc_bin"])),
-            scratch=shlex.quote(str(target.launch.get("scratch", "/tmp"))),
-            wrap_lines=_wrap_lines(target),
-        )
+        files = {"launch.sh": LAUNCH_LOCAL.format(
+            name=target.name, n=n, last=n - 1, parallel=int(L.get("parallel", 1)),
+            python=_q(rt["python"]), dfc_bin=_q(rt["dfc_bin"]), scratch=_q(L.get("scratch", "/tmp")),
+            wrap_lines=_wrap_lines(target, check_image=True),
+        )}
+    elif kind == "slurm":
+        missing = [k for k in ("account", "partition", "qos", "time", "gres", "cpus", "mem") if k not in L]
+        if missing:
+            raise ValueError(f"target {target.name}: launch.{missing} required for kind slurm")
+        max_parallel = int(L.get("max_parallel", n))
+        files = {
+            "launch.sh": LAUNCH_SLURM_SUBMIT.format(
+                name=target.name, n=n, max_parallel=max_parallel, image_hash=_image_hash(target)),
+            "launch.sbatch": LAUNCH_SLURM_SBATCH.format(
+                job_name=bundle_id[-6:], account=L["account"], partition=L["partition"], qos=L["qos"],
+                time=L["time"], gres=L["gres"], cpus=int(L["cpus"]), mem=L["mem"],
+                last=n - 1, max_parallel=max_parallel,
+                python=_q(rt["python"]), dfc_bin=_q(rt["dfc_bin"]), scratch=_q(L.get("scratch", "/tmp")),
+                wrap_lines=_wrap_lines(target, check_image=False)),
+        }
     else:
-        raise NotImplementedError(f"launch kind {kind!r}: the slurm launcher comes with step 5")
-    (bdir / "launch.sh").write_text(text)
-    for f in ("run_one.sh", "launch.sh"):
-        (bdir / f).chmod(0o755)
-
+        raise ValueError(f"target {target.name}: unknown launch kind {kind!r}")
+    for name, text in files.items():
+        (bdir / name).write_text(text)
+        (bdir / name).chmod(0o755)
 
 # ---------- build ----------
 def build_bundle(
@@ -295,7 +363,7 @@ def build_bundle(
             "ledger": str(ledger.path),
             "tasks": tasks,
         }, indent=2))
-        _render(staging, target, src, len(tasks))
+        _render(staging, target, src, len(tasks), bundle_id)
         write_sha256sums(staging)
         os.rename(staging, bdir)
     except BaseException:

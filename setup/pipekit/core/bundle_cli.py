@@ -1,7 +1,7 @@
 """
 CLI: bundle (VM 102), task-run (target host, called by run_one.sh), ingest (VM 102).
 """
-import argparse
+import argparse, dataclasses
 import json
 from pathlib import Path
 
@@ -25,11 +25,21 @@ class BundleCommand(Command):
         parser.add_argument("--limit", type=int)
         parser.add_argument("--label", action="append", default=[], help="repeatable; default: all eligible")
         parser.add_argument("--allow-dirty", action="store_true")
+        parser.add_argument("--qos", help="override launch.qos, e.g. normal")
+        parser.add_argument("--time", help="override launch.time, e.g. 00:50:00")
+        parser.add_argument("--max-parallel", type=int, help="override launch.max_parallel")
+         
 
     def run(self, args: argparse.Namespace) -> int:
         settings = load_settings(args.env)
         out = args.out or settings.artifact_root / "bundles"
-        bdir = build_bundle(Ledger(args.ledger), load_target(args.target), settings.artifact_root,
+        target = load_target(args.target)
+        over = {k: v for k, v in (("qos", args.qos), ("time", args.time),
+                                  ("max_parallel", args.max_parallel)) if v is not None}
+        if over:                                   # recorded in bundle.json via target.raw
+            launch = {**target.launch, **over}
+            target = dataclasses.replace(target, launch=launch, raw={**target.raw, "launch": launch})        
+        bdir = build_bundle(Ledger(args.ledger), target, settings.artifact_root,
                             out, args.limit, args.label, args.allow_dirty)
         meta = json.loads((bdir / "bundle.json").read_text())
         print(json.dumps({"bundle": str(bdir), "tasks": [t["label"] for t in meta["tasks"]],
