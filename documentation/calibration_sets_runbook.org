@@ -1,0 +1,244 @@
+#+TITLE: Runbook: recording calib_01 and building the calibration and probe sets
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-11-29 Sun>
+#+FILETAGS: :calibration:capture:runbook:pipekit:dfc:
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+Related: [[file:claude/pilot_data_and_calibration.org]] (calibration spec, 2026-11-10),
+[[file:claude/capture_setup_2026-11-24.org]] (locked capture settings, rotation, framing),
+[[file:session_log_2026-11-28.org]] (=CalibSet= format and store), [[file:hpc_runbook.org]] (sweeps).
+Conventions: "(confirm)" marks something not yet verified; "(decide)" a design choice still open.
+Run on VM 102 (=capstone-ws=) unless a step says otherwise.
+
+*Status.* Part A (recording) can be done now with =record.py=. Part B (building real sets) needs
+a builder that does not exist yet: only =calib-synthetic= is implemented. Part B gives the design
+to agree on and the commands the builder is expected to have.
+
+* 0. What a calibration set is here
+| Item | Value |
+|------+-------|
+| Use | DFC =optimize()= statistics, Bias Correction, QFT, AdaRound (=calib_set=); gates and SNR (=probe_set=) |
+| Sizes | calibration 1,024 frames (=calibset_size=, fixed for every level); probe 32 frames |
+| Format | =/data/calib/<set_key>/frames.npy= + =calib.json= (marker, written last); =/data/probe/<set_key>/= the same |
+| Content | uint8, NHWC, the model's input size, pixel values 0-255; normalization is done by the model script |
+| Key | content hash: a rebuild from the same frames and parameters gives the same key ("created": false) |
+| Source | calibration sessions only (=calib_01=, ...). Never evaluation sessions, never pilot recordings |
+| Probe | frames from takes *not* used for calibration (=optimize_resolve= refuses any overlap) |
+Sets needed (one calibration + one probe per input size and preprocessing):
+| Model | Input | Preprocessing |
+|-------+-------+---------------|
+| yolov8n / s / m pose | 640x640 | rotate upright, letterbox, pad 114, centred |
+| rtmpose_m_halpe26 | 256x192 | rotate upright, person crop from detector box, affine warp |
+| rtmw_l | 384x288 | same as RTMPose, larger crop |
+
+* Part A. Recording calib_01
+** A.1 Before the session
+#+begin_src sh
+cd ~/scripts/capstone_vision/setup          # record.py and capstone_tools (confirm path), env: capture
+python tests/test_take_status.py            # take_status unit tests: all pass
+python cli.py probe                         # front .103 and side .102 ONLINE, ARP MACs match
+python cli.py stream --cam front,side --seconds 10 --encoded    # 30.0 fps, 0 dropped, ~128 Mbps each
+#+end_src
+A 100 Mbit/s link shows up only under load (capture_setup, section 6). If =stream= drops frames,
+reconnect the camera and repeat before recording.
+
+Room and rig (locked, capture_setup section 2):
+| Setting | Value |
+|---------+-------|
+| Exposure / ISO | 5,000 µs / ISO 150 |
+| White balance / focus | 5,600 K / 116 |
+| Lights | two Halo 300x, 100 %, 5,600 K, out of both frames; room lights off |
+| Rotation | front =cw=, side =cw= (=transpose=1=) |
+| Mark | tape at the mark centre; stay centred for front-facing moves |
+Any light move changes brightness by 8-18 luma: re-run the flicker probe before recording.
+
+** A.2 Session file
+#+begin_src sh
+python record.py --write-template sessions/calib_01.yaml
+$EDITOR sessions/calib_01.yaml
+#+end_src
+Session level: =session: calib_01=, =kind: calibration=, subject =P01=, cameras =front=, =side=
+with rotation =cw=, lighting preset, lux at the mark (Sekonic), the locked capture settings,
+=root: /data/corpus=.
+Take level (one entry per take): move, song and BPM, facing camera, grid cell, seconds, outfit
+(=top=, =bottom=, =shoes= with =type=, =sole_color=, =upper_color=), notes.
+
+** A.3 Take plan (decide)
+Proposed: 12 takes of 30 s. Takes 1-10 feed calibration, takes 11-12 are held out for the probe.
+| Take | Move | Facing | Shoes | Feeds |
+|------+------+--------+-------+-------|
+| 1 | standing still, flat; rise to toes, hold, lower (x2) | front | dance | calibration |
+| 2 | same as 1 | side | sneaker | calibration |
+| 3 | bachata basic | front | dance | calibration |
+| 4 | bachata basic | 45 degrees | sneaker | calibration |
+| 5 | bachata side step | front | dance | calibration |
+| 6 | salsa basic (on1) | front | sneaker | calibration |
+| 7 | salsa basic | side | dance | calibration |
+| 8 | turns (single, both directions) | front | dance | calibration |
+| 9 | footwork: heel / toe taps, foot turned in and out | front | sneaker | calibration |
+| 10 | free combination, includes a back-facing turn | mixed | dance | calibration |
+| 11 | bachata basic + tiptoe holds | front | sneaker | probe |
+| 12 | salsa basic + turn | 45 degrees | dance | probe |
+Rules behind the plan:
+- Calibration should cover what the models will see in evaluation: the foot states (flat,
+  tiptoe, heel up, foot turned), both dance styles, every facing, both shoe types, both cameras.
+- Change outfits between takes, never within one.
+- The probe takes contain the same kinds of content but different takes, so the probe measures
+  the model on frames it was not calibrated on.
+- Frame budget: 10 takes x 30 s x 2 cameras at a 0.5 s stride gives about 1,160 candidate frames
+  (estimate), enough for 1,024 after trimming and the person filter.
+
+** A.4 Scratch take (check the recorder end to end)
+#+begin_src sh
+python record.py --config sessions/calib_01.yaml --take 1 --seconds 10 --root /data/scratch
+echo $?                                           # 0 = ok, 2 = degraded, 1 = failed
+d=$(ls -dt /data/scratch/calibration/calib_01_T01_* | head -1)
+jq '{status, stop_reason, take_status, summary: (.summary | map_values({rgb_frames, rgb_gaps, depth_frames, depth_gaps, rgb_skipped_to_I, error}))}' $d/manifest.json
+#+end_src
+Pass: exit 0, =status ok=, gaps 0 on both cameras, =rgb_frames= about 300 per camera. Field names
+under =take_status= follow the new =take_status()= (confirm with =jq 'keys' $d/manifest.json=).
+Then delete it: =rm -r $d=.
+
+** A.5 Record the takes
+#+begin_src sh
+for t in $(seq 1 12); do
+  python record.py --config sessions/calib_01.yaml --take $t
+  rc=$?; echo "take $t exit $rc"
+  [ $rc -eq 0 ] || break                          # degraded or failed: look before going on
+done
+#+end_src
+Recording one take at a time by hand is fine too; the loop only stops on the first problem.
+On exit 2 (degraded) or 1 (failed): read the take's =manifest.json=, fix the cause, and re-record
+*the same take number*. Keep the bad folder for the record, but mark it (next step), so the builder
+never reads it.
+
+** A.6 Check every take
+#+begin_src sh
+python - <<'EOF'
+import json, glob, os
+for m in sorted(glob.glob("/data/corpus/calibration/calib_01_T*/manifest.json")):
+    j = json.load(open(m))
+    cams = {c: (s.get("rgb_frames"), s.get("rgb_gaps"), s.get("depth_gaps"), s.get("error"))
+            for c, s in j.get("summary", {}).items()}
+    print(os.path.basename(os.path.dirname(m)), j.get("status"), j.get("stop_reason"), cams)
+EOF
+ls -d /data/corpus/calibration/calib_01_T*/ | while read d; do
+  [ -f "$d/manifest.json" ] || echo "INCOMPLETE (no manifest): $d"
+done
+#+end_src
+Decoded frame count must equal the =rgb.csv= rows and =rgb_frames= (pilot spec, indexing rules):
+#+begin_src sh
+for d in /data/corpus/calibration/calib_01_T*/; do for c in front side; do
+  n=$(ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 $d/$c/rgb.h265)
+  r=$(( $(wc -l < $d/$c/rgb.csv) - 1 ))
+  m=$(jq ".summary.$c.rgb_frames" $d/manifest.json)
+  [ "$n" = "$r" ] && [ "$r" = "$m" ] && echo "ok   $n $(basename $d) $c" || echo "DIFF decoded=$n csv=$r manifest=$m $(basename $d) $c"
+done; done
+#+end_src
+A re-recorded take leaves two folders with the same take number. Record which one is used in
+=/data/corpus/calibration/calib_01_takes.txt= (one folder name per line, the chosen ones only).
+The builder reads that list, not a glob.
+
+** A.7 Upright spot check
+#+begin_src sh
+d=$(ls -d /data/corpus/calibration/calib_01_T03_* | tail -1)
+for c in front side; do
+  ffmpeg -loglevel error -y -i $d/$c/rgb.h265 -vf "select=eq(n\,300),transpose=1" -frames:v 1 /tmp/${c}_300.png
+done
+#+end_src
+Head up, feet inside the frame, dancer centred. Feet must never clip (capture_setup, section 7).
+
+* Part B. Building the sets (design to agree; builder not written)
+** B.1 Pipeline
+#+begin_src text
+takes list ──► frame selection ──► decode + rotate ──► YOLO: letterbox 640 ───────────► calib / probe sets (640)
+(A.6)          (stride, trim,       (ffmpeg / cv2)  └► detector boxes (FP32, once) ─► RTMPose crops 256x192, 384x288
+                quota, seed)                                                         ► calib / probe sets
+#+end_src
+One frame list is chosen first, and every model's set is built from it. Differences between
+models then come from preprocessing only, not from different frames.
+
+** B.2 Frame selection
+| Rule | Proposed value |
+|------+----------------|
+| Trim | start at the take's first RGB I-frame (=idx 0=, already written that way); drop the first and last 1 s (walking to and from the mark) |
+| Stride | every 15th frame (0.5 s) per camera |
+| Person filter | keep frames where the FP32 detector finds exactly one person above 0.5 confidence |
+| Quota | equal share per (take, camera); if a cell has too few frames, the rest is spread over the others |
+| Subsample to size | seeded random choice inside each cell (calibration seed 0, probe seed 1) |
+| Calibration | takes 1-10, 1,024 frames |
+| Probe | takes 11-12, 32 frames |
+| Item record | per frame: session, take folder, camera, =idx=, =seq=, =ts_host=, manifest sha256 |
+=CalibSet.items= holds the item records, so every frame is traceable to its take, and
+=refs()= gives the overlap check between calibration and probe for free.
+
+** B.3 YOLOv8 pose (640x640)
+Hailo model zoo =yolov8_pose= path (pilot spec, item 4):
+1. Decode the frame, =transpose=1= (cw): 1280x720 landscape → 720x1280 upright.
+2. Scale by 0.5 → 360x640, keeping the aspect ratio.
+3. Pad left and right to 640x640 with value 114, centred (140 px each side).
+4. RGB order, uint8, 0-255. The model script's normalization (mean 0, std 255) does the rest.
+Same as the ffmpeg recipe in the pilot spec, with =transpose=1= first and pad colour 0x727272.
+
+** B.4 RTMPose (256x192) and rtmw_l (384x288)
+Top-down models: the input is a person crop, not the full frame.
+1. Detector boxes: run an FP32 person detector once per selected frame (decide: the YOLOX-m from
+   rtmlib used in the pilot, or the FP32 YOLOv8 pose model's person box). Store the boxes with the
+   frame list, so every RTMPose set and the evaluation use the same boxes.
+2. Box to crop as mmpose does: centre and scale from the box, padding 1.25, aspect ratio of the
+   input (192/256 = 0.75), affine warp to 256x192 (384x288 for rtmw_l).
+3. Colour order and pixel range: uint8 0-255; the model script normalizes with mean
+   (123.675, 116.28, 103.53) and std (58.395, 57.12, 57.375). Whether the ONNX expects RGB or BGR
+   (confirm): run FP32 RTMPose on 20 crops in both orders and keep the order with the clearly
+   higher mean keypoint score.
+4. The same normalization line is in =optimize_synthetic.yaml= for rtmw_l with "confirm for RTMW":
+   check it the same way.
+
+** B.5 Checks before a set is used
+| Check | How | Pass |
+|-------+-----|------|
+| Overlap | =optimize_resolve= (=calib.refs() & probe.refs()=) | empty |
+| Shapes | =frames.npy= shape | (1024, H, W, 3) / (32, H, W, 3), uint8 |
+| Visual | 16 frames of each set saved as a contact sheet | upright, centred, padding 114 grey (YOLO); whole person inside the crop (RTMPose) |
+| FP32 sanity | FP32 ONNX on the probe set | YOLO: one person per frame; RTMPose: mean body score well above 0.5, foot points (Halpe 20-25) near the body score |
+| Distribution | per-set mean / std per channel | close to the evaluation footage (no grossly different exposure) |
+| Rebuild | run the builder twice | same =set_key= ("created": false) |
+
+** B.6 Expected commands (once the builder exists)
+#+begin_src sh
+# 1. frame list + detector boxes (once for calib_01)
+python -m pipekit calib-select --takes /data/corpus/calibration/calib_01_takes.txt \
+  --calib-takes 1-10 --probe-takes 11-12 --stride 15 --trim-s 1 --calib-n 1024 --probe-n 32 \
+  --out /data/calib_lists/calib_01.json
+# 2. one set per input size / preprocessing
+python -m pipekit calib-build --list /data/calib_lists/calib_01.json --prep yolo_letterbox --size 640x640
+python -m pipekit calib-build --list /data/calib_lists/calib_01.json --prep topdown_crop  --size 256x192
+python -m pipekit calib-build --list /data/calib_lists/calib_01.json --prep topdown_crop  --size 384x288
+# prints {"calibration": "<key>", "probe": "<key>", "created": true} per call
+#+end_src
+Names and flags are a proposal for the design review, not an implemented interface.
+
+** B.7 Using the sets
+1. Copy =config/optimize_synthetic.yaml= to =config/optimize_calib01.yaml=: same structure, the real
+   =calib_set= / =probe_set= keys per model, the real grid (proposal: every model's L0 r0 control
+   first, then levels 0-4 at ratios 0, 0.3, 0.6 for the primary grid).
+2. New ledger: =/data/ledgers/optimize_calib01.json= (never mix synthetic and real records in one
+   ledger).
+3. Before the first real run: the deferred schema 3 changes (split key with onnx versions, worker
+   hash in the optimize record key).
+4. L0 and L1 on VM 102 (=pipekit run=); levels 2-4 on the HPC (=hpc_runbook.org=, section 3).
+
+* Decisions open
+- [ ] (decide) Take plan A.3: number of takes, moves, which takes are held out for the probe.
+- [ ] (decide) Stride 0.5 s and trim 1 s (B.2).
+- [ ] (decide) Detector for RTMPose crops: rtmlib YOLOX-m or the FP32 YOLOv8 person box. It must
+  match the detector used in evaluation and on the edge.
+- [ ] (decide) Person filter threshold (0.5) and what to do with frames that have no detection.
+- [ ] (confirm) RTMPose / RTMW input colour order and normalization (B.4).
+- [ ] (confirm) Exact =take_status= field names in the manifest (A.4).
+
+* Activity Log
+| Date       | Entry |
+|------------+-------|
+| 2026-11-29 | Runbook written: recording part ready; builder design for review |
