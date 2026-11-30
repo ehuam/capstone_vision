@@ -1,0 +1,33 @@
+### Project Abstract
+
+Real-time human pose estimation provides feedback and recognition of human movements, this project focuses its
+attention on dance. Available architectures assume power-intensive, server-class GPUs with features not usually included
+in edge processing units.
+
+This project investigates the relationships between spatial tracking fidelity, inference throughput, and power
+efficiency when compressing pretrained 2D human pose models (YOLOv8-pose variants and RTMPose/RTMW whole-body
+architectures) onto a 26-TOPS Hailo-8 edge accelerator.
+
+Using a purpose-built sequential and atomic pipeline (`pipekit`) alongside a dual-camera Luxonis OAK-D S2 PoE
+stereo-depth rig, we capture a domain-specific corpus of Latin dance movements (Bachata and Salsa) characterized by
+rapid footwork and rotational self-occlusion.
+
+Because the Hailo Dataflow Compiler (DFC) cannot natively map transformer-style coordinate classification (SimCC) heads,
+we partition RTMPose architectures at exact tensor boundaries into a Hailo-8 convolutional backbone and a lightweight
+host CPU tail with zero numerical divergence.
+
+Models are systematically swept across DFC optimization levels (0–4, utilizing CPU for baseline PTQ and NVIDIA A100 HPC
+nodes for Quantization-Aware Fine-Tuning and AdaRound) and 4-bit weight compression ratios (0.0, 0.3, 0.6).
+
+Finally, 2D keypoints from the edge-deployed `.hef` binaries are projected into aligned stereo-depth maps to evaluate 3D
+millimeter deviation, frame-to-frame temporal jitter, latency percentiles, and power consumption against FP32 and
+edge-CPU baselines.
+
+
+
+
+
+
+
+
+
