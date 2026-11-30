@@ -1,0 +1,69 @@
+
+**1. Compiler Partitioning & Resource Bottlenecks (Compile Records & Profiler HTMLs)**
+
+* **Where is the exact hardware bottleneck for each pose architecture?**
+By querying your `compile.json` and `hailo.context_util` tables, you can compare whether YOLOv8n (2 contexts) and
+RTMPose-m (3 contexts) are bottlenecked by **control utilization (~60% multi-context cap)**, **compute MACs**, or
+**on-chip SRAM weight memory**.
+
+
+* **Does 4-bit weight compression actually save execution contexts?**
+Your initial synthetic compiles showed that a 0.3 4-bit weight ratio reduced RTMPose-m inter-context bandwidth by ~6%
+(4.36 to 4.08 Mbps/frame) but failed to reduce the context count from 3 to 2. You can query whether pushing to a **0.6
+ratio** drops context counts—which is the primary driver of hardware FPS gains.
+
+
+* **What is the true cost-benefit of `compiler_optimization_level=max` vs. `default`?**
+Your Halpe26 analysis showed `max` collapsed 3 contexts into 1 (yielding an estimated 724 FPS and 10.5 ms latency) while
+reducing profiler parameter counts by 4.8% (13.92M to 13.25M). You can diff the compiled HAR layer lists to verify *how*
+`max` fused/folded layers to achieve single-context placement.
+
+
+
+**2. Layer-Level Quantization Sensitivity (Optimize Records & DFC Logs)**
+
+* **Which specific layers absorb 4-bit quantization, and why does RTMPose degrade faster?**
+In Phase 0, requesting a 0.3 4-bit ratio placed 4-bit weights into 6 layers on YOLOv8n (achieving 0.31) versus just **2
+massive layers** (`conv36` and `conv41`) on RTMPose-m (achieving 0.30), resulting in a sharp drop in output SNR (~5.0 dB
+vs. 8–23 dB on YOLOv8n). Inspecting `four_bit_layers` and Layer Noise Analysis logs across your existing records can
+reveal whether depthwise separable convolutions or attention-adjacent layers are driving this sensitivity.
+
+
+* **Which prediction head branch is most vulnerable to quantization noise?**
+Across your YOLOv8n Level 0, 1, and 2 runs, the **keypoint regression outputs** consistently exhibited the lowest
+Signal-to-Noise Ratio (SNR) across all strides (strides 8, 16, and 32) compared to bounding-box and objectness-score
+branches. Quantifying this gap across optimization levels demonstrates empirically *why* pose estimation degrades faster
+under PTQ than standard object detection.
+
+
+
+**3. Compute Scaling, Memory Footprints, & Pipeline Overhead (Run Telemetry & HPC Logs)**
+
+* **How does optimization compute time and memory scale across model families and algorithms?**
+You already have exact empirical scaling data from your HPC and VM 102 runs: QFT (Level 2) scales super-linearly with
+GPU acceleration (7.6× speedup on A100 vs. CPU, 173 ms/step vs. 3 s/step), whereas AdaRound (Level 3) scales
+per-convolutional-layer (26.6 s/layer on YOLOv8n vs. 44.2 s/layer on YOLOv8s) with CPU-bound setup gaps between
+layers. Meanwhile, Bias Correction (Level 1) creates massive temporary disk spikes (18.45 GB announced / ~11 GB peak
+observed on disk) and Layer Noise Analysis remains strictly CPU-bound.
+
+
+* **How much numeric drift do hardware math defaults (TF32 vs. FP32) introduce relative to quantization error?**
+Your A100 investigation proved that NVIDIA's default TF32 matrix math introduces ~`1e-3` to `4e-3` relative error—enough
+to trip a `1e-4` normalization gate, yet orders of magnitude smaller (~0.01 dB shift) than actual INT8 quantization
+noise (1.6%–10% signal energy). Documenting this bounds the numerical uncertainty of your GPU-accelerated fine-tuning
+pipeline.
+
+
+
+**4. Edge Latency Budget & Capture Data Integrity (VM 103 & Capture Manifests)**
+
+* **Does the end-to-end edge pipeline fit inside a 33.3 ms (30 FPS) dual-camera frame budget?**
+Using your compiled `.hef` artifacts on VM 103 (`hailortcli benchmark`), you can immediately measure real silicon
+latency against the 10.5 ms profiler estimate and combine it with host-side preprocessing (letterbox/affine warp), host
+ONNX tail execution (~18M MACs), and SimCC decoding to verify real-time dual-camera viability.
+
+
+* **Are there capture or codec artifacts that could masquerade as model jitter?**
+Using your recorded pilot and `calib_01` manifests (`rgb.csv` and `depth.csv`), you can verify frame-count consistency,
+VBR bitrate variance, and whether the 1-second H.265 GOP interval introduces any periodic 1 Hz keypoint jitter in FP32
+reference tracks before evaluating quantized models.
