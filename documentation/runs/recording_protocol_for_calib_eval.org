@@ -1,0 +1,262 @@
+#+TITLE: Recording protocol: bachata calibration and evaluation sessions
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-11-30 Mon>
+#+FILETAGS: :capture:calibration:evaluation:protocol:
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+Related: [[file:calibration_sets_runbook.org]] (recording commands, set builder design; this protocol
+replaces its take plan A.3), [[file:claude/capture_setup_2026-11-24.org]] (locked settings, framing),
+[[file:claude/pilot_data_and_calibration.org]] (on-disk contract, calibration spec),
+[[file:claude/capstone_proposal.org]] (Phase 1 corpus, Phase 3 edge, Phase 4 metrics).
+Conventions: "(decide)" marks a choice still open; "(confirm)" something not yet verified;
+"(estimate)" a number not measured.
+Supersedes the first version of this file (same date): salsa, sneakers, outfit changes, the cap
+and the foot-states take are dropped.
+
+* 1. Decisions
+| Item | Decision | Why |
+|------+----------+-----|
+| Genre | bachata only | halves the workload; one song, one BPM |
+| Moves | basic, turns (left and right), grapevine with a level drop | basic = baseline; turn and grapevine = the two harder movement types |
+| Take unit | one move type per take, in a fixed 5-measure structure | move label comes from the take entry; phrases sit at known positions |
+| Repeats in a take | each move twice: once isolated (after still), once natural (after half a basic) | at least one complete instance is guaranteed; isolated vs natural is a comparison in itself |
+| Song | "Dancing in the Moonlight", Prince Royce (2025), 135 BPM (Rekordbox) | same song from the start in every take keeps movement speed comparable |
+| Start | Enter on the laptop, play on the earphones; no song-start marker recorded | simple; dance onset is found offline from motion |
+| Duration | =seconds: 60= for every take | covers warm-up, walk, still, sway and 5 measures with margin |
+| Outfit | same shirt, same pants, dance shoes pair A in both sessions | jitter study: hold appearance fixed first, vary it later only if warranted |
+| Facings | calibration F, D, S; evaluation F, D | see section 4 |
+| Sessions | calib_01 (calibration + probe take), eval_01 (another day) | sets never share takes or sessions |
+
+* 2. Fixed conditions
+| Condition | Value |
+|-----------+-------|
+| Subject | P01 |
+| Shirt, pants | the same in both sessions (record in the session file) |
+| Shoes | dance shoes, pair A (pairs B, C spare) |
+| Song | "Dancing in the Moonlight", Prince Royce (2025), from 0:00, 135 BPM |
+| Capture | 5,000 µs / ISO 150 / 5,600 K / focus 116, H.265 20 Mbps, front and side =cw= (capture_setup) |
+| Lights | two Halo 300x, 100 %, 5,600 K, out of frame; room lights off |
+| Laptop | about 4 ft from the taped mark |
+Any light move: re-run the flicker probe before recording.
+
+* 3. Take structure
+** 3.1 Timeline
+#+begin_example
+Enter (laptop) | play (earphones) | walk to mark | still ~5 s | sway (<10 s) | beat drop: M1 .. M5 | still until the end
+               |<----------------- song intro (~20 s) ----------------->|
+#+end_example
+- The recorder needs about 5 s (preflight, warm-up, link check) before the first frame is written,
+  so the walk may fall partly before the recording starts (estimate; check on the scratch take).
+- At least about 2 s of the still segment is captured in every take: the zero-motion reference
+  for jitter.
+- After M5, stand still until the recorder stops. Never Ctrl-C: =take_status= marks an
+  interrupted take as failed.
+
+** 3.2 Measures
+One measure = 8 counts (basic: 4 counts left, 4 counts right); half a measure = 4 counts.
+| Measure | Counts 1-4 | Counts 5-8 | Purpose |
+|---------+------------+------------+---------|
+| M1 | basic | basic | baseline in every take |
+| M2 | still | move A | run 1, isolated |
+| M3 | still | move B | run 1, isolated |
+| M4 | half basic | move A | run 2, natural |
+| M5 | half basic | move B | run 2, natural |
+
+| Take type (=move=) | Move A | Move B |
+|--------------------+--------+--------|
+| =basic= | half basic | half basic |
+| =turns= | left turn | right turn |
+| =grapevine= | grapevine left with level drop | grapevine right with level drop |
+The grapevine goes left then right, so the dancer ends on the mark.
+
+** 3.3 Timing at 135 BPM
+| Unit | Duration |
+|------+----------|
+| count | 0.444 s |
+| half measure (4 counts) | 1.78 s |
+| measure (8 counts) | 3.56 s |
+| M1-M5 | 17.8 s |
+| whole take (warm-up 5, walk 3, still 5, sway <10, M1-M5, end still) | about 41 s (estimate) |
+=seconds: 60= leaves about 19 s of margin. Disk: about 0.8 GB per take for both cameras
+(47 GB/h, estimate).
+
+** 3.4 Labels in the session file
+=moves= lists the segments in order. After =sway= every label is 4 counts.
+| =move= | =moves= |
+|--------+---------|
+| =basic= | still, sway, basic_half, basic_half, still, basic_half, still, basic_half, basic_half, basic_half, basic_half, basic_half |
+| =turns= | still, sway, basic_half, basic_half, still, turn_left, still, turn_right, basic_half, turn_left, basic_half, turn_right |
+| =grapevine= | still, sway, basic_half, basic_half, still, grapevine_left_drop, still, grapevine_right_drop, basic_half, grapevine_left_drop, basic_half, grapevine_right_drop |
+
+* 4. Facings
+Facing is the dancer's chest direction (=orientation= in the session file). Both cameras record
+every take.
+| Code | Dancer faces | Front camera sees | Side camera sees |
+|------+--------------+-------------------+------------------|
+| F | the front camera | frontal | profile |
+| D | halfway between the cameras | oblique | oblique |
+| S | the side camera | profile (other side) | frontal |
+- Calibration: F, D, S (everything either camera can see).
+- Evaluation: F, D (the front camera is the primary camera for results; S mirrors F for the side
+  camera). Back-facing views occur inside the turns.
+
+* 5. calib_01
+| Take | Block | Facing | Move | Role |
+|------+-------+--------+------+------|
+| 1 | 1 | F | basic | calibration |
+| 2 | 1 | F | turns | calibration |
+| 3 | 1 | F | grapevine | calibration |
+| 4 | 2 | D | grapevine | calibration |
+| 5 | 2 | D | turns | calibration |
+| 6 | 2 | D | basic | calibration |
+| 7 | 3 | S | basic | calibration |
+| 8 | 3 | S | turns | calibration |
+| 9 | 3 | S | grapevine | calibration |
+| 10 | 4 | D | turns | probe |
+- Order reverses in block 2, so position in the session does not line up with one move.
+- Take 10 never feeds calibration. The probe set is needed by the optimize gates (normalization,
+  SNR), so it must exist before the first real optimize job; record it in the same sitting.
+- Candidate frames: takes 1-9, about 33 s usable (still, sway, dance) x 30 fps x 2 cameras, about
+  17,800 (estimate). 1,024 needed: a 0.5 s stride (runbook B.2) gives about 1,190.
+- Time: 10 takes x about 2 min with resets, about 20-25 min. Disk about 8 GB.
+
+* 6. eval_01 (another day, same outfit and shoes)
+| Take | Block | Facing | Repeat | Move |
+|------+-------+--------+--------+------|
+| 1 | A | F | 1 | basic |
+| 2 | A | F | 1 | turns |
+| 3 | A | F | 1 | grapevine |
+| 4 | B | D | 1 | grapevine |
+| 5 | B | D | 1 | turns |
+| 6 | B | D | 1 | basic |
+| 7 | C | F | 2 | turns |
+| 8 | C | F | 2 | grapevine |
+| 9 | C | F | 2 | basic |
+| 10 | D | D | 2 | basic |
+| 11 | D | D | 2 | grapevine |
+| 12 | D | D | 2 | turns |
+- Each move appears 2 takes x 2 runs = 4 times per facing.
+- Frames, front camera: 12 x 60 s x 30 fps = 21,600; the side camera the same.
+- Time about 25-30 min; disk about 9.5 GB.
+Repeats do not make the configuration comparison fairer (every configuration processes the same
+frames: a paired comparison). They give several samples per move and facing, so per-move results
+carry a spread.
+
+* 7. Sets
+| Set | Source | Size | Used for |
+|-----+--------+------+----------|
+| Calibration | calib_01 takes 1-9 | 1,024 frames | DFC =optimize()= statistics, bias correction, QFT, AdaRound |
+| Probe (held out) | calib_01 take 10 | 32 frames | optimize gates and SNR; =optimize_resolve= refuses overlap with calibration |
+| Evaluation | eval_01, all takes | all frames | thesis results: jitter, fidelity, edge throughput |
+Frame selection, preprocessing and set format: calibration runbook, part B.
+Until segmentation exists (section 10), the builder trims by time: skip the first 5 s of each take
+(walk; estimate, confirm on the scratch take) and keep still, sway and dance frames. Low-motion
+frames belong in calibration too.
+
+* 8. Session file
+=sessions/calib_01.yaml=, =sessions/eval_01.yaml=. Precedence: command line > take entry > session.
+| Field | Level | Content |
+|-------+-------+---------|
+| =seconds=, =bpm= | session | 60; 135 |
+| =rig.song= | session | title, artist, year; copied into every manifest |
+| =move= | take | =basic=, =turns= or =grapevine= (part of the folder name) |
+| =moves= | take | segment labels in order (section 3.4) |
+| =orientation= | take | F, D or S (checked for calibration and evaluation sessions) |
+| =block= | take | 1-4 (calib_01), A-D (eval_01) |
+| =repeat= | take | 1 or 2 (eval_01 only) |
+| =role= | take | =calibration=, =probe= or =evaluation= |
+| =outfit= | take | top, bottom, shoes (=type: dance=, colours, =name: pair_A=); one YAML anchor reused |
+Folder: =/data/corpus/<kind>/<session>_T<take>_<move>_<UTC start>/=, e.g.
+=calib_01_T02_turns_20261201T...Z=.
+
+calib_01 session-level excerpt:
+#+begin_src yaml
+session: calib_01
+kind: calibration
+subject: P01
+lighting: halo100_5600
+seconds: 60
+bpm: 135                     # Rekordbox
+rig:
+  song: "Dancing in the Moonlight - Prince Royce (2025), from 0:00"
+  start: "Enter on the laptop ~4 ft from the mark; play on the earphones"
+#+end_src
+
+* 9. Procedure
+** 9.1 Before the session (VM 102)
+#+begin_src sh
+cd ~/scripts && source ~/envs/capture/bin/activate
+python tests/test_take_status.py
+python cli.py probe
+python cli.py stream --cam front,side --seconds 10 --encoded      # 30 fps, 0 dropped
+python -c "
+from pathlib import Path
+from capstone_tools import session as s
+cfg, _ = s.load(Path('sessions/calib_01.yaml'))
+for t in cfg.takes:
+    ts, e = s.resolve({}, cfg, t.take)
+    print(ts.take, ts.move, ts.orientation, ts.seconds, ts.bpm, e.role, e.block, len(e.moves))
+"
+#+end_src
+
+** 9.2 Scratch take
+#+begin_src sh
+python record.py --config sessions/calib_01.yaml --take 1 --seconds 10 --root /data/scratch
+d=$(ls -dt /data/scratch/calibration/calib_01_T01_* | head -1)
+jq '{status, reasons, summary: (.summary | map_values({rgb_span_s, depth_span_s, rgb_fps, depth_fps, rgb_gaps, depth_gaps}))}' $d/manifest.json
+#+end_src
+Pass: =status ok=, spans about 9-10 s on both streams and both cameras, gaps 0. Also note how many
+seconds of walking appear at the start (sets the builder's trim).
+
+** 9.3 Each take
+1. On the laptop: =python record.py --config sessions/calib_01.yaml --take N=.
+2. Play the song from 0:00 on the earphones; walk to the mark.
+3. Face the take's direction, feet flat, stand still about 5 s.
+4. Sway until the beat drops (under 10 s).
+5. M1-M5 (section 3.2), then stand still until the recorder stops.
+6. Back at the laptop: read the status. Exit 0 = ok; 2 = degraded; 1 = failed. On 1 or 2 re-record
+   the same take number; the note prompt is a good place to record a stumble.
+
+** 9.4 After the session
+- Check every take and decoded frame counts (runbook A.6).
+- Write =/data/corpus/calibration/calib_01_takes.txt= with the chosen folder per take.
+- Upright spot check (runbook A.7): head up, feet inside both frames, also during the grapevine.
+
+* 10. Segmentation (offline, later)
+No song marker is recorded. Segments are found roughly from motion:
+1. Still: near-zero keypoint motion after the walk.
+2. Dance onset: the first sustained stepping of the ankles and feet after the sway (in the sway
+   the weight shifts but the feet mostly stay planted).
+3. From the onset, a half-measure grid at 135 BPM (1.78 s) gives M1-M5; trim the edges of each
+   half measure slightly.
+4. Output per take: =segments.json= with label, start and end frame (a pipekit =segment= stage
+   feeding calibset sampling and analyze).
+Hardware frame sync (fsync) in later shoots aligns the cameras, not the music; this method stays.
+
+* 11. Code changes for this protocol
+| File | Change | Status |
+|------+--------+--------|
+| =record.py= | depth loop sets =dfirst= / =dlast=; summary writes =rgb_span_s=, =depth_span_s= (what =take_status= reads) | diff given 2026-11-30 |
+| =capstone_tools/models/session.py= | =FACINGS=, =ROLES=; =Take.block=, =repeat=, =role=; =SessionConfig.seconds=, =bpm=; orientation check; =_LABEL= =A-Za-z= | diff given 2026-11-30 |
+| =sessions/calib_01.yaml= | rewritten to section 5 | given 2026-11-30 (set =bpm: 135=, song, shirt, pants, shoe colours) |
+| =sessions/eval_01.yaml= | section 6 | to write |
+| =capstone_tools/session.py= | remove dead =take_entry()=, =validate()=, =check_required()= (grep for callers first) | later |
+| pipekit =calib-select= / =calib-build= | real set builder (runbook B.6), time trim until segmentation exists | next blocker |
+
+* 12. Open items
+- [ ] Apply the diffs; scratch take passes (9.2).
+- [ ] Fill shirt, pants and shoe colours in both session files.
+- [ ] (confirm) Grapevine keeps the feet inside both frames at the mark.
+- [ ] (confirm) Seconds of walk at the start of a take (builder trim).
+- [ ] Record calib_01 (10 takes, probe included).
+- [ ] Design and build =calib-select= / =calib-build=; ship calibration and probe sets to the GPU.
+- [ ] Write =eval_01.yaml=; record eval_01 on another day.
+- [ ] Segment stage (section 10).
+
+* Activity Log
+| Date       | Entry |
+|------------+-------|
+| 2026-11-30 | First version: bachata and salsa, five moves per genre, outfit and shoe changes, foot-states take, edge evaluation plan |
+| 2026-11-30 | Revised: bachata only; basic, turns, grapevine with drop; 5-measure take (baseline, isolated, natural); one outfit, shoe pair A; facings F/D/S calibration, F/D evaluation; calib_01 10 takes incl. probe, eval_01 12 takes; seconds 60 |
+| 2026-11-30 | Song fixed: "Dancing in the Moonlight", Prince Royce (2025), 135 BPM (Rekordbox) |
