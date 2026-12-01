@@ -2,9 +2,10 @@
 calib-check: run one FP32 model over one calibration or probe set and judge the set.
 
     yolov8_pose  letterboxed sets: frames with exactly one person
-    simcc        crop sets: keypoint scores with channels as stored and swapped (colour order),
-                 feet against body
-    any set      per-channel pixel mean and std (for the "close to evaluation footage" check)
+    simcc        crop sets: body score (unless the model's rule is off), feet against body,
+                 scores with channels as stored and swapped (information; warning if swapped wins)
+    any set      colour order: the model's declared order equals the set's recorded one;
+                 per-channel pixel mean and std (for the "close to evaluation footage" check)
 """
 from dataclasses import asdict
 from pathlib import Path
@@ -58,9 +59,12 @@ def check_simcc(model: PoseModel, frames: np.ndarray, rules: CheckRules
     swapped = _group_scores(model, frames[..., ::-1])
     margin = round(stored["body"] - swapped["body"], 4)
     results = {"stored_order": stored, "swapped_order": swapped, "order_margin": margin}
-    checks = {"body_score": stored["body"] >= rules.min_body_score,
-              "colour_order": margin >= rules.min_order_margin}
+    checks = {}
+    if rules.min_body_score is not None:
+        checks["body_score"] = stored["body"] >= rules.min_body_score
     warnings = []
+    if margin < 0:
+        warnings.append(f"channels swapped score higher than as stored (body {swapped['body']} > {stored['body']})")
     if "feet" in stored:
         ratio = round(stored["feet"] / stored["body"], 4) if stored["body"] > 0 else 0.0
         results["feet_body_ratio"] = ratio
@@ -76,6 +80,9 @@ def run_check(spec: ModelSpec, cs: CalibSet, set_dir: Path, rules: CheckRules,
         results, checks, warnings = check_yolo(model, frames, rules)
     else:
         results, checks, warnings = check_simcc(model, frames, rules)
+    set_colour = str(cs.preprocessing.get("color", "")).lower()
+    results["colour"] = {"model": spec.colour, "set": set_colour or None}
+    checks["colour_order"] = set_colour == spec.colour        
     results["pixels"] = pixel_stats(frames)
     return CheckRecord(
         schema=CHECK_SCHEMA, set_key=cs.set_key, role=cs.role, frames_sha256=cs.frames_sha256,
