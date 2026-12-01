@@ -33,6 +33,7 @@ from pipekit.models.optimize import (
     OptRunTelemetry,
 )
 from pipekit.models.stage import StageContext
+from pipekit.workflows.calib.check_store import require_checks
 from pipekit.workflows.calib.store import FRAMES, set_dir, verify_set
 
 from .record import build_optimize_record
@@ -109,6 +110,10 @@ class ResolveOptimize(Stage):
             raise ValueError(f"calib set has {calib.shape[0]} frames < calibset_size {p.calibset_size}")
         if overlap := calib.refs() & probe.refs():
             raise ValueError(f"{len(overlap)} frame(s) in both calib and probe sets, e.g. {sorted(overlap)[:3]}")
+        
+        tel.calib_checks = require_checks(root, p.model_name, split["source_sha256"],    # real sets only
+                                          {"calibration": calib, "probe": probe})
+         
         
         dfc_dir = ctx.work_dir / "dfc"
         dfc_dir.mkdir(parents=True, exist_ok=True)

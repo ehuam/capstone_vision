@@ -155,6 +155,7 @@ class OptResolveTelemetry(Telemetry):
     calib_set: str = ""
     probe_set: str = ""
     synthetic: Optional[bool] = None
+    calib_checks: dict = field(default_factory=dict)     # role -> {set, check, passed}; synthetic: passed None
     seconds: float = 0.0
 
 
