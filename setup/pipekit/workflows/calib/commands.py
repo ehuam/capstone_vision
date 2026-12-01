@@ -153,8 +153,8 @@ class CalibCheckCommand(Command):
         spec = ModelSpec.from_entry(args.model, entry, settings.model_cache)
         if not spec.onnx.is_file():
             raise FileNotFoundError(f"ONNX for {args.model} not found: {spec.onnx}")
-        rules = CheckRules.from_dict(raw.get("calib_check"))
-
+        rules = CheckRules.from_dict({**(raw.get("calib_check") or {}),           # file-wide rules,
+                                      **(entry.get("calib_check") or {})})       # then this model's
         split = root / "splits" / args.model / str(entry["split_key"]) / "split.json"
         if split.exists():                                        # same file the split was made from
             from pipekit.core.hashing import sha256_file
