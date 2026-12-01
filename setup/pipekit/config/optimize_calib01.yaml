@@ -48,7 +48,7 @@ models: # order = run order within a level
     calib_set: de8ba3ac4f5c172d
     probe_set: 2340c25ef7f884b9    
     normalization: { mean: [ 123.675, 116.28, 103.53 ], std: [ 58.395, 57.12, 57.375 ] }
-    onnx: rtmpose_m_halpe26.onnx      # (confirm file name)
+    onnx: rtmpose_m_halpe26_256x192_static.onnx
     adapter: simcc
     layout: halpe26    
   rtmw_l_384x288:
@@ -56,7 +56,7 @@ models: # order = run order within a level
     calib_set: cdad7ff026c4b296
     probe_set: b69688e8dd3221dd
     normalization: { mean: [ 123.675, 116.28, 103.53 ], std: [ 58.395, 57.12, 57.375 ] }   # confirm for RTMW (calib-check)
-    onnx: rtmw_l.onnx                 # (confirm file name)
+    onnx: rtmw_l_384x288_static.onnx
     adapter: simcc
     layout: wholebody133    
 
