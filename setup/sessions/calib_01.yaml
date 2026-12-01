@@ -11,6 +11,8 @@ kind: calibration            # pilot | calibration | evaluation
 subject: P01                 # subject code(s) only, e.g. P01 or P01,P02; names live outside git
 lighting: halo100_5600       # lighting preset label
 lux: null                    # Sekonic reading at the mark, if taken
+seconds: 60
+bpm: 135                     # specific to song listed below, "Dancing in the Moonlight - Price Royce (2025)"
 cameras:                     # camera key -> rotation that makes the raw frame upright
   front: cw                  # none | cw | ccw | 180
   side: cw
