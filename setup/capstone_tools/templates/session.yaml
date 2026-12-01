@@ -30,7 +30,7 @@ takes:
     grid_cell: ""
     seconds: 120
     outfit:
-      top: black_tshirt
-      bottom: dark_jeans
-      shoes: {type: dance, sole_color: tan, upper_color: black, name: ""}
+      top: white tshirt with graphic
+      bottom: maroon_chinos
+      shoes: {type: dance, sole_color: white, upper_color: babyblue_with_orange, name: ""}
     notes: ""
