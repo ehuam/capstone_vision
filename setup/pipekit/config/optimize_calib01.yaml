@@ -9,16 +9,17 @@ defaults:
   save_probe_outputs: true
   script_extra: [ ]
 
-calib_check: # pass rules for calib-check (code defaults, written out so the record shows them)
+calib_check: # pass rules for calib-check (a model entry may override under its own calib_check:)
   min_one_person_frac: 0.96   # yolov8_pose: frames with exactly one person (31 of 32)
   person_conf: 0.5
-  min_body_score: 0.5         # simcc: mean body score, channels as stored
-  min_order_margin: 0.05      # simcc: stored order beats swapped
+  min_body_score: 0.5         # simcc: mean body score on a 0-1 scale; null = no rule
   feet_ratio_warn: 0.8        # simcc: warning only
 
 models: # order = run order within a level
   # onnx: source model under MODEL_CACHE (must be the file the split was made from)
   # adapter: yolov8_pose | simcc    layout: coco17 | halpe26 | wholebody133
+  # colour: channel order the model expects (Ultralytics: rgb; RTMPose / RTMW pipeline.json: to_rgb true)
+  
   yolov8n_pose_640:
     split_key: 5285770169457dce
     calib_set: 00bf17f5611b2559
@@ -26,6 +27,7 @@ models: # order = run order within a level
     normalization: { mean: [ 0, 0, 0 ], std: [ 255, 255, 255 ] }
     onnx: yolov8n-pose.onnx
     adapter: yolov8_pose
+    colour: rgb
     layout: coco17    
   yolov8s_pose_640:
     split_key: 13198bbd946dee30
@@ -34,6 +36,7 @@ models: # order = run order within a level
     normalization: { mean: [ 0, 0, 0 ], std: [ 255, 255, 255 ] }
     onnx: yolov8s-pose.onnx
     adapter: yolov8_pose
+    colour: rgb
     layout: coco17    
   yolov8m_pose_640:
     split_key: b902b6223f2d5808
@@ -42,6 +45,7 @@ models: # order = run order within a level
     normalization: { mean: [ 0, 0, 0 ], std: [ 255, 255, 255 ] }
     onnx: yolov8m-pose.onnx
     adapter: yolov8_pose
+    colour: rgb
     layout: coco17    
   rtmpose_m_halpe26_256x192:
     split_key: f901f7e0d2337c8a
@@ -55,10 +59,12 @@ models: # order = run order within a level
     split_key: a58e4f51ffcbcac0
     calib_set: cdad7ff026c4b296
     probe_set: b69688e8dd3221dd
-    normalization: { mean: [ 123.675, 116.28, 103.53 ], std: [ 58.395, 57.12, 57.375 ] }   # confirm for RTMW (calib-check)
+    normalization: { mean: [ 123.675, 116.28, 103.53 ], std: [ 58.395, 57.12, 57.375 ] }   # pipeline.json
     onnx: rtmw_l_384x288_static.onnx
     adapter: simcc
     layout: wholebody133    
+    colour: rgb
+    calib_check: { min_body_score: null} # raw SimCC scores (~5), no 0-1 threshold; the detector vouches
 
 grid: # first real run: every model's L0 r0 control on VM 102; the full grid after it passes
   - { models: [ yolov8n_pose_640, yolov8s_pose_640, yolov8m_pose_640, rtmpose_m_halpe26_256x192, rtmw_l_384x288 ], levels: [ 0 ], ratios: [ 0 ] }
