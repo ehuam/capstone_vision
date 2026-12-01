@@ -64,37 +64,48 @@ def main() -> None:
         # YOLO: 32 letterboxed frames, one without a person -> 31/32 passes, 2 empty fails
         frames = np.full((32, 640, 640, 3), 114, np.uint8)
         frames[5, 0, 0] = 0
-        cs, d, _ = write_set(root, "probe", frames, "calib_99", {"kind": "yolo_letterbox"}, items(32))
-        spec = ModelSpec("yolov8m_pose_640", onnx, "yolov8_pose", "coco17", (0, 0, 0), (255, 255, 255))
+        cs, d, _ = write_set(root, "probe", frames, "calib_99", {"kind": "yolo_letterbox", "color": "RGB"}, items(32))
+        spec = ModelSpec("yolov8m_pose_640", onnx, "yolov8_pose", "coco17", "rgb", (0, 0, 0), (255, 255, 255))
         rec = run_check(spec, cs, d, rules, load_model(spec, FakeYolo()), env)
         assert rec.passed and rec.results["frames_one_person"] == 31, rec.results
         p = write_check(root, rec)
         print(f"yolo ok: {rec.results['frames_one_person']}/32 one person, PASS, {p.name}")
         frames[6, 0, 0] = 0
-        cs2, d2, _ = write_set(root, "probe", frames, "calib_99", {"kind": "yolo_letterbox", "v": 2}, items(32))
+        cs2, d2, _ = write_set(root, "probe", frames, "calib_99", {"kind": "yolo_letterbox", "color": "RGB", "v": 2}, items(32))
         assert not run_check(spec, cs2, d2, rules, load_model(spec, FakeYolo()), env).passed
         print("yolo ok: 30/32 fails")
 
-        # SimCC: reddish crops stored RGB -> stored order wins; stored BGR -> fails colour_order
+        # SimCC: crops recorded RGB, model declares rgb -> pass; recorded BGR -> fails colour_order
         crops = np.zeros((32, 256, 192, 3), np.uint8)
         crops[..., 0], crops[..., 2] = 200, 60
-        spec2 = ModelSpec("rtmpose_m_halpe26_256x192", onnx, "simcc", "halpe26",
+        spec2 = ModelSpec("rtmpose_m_halpe26_256x192", onnx, "simcc", "halpe26", "rgb",
                           (123.675, 116.28, 103.53), (58.395, 57.12, 57.375))
-        ccal, dcal, _ = write_set(root, "calibration", crops, "calib_99", {"kind": "topdown_crop"},
+        ccal, dcal, _ = write_set(root, "calibration", crops, "calib_99", {"kind": "topdown_crop", "color": "RGB"},
                                   [{**i, "take": "c"} for i in items(32)])
-        cprb, dprb, _ = write_set(root, "probe", crops, "calib_99", {"kind": "topdown_crop"}, items(32))
+        cprb, dprb, _ = write_set(root, "probe", crops, "calib_99", {"kind": "topdown_crop", "color": "RGB"}, items(32))
         m = load_model(spec2, FakeSimCC(26, 256, 192))
         for cs_, d_ in ((ccal, dcal), (cprb, dprb)):
             r = run_check(spec2, cs_, d_, rules, m, env)
-            assert r.passed and r.results["order_margin"] > 0.5, r.results
+            assert r.passed and r.checks == {"body_score": True, "colour_order": True} and not r.warnings, r
             write_check(root, r)
         print(f"simcc ok: stored {r.results['stored_order']['body']} vs swapped "
               f"{r.results['swapped_order']['body']}, feet/body {r.results['feet_body_ratio']}")
         bgr, dbgr, _ = write_set(root, "probe", crops[..., ::-1].copy(), "calib_99",
-                                 {"kind": "topdown_crop", "bgr": True}, items(32))
+                                 {"kind": "topdown_crop", "color": "BGR"}, items(32))
         rb = run_check(spec2, bgr, dbgr, rules, m, env)
-        assert not rb.passed and not rb.checks["colour_order"], rb.checks
-        print("simcc ok: crops stored BGR fail colour_order")
+        assert not rb.passed and not rb.checks["colour_order"] and rb.warnings, (rb.checks, rb.warnings)
+        print(f"simcc ok: set recorded BGR fails colour_order; warning: {rb.warnings[0][:45]}...")
+
+        # RTMW-style rule: min_body_score None -> no body rule; low raw scores still pass
+        spec3 = ModelSpec("rtmw_l_384x288", onnx, "simcc", "halpe26", "rgb",
+                          (123.675, 116.28, 103.53), (58.395, 57.12, 57.375))
+        dark = crops.copy(); dark[..., 0], dark[..., 2] = 60, 200          # fake model scores 0.3 here
+        cd, dd, _ = write_set(root, "probe", dark, "calib_99", {"kind": "topdown_crop", "color": "RGB", "d": 1}, items(32))
+        r_off = run_check(spec3, cd, dd, CheckRules.from_dict({"min_body_score": None}), load_model(spec3, FakeSimCC(26, 256, 192)), env)
+        r_on = run_check(spec3, cd, dd, rules, load_model(spec3, FakeSimCC(26, 256, 192)), env)
+        assert r_off.passed and "body_score" not in r_off.checks and r_off.rules["min_body_score"] is None
+        assert not r_on.passed and r_on.checks["body_score"] is False
+        print("rules ok: min_body_score null skips the body rule; 0.5 fails a 0.3 body score")
 
         # gate
         sha = rec.onnx_sha256
