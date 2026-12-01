@@ -1,6 +1,10 @@
-# Session file for record.py: one file per sitting, one entry per take under `takes`.
-#   python record.py --config sessions/calib_01.yaml --take 1
-# Any command-line flag overrides the value here (e.g. --seconds 30).
+# calib_01: calibration session. Bachata only; one outfit; dance shoes, pair A.
+#   python record.py --config sessions/calib_01.yaml --take N
+# Every take: Enter on the laptop, walk to the mark, still ~5 s, play the song, sway (<10 s),
+# then 5 measures:  M1 basic | M2 still + A | M3 still + B | M4 half basic + A | M5 half basic + B
+# then stand still until recording ends.
+# moves: after 'sway', every label is 4 counts (half a measure).
+# orientation = the dancer's facing: F front camera, D diagonal, S side camera.
 
 session: calib_01            # calib_NN / eval_NN / pilot label (letters, digits, _ or -)
 kind: calibration            # pilot | calibration | evaluation
@@ -19,18 +23,45 @@ rig:                         # free-form facts about the setup, copied into ever
   lights: "Halo 300x x2, 100%, 5600K, out of frame; room lights off"
   mark: "one square farther from the side camera; tape at centre"
   probe: {front_luma: null, side_luma: null, cv_pct: null}   # flicker_probe at 5000/150
+  song: "Dancing in the Moonlight - Price Royce (2025)"       # title - artist; same song from the start in every take 
 notes: ""
 takes:
+  # block 1: facing F
   - take: 1
-    move: bachata_set        # short label, used in the folder name
-    moves: [bachata_basic, bachata_side_basic, body_roll, feet]
-    song: ""                 # title - artist
-    bpm: 130
-    orientation: front       # camera the dancer faces
-    grid_cell: ""
-    seconds: 120
-    outfit:
-      top: black_tshirt
-      bottom: dark_jeans
-      shoes: {type: dance, sole_color: tan, upper_color: black, name: ""}
-    notes: ""
+    block: 1
+    role: calibration
+    move: basic
+    orientation: F
+    moves: &basic [still, sway, basic_half, basic_half, still, basic_half, still, basic_half,
+                   basic_half, basic_half, basic_half, basic_half]
+    outfit: &outfit
+      top: ""                # fill in: same shirt in both sessions
+      bottom: ""             # fill in: same pants in both sessions
+      shoes: {type: dance, sole_color: "", upper_color: "", name: pair_A}
+  - take: 2
+    block: 1
+    role: calibration
+    move: turns
+    orientation: F
+    moves: &turns [still, sway, basic_half, basic_half, still, turn_left, still, turn_right,
+                   basic_half, turn_left, basic_half, turn_right]
+    outfit: *outfit
+  - take: 3
+    block: 1
+    role: calibration
+    move: grapevine
+    orientation: F
+    moves: &grapevine [still, sway, basic_half, basic_half, still, grapevine_left_drop, still,
+                       grapevine_right_drop, basic_half, grapevine_left_drop, basic_half,
+                       grapevine_right_drop]
+    outfit: *outfit
+  # block 2: facing D (reverse order)
+  - {take: 4, block: 2, role: calibration, move: grapevine, orientation: D, moves: *grapevine, outfit: *outfit}
+  - {take: 5, block: 2, role: calibration, move: turns,     orientation: D, moves: *turns,     outfit: *outfit}
+  - {take: 6, block: 2, role: calibration, move: basic,     orientation: D, moves: *basic,     outfit: *outfit}
+  # block 3: facing S
+  - {take: 7, block: 3, role: calibration, move: basic,     orientation: S, moves: *basic,     outfit: *outfit}
+  - {take: 8, block: 3, role: calibration, move: turns,     orientation: S, moves: *turns,     outfit: *outfit}
+  - {take: 9, block: 3, role: calibration, move: grapevine, orientation: S, moves: *grapevine, outfit: *outfit}
+  # block 4: held out for the probe set (never feeds calibration)
+  - {take: 10, block: 4, role: probe, move: turns, orientation: D, moves: *turns, outfit: *outfit}
