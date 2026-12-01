@@ -48,7 +48,7 @@ models: # order = run order within a level
     colour: rgb
     layout: coco17    
   rtmpose_m_halpe26_256x192:
-    split_key: 035a2fb7f2f79724
+    split_key: 7cb208e3fdd9959c
     calib_set: de8ba3ac4f5c172d
     probe_set: 2340c25ef7f884b9    
     normalization: { mean: [ 123.675, 116.28, 103.53 ], std: [ 58.395, 57.12, 57.375 ] }
@@ -57,7 +57,7 @@ models: # order = run order within a level
     layout: halpe26
     colour: rgb
   rtmw_l_384x288:
-    split_key: 04e3efb6ef9b8ab8
+    split_key: df213a3e0e940fee
     calib_set: cdad7ff026c4b296
     probe_set: b69688e8dd3221dd
     normalization: { mean: [ 123.675, 116.28, 103.53 ], std: [ 58.395, 57.12, 57.375 ] }   # pipeline.json
