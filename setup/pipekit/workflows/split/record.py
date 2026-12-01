@@ -19,6 +19,8 @@ RECORDED_PACKAGES = (
     "onnxsim",
     "numpy"
 )
+KEY_PACKAGES = ("onnx", "onnxsim", "onnxruntime")   # they rewrite the graph DFC parses: part of record_key
+
 
 def pkg_version(name: str) -> str:
     try:
@@ -43,7 +45,8 @@ def build_split_record(ctx: StageContext, v: VerifiedSplit) -> SplitRecord:
     tools["hailo-dataflow-compiler"] = dfc_version(ctx.settings.dfc_bin)
     return SplitRecord(
         schema=SPLIT_RECORD_SCHEMA,
-        record_key=sha256_json({**inputs, "dfc": tools["hailo-dataflow-compiler"]})[:16],
+        record_key=sha256_json({**inputs, "dfc": tools["hailo-dataflow-compiler"],
+                                "prep_tools": {n: tools[n] for n in KEY_PACKAGES}})[:16],
         model_name=p.model_name,
         contract_key=ctx.contract.key,
         **inputs,
