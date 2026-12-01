@@ -1,0 +1,164 @@
+#+TITLE: Session log 2026-12-01 (part 2): calibration sets built, FP32 check and optimize gate
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-12-01 Tue>
+#+FILETAGS: :calibration:pipekit:dfc:session:
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+Snapshot log: starts where [[file:claude/session_log_2026-12-01.org]] ends (=calib-select= done,
+frame list =7e233b571481c2d8=, 07:39 UTC). That file is not edited further.
+Related: [[file:claude/calib_set_workflow.org]] (builder reference),
+[[file:claude/calib_check_design_decisions_2026-12-01.org]] (why the check and gate look the way
+they do).
+Host: VM 102 (=capstone-ws=), env =torch-cuda=. Times are UTC.
+Conventions: "(confirm)" not yet verified; "(estimate)" not measured; "(pending)" waiting on a run.
+
+* 1. Summary
+- Six sets built from frame list =7e233b571481c2d8= (07:43-07:47): calibration and probe for
+  640x640, 256x192 and 384x288.
+- All six contact sheets checked: upright, centred, whole body and feet inside every crop.
+- The one-off FP32 sanity script was replaced by reusable code: an FP32 inference module
+  (=pipekit/inference/=), a =calib-check= command that writes a record per set and model, and a
+  gate in =optimize_resolve= that refuses real sets without a passing check.
+- First check round (08:30-08:40): the three YOLO models pass on both sets; RTMPose failed the
+  colour-order rule and RTMW passed a body-score rule that did not apply to its score scale.
+  Both were design flaws, not set flaws. Rules changed (colour declared from the models'
+  =pipeline.json=, body-score rule per model, off for RTMW); re-run (pending).
+- =config/optimize_calib01.yaml= written: real set keys, ONNX, adapter, layout and colour per
+  model; first grid = L0 r0 for all five models.
+
+* 2. Sets built (07:43-07:47)
+| Model input | =--prep= | Models | Calibration (1,024) | Probe (32) |
+|-------------+----------+--------+---------------------+------------|
+| 640x640 | =yolo_letterbox= | yolov8n / s / m pose | =00bf17f5611b2559= | =a890e2e06847bd58= |
+| 256x192 | =topdown_crop= | rtmpose_m_halpe26 | =de8ba3ac4f5c172d= | =2340c25ef7f884b9= |
+| 384x288 | =topdown_crop= | rtmw_l | =cdad7ff026c4b296= | =b69688e8dd3221dd= |
+- About 10-20 s per set. Sets under =/data/calib/= and =/data/probe/=; contact sheets under
+  =/data/calib_lists/7e233b571481c2d8/=.
+- Commands:
+#+begin_src sh
+python -m pipekit calib-build --env pipekit/envs/ws.env --list 7e233b571481c2d8 --prep yolo_letterbox --size 640x640
+python -m pipekit calib-build --env pipekit/envs/ws.env --list 7e233b571481c2d8 --prep topdown_crop --size 256x192
+python -m pipekit calib-build --env pipekit/envs/ws.env --list 7e233b571481c2d8 --prep topdown_crop --size 384x288
+#+end_src
+
+* 3. Contact sheets
+| Sheet | Result |
+|-------+--------|
+| 640x640 calibration / probe | upright, centred, grey (114) bars on both sides; dancer about 45 % of the height |
+| 256x192, 384x288 calibration / probe | head to feet inside every crop, room below the shoes; black side margins where the aspect-fixed window is wider than the 720 px frame (border 0, as mmpose) |
+| Colours | natural (red pants, blue walls): the arrays are RGB, as =preprocessing.color= says |
+| Content | front, diagonal and side views; arms up, turns, steps, standing; probe sheets end on the end still of take 10 |
+The sheets prove the storage order (RGB), not what the models expect; that question went to the
+FP32 check (section 5).
+
+* 4. FP32 check and optimize gate: built
+** 4.1 Why code instead of a one-off script
+A heredoc run once leaves no record, cannot be repeated for the next session, and the optimize
+step cannot know it passed. The same FP32 inference is needed again for the Phase 4 evaluation
+reference and the CPU baseline. Decisions: [[file:claude/calib_check_design_decisions_2026-12-01.org]].
+
+** 4.2 Files
+| File | Content |
+|------+---------|
+| =pipekit/models/inference.py= | =ModelSpec= (from an optimize YAML model entry), keypoint =LAYOUTS= |
+| =pipekit/inference/__init__.py=, =onnx_pose.py= | =YoloV8PoseModel=, =SimCCModel=, =load_model= (onnxruntime, CPU) |
+| =pipekit/models/calib_check.py= | =CheckRules=, =CheckRecord= |
+| =pipekit/workflows/calib/check_store.py= | record paths, =write_check=, =require_checks= (the gate; stdlib only) |
+| =pipekit/workflows/calib/check.py= | =run_check=: YOLO person count, SimCC scores, colour order, pixel stats |
+| =pipekit/workflows/calib/commands.py= | =calib-check= command added |
+| =pipekit/workflows/optimize/stages.py= | =optimize_resolve= calls =require_checks= after the overlap check |
+| =pipekit/models/optimize.py= | =OptResolveTelemetry.calib_checks= |
+| =pipekit/config/optimize_calib01.yaml= | new: real set keys, =onnx=, =adapter=, =layout=, =colour= per model |
+| =tests/test_calib_check.py= | stand-in ONNX sessions: both adapters, records, rules, gate |
+Files were installed with =cat > file <<'PYEOF'= blocks (part 1, lesson on pasting).
+
+** 4.3 Tests on VM 102
+| Test | Result |
+|------+--------|
+| =tests/test_calib_check.py= (first version) | all passed |
+| =tests/test_calib_select_build.py= (after =commands.py= changed) | all passed; new keys because the temporary corpus path is part of the list key (expected) |
+
+** 4.4 Source ONNX per model
+The check record and the gate are keyed by the source ONNX's sha256 (=split.json=
+=source_sha256=), so each =onnx:= entry must be the file the split was made from.
+| Model | =onnx:= (under =MODEL_CACHE=) | sha256 (start) | Matches split |
+|-------+-------------------------------+----------------+---------------|
+| yolov8n_pose_640 | =yolov8n-pose.onnx= | =5ba112e3= | yes (calib-check cross-check) |
+| yolov8s_pose_640 | =yolov8s-pose.onnx= | =40b752c6= | yes |
+| yolov8m_pose_640 | =yolov8m-pose.onnx= | =ddd742b8= | yes |
+| rtmpose_m_halpe26_256x192 | =rtmpose_m_halpe26_256x192_static.onnx= | =ca42b8d4= | yes (=jq= + =sha256sum=) |
+| rtmw_l_384x288 | =rtmw_l_384x288_static.onnx= | =3dad1156= | yes |
+=MODEL_CACHE/rtmpose/= holds identical copies of both =_static= files and the =_sim= variants;
+the =_sim= files are not the split sources.
+
+* 5. First check round (08:30-08:40)
+** 5.1 Results
+| Model | Set | Result | Key numbers |
+|-------+-----+--------+-------------|
+| yolov8m_pose_640 | calib / probe | PASS / PASS | one person 1,024/1,024 and 32/32; person score 0.927 / 0.925; keypoints 0.885 / 0.906 |
+| yolov8n_pose_640 | calib / probe | PASS / PASS | one person 100 %; person score 0.902 / 0.904 |
+| yolov8s_pose_640 | calib / probe | PASS / PASS | one person 100 %; person score 0.918 / 0.922 |
+| rtmpose_m_halpe26 | calib / probe | FAIL / FAIL (=colour_order=) | body stored 0.833 / 0.845, swapped 0.828 / 0.838; margin 0.0055 / 0.0071; feet/body 0.954 / 0.943 |
+| rtmw_l | calib / probe | PASS / PASS | body stored 5.09 / 5.02, swapped 4.97 / 4.85; margin 0.12 / 0.17; feet/body 1.06 / 1.04 |
+Pixel statistics, same session in every set: letterbox mean R/G/B about 118 / 123 / 132, std
+about 47 / 41 / 45; crops mean about 113 / 120 / 133, std about 73 / 69 / 74 (black margins).
+YOLO check time: about 2 min per model for both sets (estimate from log times); RTMW about
+4.5 min.
+
+** 5.2 What the failures showed
+- *Colour order cannot be measured this way.* Swapping red and blue costs RTMPose 0.7 % of its
+  body score and RTMW 2-3 %. RGB wins in all four cases, but by far less than the 0.05 rule
+  assumed. Pose models read shape, and the scene's outlines survive a channel swap.
+- *RTMW scores are not on a 0-1 scale.* They are raw SimCC maxima (body about 5, face about 7),
+  so the absolute =min_body_score= 0.5 tested nothing for RTMW.
+- *The answer to colour order is in the models' own pipelines:*
+#+begin_example
+.../rtmpose-m_simcc-body7_pt-body7-halpe26_700e-256x192-4d3e73dd_20230605/20230831/rtmpose_onnx/.../pipeline.json:51:  "to_rgb": true
+.../rtmw-dw-x-l_simcc-cocktail14_270e-384x288_20231122/pipeline.json:51:  "to_rgb": true
+#+end_example
+  The mmpose RTMPose-m config states =bgr_to_rgb=True= with the same mean and std. The sets are
+  RGB, so they were right; the rule was wrong.
+- onnxruntime warns about unused initializers when loading RTMW; harmless.
+
+* 6. Rule changes (agreed)
+| Rule | Before | After |
+|------+--------+-------|
+| Colour order | pass if stored order beats swapped by 0.05 | model entry declares =colour: rgb=; pass if it equals the set's =preprocessing.color=; swap scores kept as information, warning if swapped wins |
+| Body score | one absolute 0.5 for every SimCC model | file-wide default 0.5, per-model override under the entry's own =calib_check:=; =null= turns it off |
+| RTMW | (body rule, meaningless) | =calib_check: { min_body_score: null }=: the person detector vouches for the crops |
+| Feet ratio | warning below 0.8 | unchanged (a ratio, scale-free) |
+| YOLO | one person >= 0.96 | unchanged, plus the colour rule |
+Changed files: =models/inference.py= (=colour=, =COLOURS=), =models/calib_check.py= (=min_order_margin=
+removed, =min_body_score= optional), =workflows/calib/check.py=, =workflows/calib/commands.py=
+(per-model override merge), =config/optimize_calib01.yaml= (=colour: rgb= on all five, RTMW
+override, =min_order_margin= removed), =tests/test_calib_check.py= (new cases: recorded BGR fails,
+=null= skips the body rule).
+Test here after the change: all passed.
+
+* 7. Re-run (pending)
+#+begin_src sh
+python tests/test_calib_check.py
+for m in yolov8n_pose_640 yolov8s_pose_640 yolov8m_pose_640 rtmpose_m_halpe26_256x192 rtmw_l_384x288; do
+  python -m pipekit calib-check --env pipekit/envs/ws.env --config pipekit/config/optimize_calib01.yaml --model $m 2>&1 | tee /tmp/check_$m.log
+done
+grep "\[CHECK\]" /tmp/check_*.log
+#+end_src
+Expected: 10 PASS lines; YOLO ={one_person, colour_order}=, RTMPose ={body_score, colour_order}=,
+RTMW ={colour_order}=. Each re-run replaces the earlier record of the same set and model.
+Result: (pending; goes in the next snapshot log).
+
+* 8. Open items
+- [ ] Re-run all five checks with the new rules (section 7).
+- [ ] Plan and run the first real L0 r0 control for all five models on VM 102
+  (=optimize-plan --config pipekit/config/optimize_calib01.yaml=, new ledger).
+- [ ] (decide) Schema 3 changes (onnx versions in the split key, worker hash in the record key)
+  before or after that L0 run.
+- [ ] (decide) Motion split (carried from part 1).
+- [ ] Commit on the Mac: builder, check, gate, both configs, both tests, =sessions/calib_01.yaml=.
+- [ ] Update =calib_set_workflow.org= with the check and gate (new snapshot or new version).
+
+* Activity Log
+| Date       | Entry |
+|------------+-------|
+| 2026-12-01 | Sets built and reviewed; calib-check and the optimize gate written, installed, tested; first round: YOLO pass, RTM rules revised; re-run pending |

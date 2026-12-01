@@ -1,0 +1,111 @@
+#+TITLE: Session log 2026-12-01 (part 4): optimize smoke runs, record schema 3, splits re-run
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-12-01 Tue>
+#+FILETAGS: :pipekit:dfc:optimize:schema:session:
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+Snapshot log: starts where [[file:claude/session_log_2026-12-01_03.org]] ends (all ten calib-checks
+pass). Earlier logs are not edited.
+Host: VM 102 (=capstone-ws=); =torch-cuda= for pipekit and checks, =onnx-tools= for splits.
+Times are UTC.
+
+* 1. Summary
+- First optimize run on real footage (scratch, yolov8n L0 r0, schema 2): done in about 2.5 min;
+  the calib-check gate recorded both sets as checked and passed.
+- Record schema 3 agreed and written: tool versions in the split key, worker sha256, worker
+  schema and TensorFlow version in the optimize key.
+- All five splits re-run under schema 3 on a new ledger; identical graphs, new keys.
+- calib-check cross-check against the new splits: 5 of 5 PASS.
+- Second smoke run (yolov8n L0 r0, schema 3): done; record carries the new key fields.
+- The real ledger can start.
+
+* 2. Smoke run 1: real sets through optimize (09:26-09:29)
+#+begin_src sh
+python -m pipekit optimize-plan --ledger /data/ledgers/scratch_calib01_l0.json --config pipekit/config/optimize_calib01.yaml
+python -m pipekit run --ledger /data/ledgers/scratch_calib01_l0.json --work-root /data/work --env pipekit/envs/ws.env --limit 1
+#+end_src
+- 5 contracts planned (L0 r0, all models); =--limit 1= ran the first, yolov8n: =done=, 2 min 29 s.
+- Resolve telemetry, =calib_checks=: calibration =00bf17f5611b2559= and probe =a890e2e06847bd58=,
+  both =passed: true=, check records =.../5ba112e3061c72b5.json=.
+- Schema 2 record: scratch data, to be moved out of =/data/optimized/= (section 7).
+
+* 3. Record schema 3 (decisions)
+| Question | Choice | Why |
+|----------+--------+-----|
+| Split key | A: onnx, onnxsim, onnxruntime versions added (=prep_tools=) | these tools rewrite the graph DFC parses; option B (=prepared_sha256=) was not verified deterministic at decision time |
+| Optimize key | worker sha256 + worker schema + TensorFlow version added | the TF32 fix changed the worker's numerics without changing any key; QFT / AdaRound run in TF |
+| Existing splits | re-run, not migrate | every schema 3 record made by schema 3 code |
+| Missing values | a record without worker sha, worker schema or TF version is refused | an incomplete key would collide silently |
+Contract keys are unchanged: a contract says what to do, a record key says what produced it.
+
+** 3.1 Code
+| File | Change |
+|------+--------|
+| =models/split_record.py= | =SPLIT_RECORD_SCHEMA= 3 |
+| =workflows/split/record.py= | =KEY_PACKAGES=; =prep_tools= in the record key |
+| =models/optimize.py= | =OPTIMIZE_RECORD_SCHEMA= 3; =OptimizeInputs.worker_sha256=; resolve telemetry =worker_sha256= |
+| =workflows/optimize/stages.py= | resolve hashes =hailo/optimize_worker.py=; =job.json= carries it (provenance) |
+| =workflows/optimize/record.py= | =worker_sha256=, =worker_schema=, =tensorflow= in =inputs= and the key; refusal if missing |
+| =tests/test_record_keys.py= | new: each of the three changes the key; missing values refused |
+The worker itself is unchanged.
+
+* 4. Splits re-run (09:44-09:46)
+- =split_v3.json= turned out to hold the 2026-11-27 round (5 done, schema 2); a plan into it
+  added nothing (=already_present=5=). It is kept as that round's record. New ledger:
+  =/data/ledgers/split_schema3_2026-12-01.json=, run in =onnx-tools= (onnx 1.16.0,
+  onnxruntime 1.18.0, onnxsim 0.6.3, the pinned versions). =done: 5= in 70 s.
+| Model | Old key (schema 2) | New key (schema 3) | Source |
+|-------+--------------------+--------------------+--------|
+| yolov8n_pose_640 | =5285770169457dce= | =f4ae1814ab70ca59= | =5ba112e3= |
+| yolov8s_pose_640 | =13198bbd946dee30= | =1a96bec478b7675a= | =40b752c6= |
+| yolov8m_pose_640 | =b902b6223f2d5808= | =36b5e6ba36b42054= | =ddd742b8= |
+| rtmpose_m_halpe26_256x192 | =f901f7e0d2337c8a= | =035a2fb7f2f79724= | =ca42b8d4= |
+| rtmw_l_384x288 | =a58e4f51ffcbcac0= | =04e3efb6ef9b8ab8= | =3dad1156= |
+- Old vs new, all five: =prepared_sha256=, end nodes, backbone and tail identical; HAR sha256
+  different.
+- Findings:
+  - onnxsim was byte-deterministic for all five models.
+  - A DFC HAR is not byte-reproducible: parsing the same ONNX again gives a different file
+    (likely timestamps inside the archive; not checked). A HAR sha identifies a parse, not a
+    model; =prepared_sha256= or the backbone sha identifies the model.
+- =optimize_calib01.yaml= =split_key=s updated (edited on VM 102, committed there).
+  =optimize_synthetic.yaml= keeps the old keys; the old splits stay on disk.
+
+* 5. calib-check cross-check against the new splits (09:50-09:51)
+=--role probe= for all five models: 5 of 5 PASS, no source mismatch, no missing =split.json=.
+Calibration-set records are unchanged (keyed by set and source ONNX).
+
+* 6. Smoke run 2: schema 3 (09:51-09:54)
+#+begin_src sh
+python -m pipekit optimize-plan --ledger /data/ledgers/scratch_calib01_l0_schema3.json --config pipekit/config/optimize_calib01.yaml
+python -m pipekit run --ledger /data/ledgers/scratch_calib01_l0_schema3.json --work-root /data/work --env pipekit/envs/ws.env --limit 1
+#+end_src
+| Field | Value |
+|-------+-------|
+| schema | 3 |
+| record_key | =aebcb646ebdf1fbb= |
+| gates | normalization, level, ratio, gpu: all true |
+| split_key | =f4ae1814ab70ca59= (schema 3 split) |
+| worker_sha256 | =94d1cc1955ae35f9dc8efff436fdbc336c419f834ae286c4c0425f30c1ce0f98= |
+| worker_schema | 1 |
+| tensorflow | 2.18.0 |
+yolov8n L0 r0: 2 min 28 s.
+
+* 7. Scratch data
+Both smoke runs are scratch: kept under =/data/scratch/optimize_smoke_2026-12-01/= (ledgers, work
+dirs, records), out of =/data/optimized/=. (confirm the move.)
+
+* 8. Open items
+- [ ] Move both smoke runs to scratch (section 7).
+- [ ] Commit and push all code before the real run, so the records' =worker_sha256= matches a
+  commit.
+- [ ] Real ledger =/data/ledgers/optimize_calib01.json=: L0 r0 for all five models on VM 102.
+- [ ] (decide) Full grid after L0 (levels 0-4, ratios 0 / 0.3 / 0.6; runbook B.7).
+- [ ] (decide) Motion split (part 1).
+- [ ] =calib_set_workflow.org=: describe the check and the gate.
+
+* Activity Log
+| Date       | Entry |
+|------------+-------|
+| 2026-12-01 | Smoke runs on real sets (schema 2 and 3); record schema 3 written; splits re-run (identical graphs, HAR not reproducible); cross-check 5/5; real ledger cleared to start |
