@@ -6,6 +6,7 @@ calib-build:     calibration and probe sets of a frame list for one model input.
 """
 import argparse, json
 from pathlib import Path
+from typing import Optional
 
 from pipekit.core.cli import Command
 from pipekit.core.logging_config import get_logger
