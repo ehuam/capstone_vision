@@ -1,7 +1,8 @@
 """
 Optimize workflow: RESOLVE -> RUN -> GATE -> RECORD
 
-RESOLVE check host, disk, dfc version, split HAR, calib/probe sets; render the model script
+RESOLVE check host, disk, dfc version, split HAR, calib/probe sets (and their calib-check for
+        this model's source ONNX, real sets only); render the model script
 RUN     DFC Python API in a subprocess (hailo/optimize_worker.py in the DFC venv, via dfc_env)
 GATE    normalization, effective level, 4-bit ratio applied, GPU visible to TF (GPU contracts)
 RECORD  optmized/<model>/<record_key>/ ... optimize.json; outputs.json
