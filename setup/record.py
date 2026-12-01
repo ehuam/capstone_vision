@@ -249,7 +249,10 @@ def run_camera(key, outdir, a, barrier, stop, summary):
                         if not dseq:
                             s["depth_shape"], s["depth_dtype"] = list(fr.shape), str(fr.dtype)
                         fdep.write(fr.tobytes())
-                        wd.writerow([len(dseq), f.getSequenceNum(), *ts(f)])
+                        t_host_, t_dev = ts(f)
+                        wd.writerow([len(dseq), f.getSequenceNum(), t_host_, t_dev])
+                        dfirst = t_dev if dfirst is None else dfirst
+                        dlast = t_dev
                         dseq.append(f.getSequenceNum())
                         got = True
                     if not got:
@@ -263,7 +266,7 @@ def run_camera(key, outdir, a, barrier, stop, summary):
         dspan = (dlast - dfirst) if dfirst is not None else 0.0
         s.update(rgb_frames=len(rseq), depth_frames=len(dseq),
                  rgb_gaps=gaps(rseq), depth_gaps=gaps(dseq),
-                 rgb_span=round(rspan, 3), depth_span=round(dspan, 3),
+                 rgb_span_s=round(rspan, 3), depth_span_s=round(dspan, 3),
                  rgb_fps=round((len(rseq) - 1) / rspan, 2) if rspan > 0 else 0.0,
                  depth_fps=round((len(dseq) - 1) / dspan, 2) if dspan > 0 else 0.0,
                  rgb_first_ts_host=rhost0)
