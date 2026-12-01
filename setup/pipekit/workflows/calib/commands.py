@@ -123,3 +123,62 @@ class CalibBuildCommand(Command):
         print(json.dumps(build(settings.artifact_root, fl, args.prep, h, w, args.pad, args.padding),
                          indent=2))
         return 0
+    
+class CalibCheckCommand(Command):
+    name = "calib-check"
+    help = "FP32 check of a model's calibration and probe sets (required by optimize_resolve)"
+
+    def add_arguments(self, parser: argparse.ArgumentParser) -> None:
+        parser.add_argument("--env", type=Path, required=True)
+        parser.add_argument("--config", type=Path, required=True,
+                            help="optimize YAML whose models: entry names the sets and the ONNX")
+        parser.add_argument("--model", required=True, help="model name under models:")
+        parser.add_argument("--role", choices=("both", "calibration", "probe"), default="both")
+
+    def run(self, args: argparse.Namespace) -> int:
+        import yaml
+        from pipekit.inference import load_model                 # onnxruntime: capture-side envs only
+        from pipekit.models.calib_check import CheckRules
+        from pipekit.models.inference import ModelSpec
+        from .check import run_check
+        from .check_store import write_check
+        from .store import set_dir, verify_set
+
+        settings = load_settings(args.env)
+        root = settings.artifact_root
+        raw = yaml.safe_load(args.config.read_text())
+        if args.model not in raw.get("models", {}):
+            raise SystemExit(f"[CHECK] {args.model} not under models: in {args.config}")
+        entry = raw["models"][args.model]
+        spec = ModelSpec.from_entry(args.model, entry, settings.model_cache)
+        if not spec.onnx.is_file():
+            raise FileNotFoundError(f"ONNX for {args.model} not found: {spec.onnx}")
+        rules = CheckRules.from_dict(raw.get("calib_check"))
+
+        split = root / "splits" / args.model / str(entry["split_key"]) / "split.json"
+        if split.exists():                                        # same file the split was made from
+            from pipekit.core.hashing import sha256_file
+            src, got = json.loads(split.read_text())["source_sha256"], sha256_file(spec.onnx)
+            if src != got:
+                raise SystemExit(f"[CHECK] {spec.onnx} sha256 {got[:16]} != split source {src[:16]} "
+                                 f"({split}); point onnx: at the file the split was made from")
+        else:
+            logger.warning(f"[CHECK] no split.json at {split}: source ONNX not cross-checked")
+
+        model = load_model(spec)
+        env = _env_versions()
+        roles = ("calibration", "probe") if args.role == "both" else (args.role,)
+        failed = False
+        for role in roles:
+            key = str(entry["calib_set" if role == "calibration" else "probe_set"])
+            d = set_dir(root, role, key)
+            cs = verify_set(d)
+            rec = run_check(spec, cs, d, rules, model, env)
+            path = write_check(root, rec)
+            logger.info(f"[CHECK] {args.model} {role} {key}: {'PASS' if rec.passed else 'FAIL'} "
+                        f"{rec.checks} {rec.warnings or ''}")
+            print(json.dumps({"model": args.model, "role": role, "set_key": key,
+                              "passed": rec.passed, "checks": rec.checks, "warnings": rec.warnings,
+                              "results": rec.results, "record": str(path)}, indent=2))
+            failed |= not rec.passed
+        return 1 if failed else 0    
