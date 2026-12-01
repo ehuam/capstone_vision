@@ -31,7 +31,10 @@ models: # order = run order within a level
     layout: halpe26
     colour: rgb
     overrides:
-      script_extra: [ "quantization_param({conv*}, precision_mode=a16_w16)" ]   # E1: 16-bit convs (bisection)
+      script_extra: 
+      - "quantization_param({dw*}, precision_mode=a16_w16)" #E2 : E1 plus 16-bit depthwise layers
+      
+      
     
 
 grid: # first real run: every model's L0 r0 control on VM 102; the full grid after it passes
