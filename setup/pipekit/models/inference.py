@@ -42,6 +42,7 @@ class ModelSpec:
         if not onnx.is_absolute():
             onnx = Path(model_cache) / onnx
         spec = cls(name=name, onnx=onnx, adapter=str(entry["adapter"]), layout=str(entry["layout"]),
+                   colour=str(entry["colour"]).lower(),
                    mean=tuple(float(v) for v in entry["normalization"]["mean"]),
                    std=tuple(float(v) for v in entry["normalization"]["std"]))
         if spec.adapter not in ADAPTERS:
