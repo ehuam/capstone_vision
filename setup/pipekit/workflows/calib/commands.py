@@ -12,6 +12,7 @@ from pipekit.core.cli import Command
 from pipekit.core.logging_config import get_logger
 from pipekit.core.settings import load_settings
 from pipekit.models.calib import ROLE_DIRS, SYNTHETIC
+from pipekit.models.calib_list import SelectConfig
 
 from .store import write_set
 
