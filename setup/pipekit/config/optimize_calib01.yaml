@@ -1,0 +1,73 @@
+# calib_01 sweep: real calibration / probe sets (frame list 7e233b571481c2d8, session log 2026-12-01).
+# Every model needs a passing calib-check on both sets before optimize_resolve lets it run:
+#   python -m pipekit calib-check --env pipekit/envs/ws.env --config pipekit/config/optimize_calib01.yaml --model <name>
+defaults:
+  hw_arch: hailo8
+  dfc_version: "3.34.0"
+  calibset_size: 1024
+  native_fp_tol: 1.0e-4
+  save_probe_outputs: true
+  script_extra: [ ]
+
+calib_check: # pass rules for calib-check (code defaults, written out so the record shows them)
+  min_one_person_frac: 0.96   # yolov8_pose: frames with exactly one person (31 of 32)
+  person_conf: 0.5
+  min_body_score: 0.5         # simcc: mean body score, channels as stored
+  min_order_margin: 0.05      # simcc: stored order beats swapped
+  feet_ratio_warn: 0.8        # simcc: warning only
+
+models: # order = run order within a level
+  # onnx: source model under MODEL_CACHE (must be the file the split was made from)
+  # adapter: yolov8_pose | simcc    layout: coco17 | halpe26 | wholebody133
+  yolov8n_pose_640:
+    split_key: 5285770169457dce
+    calib_set: 00bf17f5611b2559
+    probe_set: a890e2e06847bd58    
+    normalization: { mean: [ 0, 0, 0 ], std: [ 255, 255, 255 ] }
+    onnx: yolov8n-pose.onnx
+    adapter: yolov8_pose
+    layout: coco17    
+  yolov8s_pose_640:
+    split_key: 13198bbd946dee30
+    calib_set: 00bf17f5611b2559
+    probe_set: a890e2e06847bd58    
+    normalization: { mean: [ 0, 0, 0 ], std: [ 255, 255, 255 ] }
+    onnx: yolov8s-pose.onnx
+    adapter: yolov8_pose
+    layout: coco17    
+  yolov8m_pose_640:
+    split_key: b902b6223f2d5808
+    calib_set: 00bf17f5611b2559
+    probe_set: a890e2e06847bd58    
+    normalization: { mean: [ 0, 0, 0 ], std: [ 255, 255, 255 ] }
+    onnx: yolov8m-pose.onnx
+    adapter: yolov8_pose
+    layout: coco17    
+  rtmpose_m_halpe26_256x192:
+    split_key: f901f7e0d2337c8a
+    calib_set: de8ba3ac4f5c172d
+    probe_set: 2340c25ef7f884b9    
+    normalization: { mean: [ 123.675, 116.28, 103.53 ], std: [ 58.395, 57.12, 57.375 ] }
+    onnx: rtmpose_m_halpe26.onnx      # (confirm file name)
+    adapter: simcc
+    layout: halpe26    
+  rtmw_l_384x288:
+    split_key: a58e4f51ffcbcac0
+    calib_set: cdad7ff026c4b296
+    probe_set: b69688e8dd3221dd
+    normalization: { mean: [ 123.675, 116.28, 103.53 ], std: [ 58.395, 57.12, 57.375 ] }   # confirm for RTMW (calib-check)
+    onnx: rtmw_l.onnx                 # (confirm file name)
+    adapter: simcc
+    layout: wholebody133    
+
+grid: # first real run: every model's L0 r0 control on VM 102; the full grid after it passes
+  - { models: [ yolov8n_pose_640, yolov8s_pose_640, yolov8m_pose_640, rtmpose_m_halpe26_256x192, rtmw_l_384x288 ], levels: [ 0 ], ratios: [ 0 ] }
+
+targets:
+  cpu:
+    levels: [ 0, 1 ]
+    requires: {cpus: 4, mem_gb: 16, disk_gb: 60}       # L1 Bias Correction: yolov8n announced 18.45 GB at 1024 frames
+
+  gpu:
+    levels: [ 2, 3, 4 ]
+    requires: {cpus: 8, mem_gb: 48, gpus: 1, gpu_compute_caps: ["8.0", "9.0"], gpu_mem_gb: 20, disk_gb: 120}
