@@ -17,7 +17,7 @@ headroom: 2.0              # detector tries per frame needed (room for rejected 
 allow_degraded: false
 
 detector:                  # any Ultralytics YOLOv8 ONNX, pose or detect, static 1x3x640x640
-  onnx: yolov8m_pose.onnx   # under MODEL_CACHE (/home/max/capstone/models); absolute path also works
+  onnx: yolov8m-pose.onnx   # under MODEL_CACHE (/home/max/capstone/models); absolute path also works
   input: 640
   conf: 0.5                # person score
   iou: 0.45                # NMS
