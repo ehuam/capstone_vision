@@ -68,7 +68,7 @@ models: # order = run order within a level
     calib_check: { min_body_score: null} # raw SimCC scores (~5), no 0-1 threshold; the detector vouches
 
 grid: # first real run: every model's L0 r0 control on VM 102; the full grid after it passes
-  - { models: [ yolov8n_pose_640, yolov8s_pose_640, yolov8m_pose_640, rtmpose_m_halpe26_256x192, rtmw_l_384x288 ], levels: [ 0 ], ratios: [ 0 ] }
+  - { models: [ rtmpose_m_halpe26_256x192, rtmw_l_384x288 ], levels: [ 1 ], ratios: [ 0 ] }   # bias correction + per-layer noise analysis: where RTM quantization breaks 
 
 targets:
   cpu:
