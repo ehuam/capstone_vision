@@ -54,7 +54,8 @@ models: # order = run order within a level
     normalization: { mean: [ 123.675, 116.28, 103.53 ], std: [ 58.395, 57.12, 57.375 ] }
     onnx: rtmpose_m_halpe26_256x192_static.onnx
     adapter: simcc
-    layout: halpe26    
+    layout: halpe26
+    colour: rgb
   rtmw_l_384x288:
     split_key: a58e4f51ffcbcac0
     calib_set: cdad7ff026c4b296
