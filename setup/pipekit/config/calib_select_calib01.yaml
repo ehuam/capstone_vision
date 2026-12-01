@@ -1,0 +1,24 @@
+# calib-select config for calib_01 (recording protocol, section 5; calibration runbook, part B).
+#   python -m pipekit calib-select --env pipekit/envs/ws.env --config pipekit/config/calib_select_calib01.yaml
+# --detector PATH overrides detector.onnx. Every value here is part of the frame list's key.
+
+takes: /data/corpus/calibration/calib_01_takes.txt      # one take folder per line (excluded takes left out)
+corpus: /data/corpus/calibration
+cameras: [front, side]
+
+calibration: 1024          # frames, takes with role calibration (1-9): 18 cells, ~57 each
+probe: 32                  # frames, takes with role probe (10): 2 cells, 16 each
+
+trim_s: 0                  # recording starts ~13 s after Enter: the walk is never in the file
+step: 5                    # candidate every 5th frame (6 per second)
+motion_lag: 3              # motion = mean |gray[i+3] - gray[i]| on 8x-shrunk frames
+motion_frac: 0.75          # 75 % of each cell above the take's median motion, 25 % at or below
+headroom: 2.0              # detector tries per frame needed (room for rejected frames)
+allow_degraded: false
+
+detector:                  # any Ultralytics YOLOv8 ONNX, pose or detect, static 1x3x640x640
+  onnx: yolov8m_pose.onnx   # under MODEL_CACHE (/home/max/capstone/models); absolute path also works
+  input: 640
+  conf: 0.5                # person score
+  iou: 0.45                # NMS
+  min_box_h: 0.25          # person box at least a quarter of the upright frame height
