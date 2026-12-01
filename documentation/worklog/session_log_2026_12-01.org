@@ -1,0 +1,179 @@
+#+TITLE: Session log 2026-12-01: calib_01 recording and the calibration set builder
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-12-01 Tue>
+#+FILETAGS: :capture:calibration:pipekit:session:
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+ 
+Related: [[file:claude/recording_protocol_calib_eval.org]] (the plan, unchanged),
+[[file:claude/calib_set_workflow.org]] (builder), [[file:calibration_sets_runbook.org]].
+Host: VM 102 (=capstone-ws=), env =capture= for recording, =torch-cuda= for the builder.
+Times are UTC (folder names). Conventions: "(confirm)" not yet verified; "(estimate)" not measured.
+ 
+* 1. Summary
+- calib_01 recorded: 10 takes (9 calibration, 1 probe), every take =ok=, 0 RGB and depth gaps,
+  decoded frames = =rgb.csv= rows = manifest on all 20 streams.
+- One take excluded: the first take 2 (danced facing D, session file says F); re-recorded.
+- Finding: the recording starts about 13 s after Enter (camera start-up), not about 5 s. The walk
+  and most of the opening still are never in the file; the end still (about 30 s) became the
+  zero-motion reference for jitter, and the builder's start trim is 0 s.
+- Lux reading corrected: 4.03 was the meter's aperture suggestion (f/4.0 + 0.3), not lux. The
+  illuminance at the mark is 1,600 lux.
+- Calibration set builder (=calib-select=, =calib-build=) written and installed; synthetic
+  end-to-end test passes. First real =calib-select= run started (result pending).
+ 
+* 2. Before recording
+** 2.1 Code applied (diffs from 2026-11-30)
+| File | Change |
+|------+--------|
+| =record.py= | depth loop sets =dfirst= / =dlast=; summary writes =rgb_span_s=, =depth_span_s= |
+| =capstone_tools/models/session.py= | =FACINGS=, =ROLES=; =Take.block=, =repeat=, =role=; =SessionConfig.seconds=, =bpm=; orientation check; =_LABEL= fixed to =A-Za-z= |
+| =sessions/calib_01.yaml= | shot list, move sequences as YAML anchors, outfit anchor |
+Without the first fix every take would have failed =take_status= (span read as 0).
+ 
+** 2.2 Checks
+| Check | Result |
+|-------+--------|
+| Config resolution | 10 takes, seconds 60, bpm 135, 12 segment labels, take 10 role =probe= |
+| =tests/test_take_status.py= | 11 passed |
+| Preflight | front .103 and side .102 PASS, ARP MACs match |
+| Scratch take (10 s) | =ok=; RGB span 9.77 / 9.43 s, depth 9.97 / 9.97 s, 30 fps, 0 gaps; start offset 321.8 ms |
+Bootloader update warning (0.0.28 installed, 0.0.29 available): ignored, no flashing during the study.
+ 
+** 2.3 Session file corrections
+- Lux, outfit and shoes were first typed into =capstone_tools/templates/session.yaml= by mistake.
+  Moved to =sessions/calib_01.yaml=, template reverted with =git checkout=.
+- Values: lux 1,600; top =white_tshirt_graphic=, bottom =maroon_chinos=, shoes dance, white sole,
+  =babyblue_w_oj= upper, =name: myziji= (the vendor; see open items).
+- Song typo "Price Royce" in take 1's manifest; corrected to Prince Royce from take 2.
+ 
+** 2.4 Light meter (Sekonic L-308X-U)
+- The first reading came from ambient shutter priority (sun icon, =[T]=): 1/30 s, ISO 100,
+  =F 4.0 3= = f/4.0 + 0.3 stop. That is an exposure suggestion, not illuminance.
+- HD Cine mode with lux selected and the Lumidisc fitted: 1,600 lux at the mark.
+- Cross-check: f/4.4 at 1/30 s, ISO 100 is about EV 9.2; E = 2.5 x 2^EV, about 1,500 lux,
+  within about 0.1 stop of 1,600. Inside the 1,000-2,000 lux target (lighting investigation).
+ 
+* 3. Recording timing (measured on take 1)
+| Measurement | Value |
+|-------------+-------|
+| Recording loop start after =utc_start= (telemetry.csv, both cameras) | 12.03 s |
+| First RGB frame after =utc_start= | side 12.19 s, front 12.53 s |
+| Preflight before =utc_start= | about 1 s (estimate) |
+| Dancer: Enter to standing on the mark | about 7 s |
+- The shared barrier works: both loops start at the same instant.
+- The first frames differ by the wait for the first keyframe: front usually skips 16 frames,
+  side 6, which is the 316-339 ms =start_offset_ms= seen on every take. Frames are paired by
+  timestamp later; hardware sync (fsync) will remove it.
+- Consequence: the planned "still 5 s before the sway" is mostly before the recording. The
+  routine became: stand still until about 0:15 in the song (play is pressed right after Enter),
+  sway to the beat drop, M1-M5, then stand still on the mark until the note prompt.
+ 
+* 4. Takes
+| Take | Time (UTC) | Facing | Move | Front / side RGB frames | Note |
+|------+------------+--------+------+-------------------------+------|
+| 1 | 06:03:45 | F | basic | 1,784 / 1,794 | level change in the natural run |
+| (2) | 06:07:14 | (D) | turns | 1,794 / 1,784 | *excluded*: danced facing D, manifest F |
+| 2 | 06:10:08 | F | turns | 1,784 / 1,794 | left and right turns with basic |
+| 3 | 06:15:19 | F | grapevine | 1,784 / 1,795 | as planned; stood still in the time left |
+| 4 | 06:18:02 | D | grapevine | 1,784 / 1,794 | isolated / natural order swapped once |
+| 5 | 06:20:21 | D | turns | 1,784 / 1,794 | as planned |
+| 6 | 06:22:35 | D | basic | 1,794 / 1,784 | end still felt like 3-4 measures (stepped off early?) |
+| 7 | 06:26:58 | S | basic | 1,784 / 1,794 | full end still, hands at the sides |
+| 8 | 06:29:03 | S | turns | 1,784 / 1,794 | end still longer than 4 measures |
+| 9 | 06:31:04 | S | grapevine | 1,784 / 1,794 | slightly sloppy form |
+| 10 | 06:33:17 | D | turns | 1,784 / 1,794 | probe; about 8 measures of end still |
+- RGB + frames skipped to the first keyframe = 1,800 on every stream; depth 1,800 (one stream
+  1,801, inside the tolerance of 2).
+- All deviations stay within the take's moves, so every take is kept for calibration. For
+  eval_01 the takes should follow the script, since per-move results depend on it.
+- Excluded take listed in =/data/corpus/calibration/calib_01_excluded.txt=; chosen folders in
+  =/data/corpus/calibration/calib_01_takes.txt= (10 lines).
+ 
+* 5. Decisions made during the session
+| Decision | Why |
+|----------+-----|
+| Keep the 5-measure structure (basic, isolated x2, natural x2) | a free-order variant was considered after take 2 and dropped before take 3 |
+| Song time as the dancer's clock | no start signal reaches the mark (no terminal bell, by choice) |
+| End still = jitter reference | it is always captured and long (about 30 s) |
+| Start trim 0 s | the walk ends before the recording starts |
+| =seconds: 60= for every take | same length as take 1 |
+| Shoes: same pair in calib_01 and eval_01 | hold appearance fixed first |
+| Detector for the builder: YOLOv8m-pose ONNX, configurable | already exported, one less dependency than rtmlib |
+ 
+* 6. Verification after recording
+| Check | Result |
+|-------+--------|
+| Status of all folders | 11 folders =ok=, 0 gaps, no errors |
+| Decoded frames vs =rgb.csv= vs manifest | 22 of 22 streams =ok= |
+| Takes list | 10 lines, take 2 = =calib_01_T02_turns_20261201T061008Z= |
+| Grapevine framing spot check (takes 3, 9) | (confirm) |
+| =sessions/calib_01.yaml= committed on VM 102 | (confirm) |
+ 
+* 7. Calibration set builder
+** 7.1 What was built
+=calib-select= (frame list: motion-balanced, detector-checked frames per take and camera) and
+=calib-build= (letterbox or top-down crop sets via the existing store). Design and reference:
+[[file:claude/calib_set_workflow.org]].
+| Fit to the existing code | How |
+|--------------------------+-----|
+| =CalibSet.refs()= reads =(session, take, camera, frame)= | items carry =frame= (decoded frame number) |
+| =Command= registry | new classes in =workflows/calib/commands.py= register like =calib-synthetic= |
+| =sha256_file= takes a =Path= | detector path wrapped in =Path= |
+| =MODEL_CACHE= in =ws.env= | relative detector paths resolve under it |
+| DFC container without cv2 / onnxruntime | imports only inside the two new commands |
+ 
+** 7.2 Installing it
+Files were pasted into the VM by hand, which went wrong twice: =decode.py= received the content
+of =calib_list.py=, and =select.py= ended up empty. The import error named the missing function;
+checking each file's top docstring line and its definitions found both. Fixed with
+=cat > file <<'PYEOF'= blocks (quoted delimiter: the shell changes nothing).
+Line counts of the installed files: =prep.py= 66, =detect.py= 49, =select.py= 269, =build.py= 82,
+=commands.py= 123-124, =decode.py= 66, =calib_list.py= 139.
+ 
+** 7.3 Tests
+#+begin_example
+prep ok
+decode ok: 90 frames, upright 720x1280
+select ok: 40 calibration (32 high motion), 8 probe, shortfall {}
+list ok: 792ebb20802bee7e, rewrite reuses it
+build ok: yolo_letterbox 640x640 calib d05bf30239a0e268 probe f27662b9c14dad38, rebuild same keys
+build ok: topdown_crop 256x192 calib 7cf6b2f57651772f probe 3016337f8040fb80, rebuild same keys
+refusal ok: evaluation take rejected
+all passed
+#+end_example
+Environment =torch-cuda=: opencv 5.1.0, onnxruntime 1.32.0, numpy 2.4.6; ffmpeg with libx265.
+Detector: =/home/max/capstone/models/yolov8m-pose.onnx=, input [1, 3, 640, 640], output
+[1, 56, 8400]. Config line corrected from =yolov8m_pose.onnx= to =yolov8m-pose.onnx=.
+ 
+** 7.4 First real run
+#+begin_src sh
+python -m pipekit calib-select --env pipekit/envs/ws.env \
+  --config pipekit/config/calib_select_calib01.yaml 2>&1 | tee /tmp/calib_select.log
+#+end_src
+Started; expected 5-15 min (estimate, about 2,100 detector calls). Result: (pending).
+ 
+* 8. Lessons
+- *Measure the recorder's start delay, don't guess it.* The estimate was 5 s, the truth 13 s;
+  =telemetry.csv= and =utc_start= gave it in one command.
+- *Read the meter's mode before the number.* An aperture suggestion looked like a lux value.
+- *Template versus session file*: edit =sessions/<session>.yaml=, never the template.
+- *Paste code with a quoted heredoc, or commit on the Mac and pull.* Editor pastes swapped and
+  dropped whole files.
+- *Keep excluded takes, list them, never edit a manifest.* The list file decides what is used.
+ 
+* 9. Open items
+- [ ] =calib-select= result: per-cell accepted counts, shortfall, list key.
+- [ ] =calib-build= for 640x640, 256x192, 384x288; contact sheets; keys into =optimize_calib01.yaml=.
+- [ ] Grapevine framing spot check (takes 3 and 9).
+- [ ] Commit =sessions/calib_01.yaml= on VM 102 (and the builder files on the Mac).
+- [ ] Shoe =name= is the vendor; use =myziji_A= etc. if two pairs could look alike.
+- [ ] Update =capstone_tools/templates/session.yaml= to the new schema (on the Mac).
+- [ ] Live recording runbook (the actual procedure) once the sets are built; the protocol stays
+  as the plan.
+ 
+* Activity Log
+| Date       | Entry |
+|------------+-------|
+| 2026-12-01 | calib_01 recorded (10 takes ok, 1 excluded); timing measured; builder written, installed, tested; calib-select started |
+ 
