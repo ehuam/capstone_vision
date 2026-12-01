@@ -1,0 +1,56 @@
+#+TITLE: Session log 2026-12-01 (part 3): calib-check re-run, all sets pass
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-12-01 Tue>
+#+FILETAGS: :calibration:pipekit:dfc:session:
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+Snapshot log: starts where [[file:claude/session_log_2026-12-01_02.org]] ends (rule changes made,
+re-run pending). Earlier logs are not edited.
+Related: [[file:claude/calib_check_design_decisions_2026-12-01.org]].
+Host: VM 102 (=capstone-ws=), env =torch-cuda=. Times are UTC.
+
+* 1. Summary
+All ten checks pass under the revised rules: five models x (calibration, probe). The optimize gate
+now lets every model of =config/optimize_calib01.yaml= through to =optimize_run=.
+
+* 2. Re-run (09:12-09:22)
+| Model | Set | Result | Rules | Key numbers |
+|-------+-----+--------+-------+-------------|
+| yolov8n_pose_640 | calib / probe | PASS / PASS | one_person, colour_order | one person 100 %; person score 0.902 / 0.904 |
+| yolov8s_pose_640 | calib / probe | PASS / PASS | one_person, colour_order | one person 100 %; person score 0.918 / 0.922 |
+| yolov8m_pose_640 | calib / probe | PASS / PASS | one_person, colour_order | one person 100 %; person score 0.927 / 0.925 |
+| rtmpose_m_halpe26_256x192 | calib / probe | PASS / PASS | body_score, colour_order | body 0.833 / 0.845; feet/body 0.954 / 0.943 |
+| rtmw_l_384x288 | calib / probe | PASS / PASS | colour_order (body rule off) | body 5.09 / 5.02 (raw); feet/body 1.06 / 1.04 |
+- Colour: model =rgb=, set =rgb= in every record. No warnings: as before, the stored order scores a
+  little higher than the swapped order in every case.
+- The scores equal the first round's to the last digit: only the rules changed, not the
+  measurement.
+
+* 3. Incident
+The first loop stopped at RTMPose with =entry needs ['colour']=: the =colour:= line had not been
+added to that entry. The loop went on to RTMW, so RTMPose kept its failed records from 08:35 until
+it was re-run alone at 09:22. Fixed in the YAML and pushed. Lesson: after a loop over models,
+check that the =[CHECK]= lines cover every model, not only that the visible ones pass.
+
+* 4. Records in place
+| Set | Records (one per model, named by source ONNX sha16) |
+|-----+----------------------------------------------------|
+| =00bf17f5611b2559= (calib 640) | =5ba112e3061c72b5= (n), =40b752c64a5468b4= (s), =ddd742b8ba72df97= (m) |
+| =a890e2e06847bd58= (probe 640) | same three |
+| =de8ba3ac4f5c172d= / =2340c25ef7f884b9= (256x192) | =ca42b8d4ee6e5da0= (RTMPose) |
+| =cdad7ff026c4b296= / =b69688e8dd3221dd= (384x288) | =3dad1156d603cdf7= (RTMW) |
+All under =/data/calib_checks/<set_key>/=.
+
+* 5. Open items
+- [ ] (decide) Schema 3 changes (onnx versions in the split key, worker hash in the record key)
+  before or after the first real L0 run.
+- [ ] Plan and run L0 r0 for all five models on VM 102 (new ledger).
+- [ ] (decide) Motion split (carried from part 1).
+- [ ] Commit on the Mac: builder, check, gate, configs, tests, =sessions/calib_01.yaml=.
+- [ ] =calib_set_workflow.org=: describe the check and the gate.
+
+* Activity Log
+| Date       | Entry |
+|------------+-------|
+| 2026-12-01 | calib-check re-run with revised rules: 10 of 10 pass; gate open for all five models |
