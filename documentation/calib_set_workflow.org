@@ -1,0 +1,208 @@
+#+TITLE: Calibration set workflow: calib-select and calib-build
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-12-01 Tue>
+#+FILETAGS: :calibration:pipekit:dfc:workflow:
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+ 
+Related: [[file:calibration_sets_runbook.org]] (part B design this implements),
+[[file:claude/recording_protocol_calib_eval.org]] (what was recorded),
+[[file:claude/session_log_2026-12-01.org]] (calib_01 session and first builder run),
+[[file:claude/pilot_data_and_calibration.org]] (on-disk contract of a take).
+Conventions: "(confirm)" marks something not yet verified; "(decide)" a choice still open;
+"(estimate)" a number not measured.
+ 
+* 1. Purpose
+The DFC optimize step needs two sets per model input: a *calibration* set (1,024 frames:
+statistics, bias correction, QFT, AdaRound) and a *probe* set (32 frames: the normalization and
+emulation gates, SNR). Both must be real frames of the study's footage, preprocessed exactly as
+in deployment, and never overlap.
+ 
+Two pipekit commands build them from a recorded calibration session:
+| Command | Input | Output | Runs |
+|---------+-------+--------+------|
+| =calib-select= | takes list + select config + detector ONNX | one *frame list* (frames, boxes, motion) | once per session |
+| =calib-build= | frame list + preprocessing + size | one calibration set + one probe set | once per model input |
+Every model's sets come from the same frame list, so differences between models come from
+preprocessing only. Both commands are plain pipekit commands (no ledger): they are
+deterministic, take minutes on VM 102, and their outputs are content-addressed, so a re-run
+reuses what exists.
+ 
+Place in the stage table (model compiler pipeline): this is the =calibset= stage, "any CPU",
+between =capture= and =optimize=.
+ 
+* 2. Inputs
+| Input | Where | Notes |
+|-------+-------+-------|
+| Takes | =/data/corpus/calibration/<take folder>/= | =manifest.json=, =<camera>/rgb.h265=, =<camera>/rgb.csv= (recorder contract) |
+| Takes list | =/data/corpus/calibration/calib_01_takes.txt= | one folder name per line; excluded takes left out |
+| Role per take | =manifest.take_entry.role= | =calibration= or =probe=, from the session file; no take numbers on the command line |
+| Rotation per camera | =manifest.rotation= | =cw= for both cameras |
+| Select config | =pipekit/config/calib_select_<session>.yaml= | section 5 |
+| Detector | =MODEL_CACHE/yolov8m-pose.onnx= | FP32, onnxruntime on the CPU |
+| Settings | =pipekit/envs/ws.env= | =ARTIFACT_ROOT=/data=, =MODEL_CACHE=/home/max/capstone/models= |
+ 
+* 3. calib-select
+** 3.1 Checks before anything is decoded
+A take is refused unless:
+- =kind= is =calibration= (evaluation and pilot takes can never feed a set);
+- =status= is =ok= (=degraded= only with =allow_degraded: true=);
+- =take_entry.role= is =calibration= or =probe=;
+- every configured camera has a summary and no error;
+- it is not listed twice, and all takes belong to one session.
+ 
+** 3.2 Per cell (one take, one camera)
+| Step | What happens |
+|------+--------------|
+| 1. Motion | decode the whole stream 8x smaller, gray; motion of frame i = mean abs(gray[i+3] - gray[i]) |
+| 2. Frame count | decoded frames must equal the manifest's =rgb_frames= (else the cell fails) |
+| 3. Candidates | every 5th frame after =trim_s= (6 per second) |
+| 4. Split | above the cell's median motion = high, at or below = low |
+| 5. Tries | evenly spaced, quota x headroom from each half: 75 % of the quota from high, 25 % from low, x2 |
+| 6. Detector | full-resolution upright frame, letterbox 640, YOLOv8 FP32; accepted when exactly one person with score >= 0.5 and box height >= 0.25 of the frame |
+| 7. Record | the accepted frames keep their person box (upright pixels) and motion score |
+ 
+Why the motion split: a take is 60 s, of which about 18 s is dancing and about 30 s is the still
+at the end. Sampling by time alone would make roughly half the set near-static frames. The split
+keeps turns, drops and blur well represented while still covering standing and swaying.
+ 
+** 3.3 Quotas and picking
+- Quota per cell: the set size split evenly over the cells (1,024 / 18 = 56 or 57).
+- A cell that accepted fewer frames than its quota passes the deficit to cells with spare
+  accepted frames (recorded in =shortfall=). If the cells together cannot fill the set, the
+  command fails and says so.
+- Picking: evenly spaced within each half; a short half is made up from the other.
+- No random seed anywhere: the same takes, config and detector give the same list.
+ 
+** 3.4 Output: the frame list
+=ARTIFACT_ROOT/calib_lists/<list_key>/list.json= (written atomically; its presence marks a
+complete list).
+| Field | Content |
+|-------+---------|
+| =list_key= | first 16 hex of sha256 over schema, source, params, items |
+| =source= | session, e.g. =calib_01= |
+| =params= | the whole select config + =detector_sha256= |
+| =items= | one per frame, calibration first, then probe |
+| =shortfall= | cell -> frames moved to other cells |
+| =env= | opencv, numpy, onnxruntime, ffmpeg versions (not part of the key) |
+| =created_on= | host |
+Item fields: =role=, =session=, =take= (folder), =take_no=, =move=, =orientation=,
+=manifest_sha256=, =camera=, =rotation=, =frame= (decoded frame number = =rgb.csv= idx),
+=seq=, =ts_host=, =motion=, =box= (x1, y1, x2, y2), =det_score=.
+=(session, take, camera, frame)= is exactly what =CalibSet.refs()= reads, so the overlap check in
+=optimize_resolve= works on these items unchanged.
+ 
+* 4. calib-build
+** 4.1 Steps
+1. Load the frame list; for each role, group the items by stream (take, camera).
+2. Decode each stream once with ffmpeg (=-vsync passthrough=, rotation filter), keep the listed
+   frames, stop after the last one.
+3. Preprocess (4.2) into one uint8 NHWC RGB array.
+4. =write_set()= (existing store): =frames.npy= + =calib.json=, key from role, source, frames
+   sha256, preprocessing and items. Same frames and parameters give the same key
+   (="created": false=).
+5. A contact sheet of 16 frames per set:
+   =ARTIFACT_ROOT/calib_lists/<list_key>/contact_<role>_<prep>_<H>x<W>.png=.
+ 
+** 4.2 Preprocessing
+| =--prep= | Models | Recipe |
+|----------+--------+--------|
+| =yolo_letterbox= | yolov8n / s / m pose, 640x640 | upright 720x1280 -> scale 0.5 (linear) -> 360x640, pad 140 px each side with 114, centred |
+| =topdown_crop= | rtmpose_m_halpe26 256x192, rtmw_l 384x288 | box from the frame list, centre and size, x1.25 padding, widened or heightened to the input aspect, affine warp (linear), border 0 |
+The =preprocessing= record in =calib.json= holds kind, size, layout, colour order, interpolation,
+opencv version, the list key, and for crops the padding and the detector's sha256.
+ 
+** 4.3 Sets for calib_01
+| Model input | Command | Sets |
+|-------------+---------+------|
+| 640x640 | =--prep yolo_letterbox --size 640x640= | =/data/calib/<key>=, =/data/probe/<key>= |
+| 256x192 | =--prep topdown_crop --size 256x192= | same |
+| 384x288 | =--prep topdown_crop --size 384x288= | same |
+Size on disk: the 640 calibration set is 1,024 x 640 x 640 x 3 bytes, about 1.26 GB; the crops
+about 151 MB (256x192) and 340 MB (384x288).
+ 
+* 5. Select config reference
+=pipekit/config/calib_select_calib01.yaml=. Every value is part of the frame list's key.
+| Key | calib_01 | Meaning |
+|-----+----------+---------|
+| =takes= | =/data/corpus/calibration/calib_01_takes.txt= | takes list |
+| =corpus= | =/data/corpus/calibration= | folder with the take folders |
+| =cameras= | =[front, side]= | cameras to use |
+| =calibration= / =probe= | 1024 / 32 | set sizes |
+| =trim_s= | 0 | skip at the start (the walk is never recorded) |
+| =step= | 5 | candidate every 5th frame |
+| =motion_lag= | 3 | frames between the two images of the motion score |
+| =motion_frac= | 0.75 | share from above-median motion |
+| =headroom= | 2.0 | detector tries per frame needed |
+| =allow_degraded= | false | accept =degraded= takes |
+| =detector.onnx= | =yolov8m-pose.onnx= | relative paths are under =MODEL_CACHE=; =--detector= overrides |
+| =detector.input= | 640 | must match the ONNX input |
+| =detector.conf= / =iou= | 0.5 / 0.45 | person score, NMS |
+| =detector.min_box_h= | 0.25 | minimum box height / frame height |
+Any Ultralytics YOLOv8 ONNX works, pose or detect: channel 4 of the output is the person score
+in both. Switching the detector changes =detector_sha256= and therefore the list key.
+ 
+* 6. Commands
+Environment: a venv with opencv, onnxruntime, numpy, pyyaml (=torch-cuda= on VM 102 has them),
+plus ffmpeg. The heavy imports are inside these two commands only, so other pipekit commands
+still load without them.
+#+begin_src sh
+cd ~/scripts/capstone_vision/setup
+python tests/test_calib_select_build.py              # synthetic takes, stand-in detector: "all passed"
+python -m pipekit calib-select --env pipekit/envs/ws.env \
+  --config pipekit/config/calib_select_calib01.yaml 2>&1 | tee /tmp/calib_select.log
+python -m pipekit calib-build --env pipekit/envs/ws.env --list <list_key> --prep yolo_letterbox --size 640x640
+python -m pipekit calib-build --env pipekit/envs/ws.env --list <list_key> --prep topdown_crop  --size 256x192
+python -m pipekit calib-build --env pipekit/envs/ws.env --list <list_key> --prep topdown_crop  --size 384x288
+#+end_src
+Then put each =set_key= into =calib_set= / =probe_set= per model in
+=config/optimize_calib01.yaml=.
+ 
+* 7. Checks on the result
+| Check | How | Pass |
+|-------+-----+------|
+| Per-cell acceptance | =grep "\[SELECT\]" /tmp/calib_select.log= | accepted close to tried in every cell |
+| Shortfall | the JSON printed by calib-select | ={}= (or small and understood) |
+| Shapes | build output | (1024, H, W, 3) and (32, H, W, 3) |
+| Visual | contact sheets | upright, centred, grey bars (YOLO); whole person, feet included (crops) |
+| Rebuild | run calib-build again | same keys, ="created": false= |
+| Overlap | =optimize_resolve= | no frame in both sets (also guaranteed: different takes) |
+| FP32 sanity | FP32 ONNX on the probe set (runbook B.5) | one person per frame; foot points near the body score |
+ 
+* 8. Failure modes
+| Message | Cause | Fix |
+|---------+-------+-----|
+| =kind 'evaluation'= | an evaluation take in the takes list | fix the list |
+| =status 'degraded'= | degraded take | re-record, or =allow_degraded: true= on purpose |
+| =decoded N frames, manifest rgb_frames M= | stream and manifest disagree | check the take (runbook A.6) |
+| =N frame(s) short= | too few accepted frames overall | lower =step=, raise =headroom=, check the detector (two people, small box) |
+| =detector ONNX not found= | wrong name or path | file name under =MODEL_CACHE= (=yolov8m-pose.onnx=, hyphen) |
+| =input [...], expected [1, 3, 640, 640]= | detector exported at another size | set =detector.input= or re-export |
+| ImportError in =pipekit.workflows.calib= | a file pasted into the wrong place | compare the file's top docstring with its name (session log 2026-12-01) |
+ 
+* 9. Code layout
+| File | Content |
+|------+---------|
+| =pipekit/models/calib_list.py= | =DetectorConfig=, =SelectConfig=, =FrameRef=, =FrameList= |
+| =pipekit/workflows/calib/decode.py= | ffmpeg decode by frame, upright, optional shrink and gray; =rgb.csv= reader |
+| =pipekit/workflows/calib/detect.py= | =PersonDetector= (onnxruntime, letterbox, NMS, boxes back to frame pixels) |
+| =pipekit/workflows/calib/prep.py= | =letterbox=, =topdown_crop=, =contact_sheet= |
+| =pipekit/workflows/calib/select.py= | checks, motion, quotas, picking, frame-list store |
+| =pipekit/workflows/calib/build.py= | decode listed frames, preprocess, =write_set=, contact sheets |
+| =pipekit/workflows/calib/commands.py= | =calib-synthetic= (unchanged), =calib-select=, =calib-build= |
+| =pipekit/config/calib_select_calib01.yaml= | select config for calib_01 |
+| =tests/test_calib_select_build.py= | end to end on synthetic HEVC takes with a stand-in detector |
+ 
+* 10. Open items
+- [ ] (decide) The detector used for evaluation and on the edge must match the one that made the
+  crop boxes (YOLOv8m-pose FP32 here). Decide before eval_01 is processed.
+- [ ] (confirm) RTMPose / RTMW colour order and normalization (runbook B.4): sets are stored RGB.
+- [ ] (confirm) Interpolation: linear here; the edge harness must use the same.
+- [ ] Optional: a unit test for =PersonDetector= against a known frame (needs the real ONNX).
+- [ ] Segmentation stage (protocol section 10) could later replace the motion split.
+ 
+* Activity Log
+| Date       | Entry |
+|------------+-------|
+| 2026-12-01 | Workflow written and implemented (calib-select, calib-build); synthetic end-to-end test passes on VM 102 |
+
