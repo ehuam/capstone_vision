@@ -6,7 +6,7 @@ session: calib_01            # calib_NN / eval_NN / pilot label (letters, digits
 kind: calibration            # pilot | calibration | evaluation
 subject: P01                 # subject code(s) only, e.g. P01 or P01,P02; names live outside git
 lighting: halo100_5600       # lighting preset label
-lux: null                    # Sekonic reading at the mark, if taken
+lux: 4.03                    # Sekonic reading at the mark, with Lumidisc
 cameras:                     # camera key -> rotation that makes the raw frame upright
   front: cw                  # none | cw | ccw | 180
   side: cw
