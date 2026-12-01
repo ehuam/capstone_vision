@@ -29,6 +29,9 @@ SHOE_TYPES = (
     "barefoot"
 )
 
+FACINGS = ("F", "D", "S")            # dancer faces: front camera, diagonal (halfway), side camera
+ROLES = ("calibration", "probe", "evaluation")
+
 DEFAULT_CAMERAS = ("front", "side")
 
 DEFAULTS: Dict[str, Any] = {
@@ -73,7 +76,8 @@ OUTFIT_KEYS = {"top", "bottom", "shoes"}
 SHOE_KEYS = {"type", "sole_color", "upper_color", "name"}
 
 
-_LABEL = re.compile(r"[A-za-z0-9_-]+")                  # becomes part of a folder name
+_LABEL = re.compile(r"[A-Za-z0-9_-]+")                  # becomes part of a folder name
+
 _SUBJECT = re.compile(r"[A-Z][0-9]{2,}")                # codes only (P01); names stay outside the data
 
 def _check_keys(cls, raw: Any, where: str) -> None:
