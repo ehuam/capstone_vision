@@ -1,0 +1,100 @@
+#+TITLE: Session log 2026-12-01 (part 5): first real L0 run, all five models
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-12-01 Tue>
+#+FILETAGS: :pipekit:dfc:optimize:results:session:
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+Snapshot log: starts where [[file:claude/session_log_2026-12-01_04.org]] ends (schema 3 in place,
+smoke runs passed). Earlier logs are not edited.
+Related: [[file:claude/dfc_phase0_tests_2-5.org]] (synthetic L0-L2 SNRs for comparison).
+Host: VM 102 (=capstone-ws=), env =torch-cuda=, DFC 3.34.0 on the CPU. Times are UTC.
+
+* 1. Summary
+- Real ledger =/data/ledgers/optimize_calib01.json=: L0 r0 for all five models, =done: 5=,
+  every gate true, 24 min 38 s in total.
+- L0 on the CPU is bit-reproducible: the real yolov8n run got the smoke run's record key and
+  produced identical probe metrics and identical output arrays.
+- YOLOv8 n / s / m: minimum per-output SNR 7.8 / 10.5 / 8.4 dB.
+- RTMPose and RTMW: *negative* SNR on their backbone outputs (-1.54 dB; -0.28 and 1.61 dB). The
+  quantization error carries more energy than the signal. Under investigation (section 5).
+
+* 2. Run
+#+begin_src sh
+python -m pipekit optimize-plan --ledger /data/ledgers/optimize_calib01.json --config pipekit/config/optimize_calib01.yaml
+python -m pipekit run --ledger /data/ledgers/optimize_calib01.json --work-root /data/work --env pipekit/envs/ws.env 2>&1 | tee /tmp/optimize_calib01_l0.log
+#+end_src
+- Planned 09:59:33 (=added=5=), run 09:59:38-10:24:16.
+- Code: working tree clean at =09c4d9f= (=git status= empty), so the records' =worker_sha256=
+  (=94d1cc19...=) belongs to committed code.
+- Inputs: calib_01 sets (frame list =7e233b571481c2d8=), schema 3 splits, every set gated by a
+  passing calib-check.
+
+* 3. Records
+| Model | Record key | Gates | min fp->quant SNR (dB) |
+|-------+------------+-------+------------------------|
+| yolov8n_pose_640 | =aebcb646ebdf1fbb= | all true | 7.81 |
+| yolov8s_pose_640 | =58a1f0ded3cb5995= | all true | 10.50 |
+| yolov8m_pose_640 | =6944405221b7f1d9= | all true | 8.40 |
+| rtmpose_m_halpe26_256x192 | =0507f4ec7debac70= | all true | -1.54 |
+| rtmw_l_384x288 | =ae855c3bf3672ffd= | all true | -0.28 |
+=dfc_snr= is empty in every record: DFC's Layer Noise Analysis is skipped at level 0 (see the
+effective-level fingerprint in dfc_phase0_tests_2-5), so at L0 only our own SNR exists.
+
+* 4. Reproducibility
+The real yolov8n record key equals the schema 3 smoke record's (=aebcb646ebdf1fbb=), as it should
+for identical inputs. Comparing the two (25 minutes apart):
+- =outputs= metrics in =optimize.json=: identical.
+- =probe_outputs.npz=: all 18 arrays (9 outputs x native, quant) bit-identical.
+Conclusion: DFC L0 on this CPU is deterministic; differences in the CPU sweep come from inputs,
+not chance. Not yet known for the GPU levels (QFT, AdaRound, TF32).
+
+* 5. Per-output SNR
+** yolov8n (real frames, L0 r0) next to the synthetic runs
+| Out | Role (likely) | Real L0 r0 | Synthetic L0 r0.3 (test 1) | Synthetic L1 r0 (test 2) |
+|-----+---------------+------------+----------------------------+--------------------------|
+| 0 | box, s8 | 16.01 | 15.5 | 23.0 |
+| 1 | score, s8 | 22.09 | 22.8 | 28.1 |
+| 2 | keypoints, s8 | 10.55 | 10.3 | 17.6 |
+| 3 | box, s16 | 13.20 | 13.1 | 20.7 |
+| 4 | score, s16 | 15.98 | 12.3 | 21.1 |
+| 5 | keypoints, s16 | 8.87 | 8.4 | 16.1 |
+| 6 | box, s32 | 11.26 | 8.0 | 17.3 |
+| 7 | score, s32 | 12.81 | 12.4 | 18.9 |
+| 8 | keypoints, s32 | 7.81 | 7.5 | 17.3 |
+The keypoint outputs are again the lowest at every stride, as the synthetic runs predicted
+(dfc_phase0_smoke_test, finding 5). Native vs FP: 1.6e-6 to 8.4e-6 on every output.
+
+** RTMPose and RTMW
+| Model | Out | Shape | native vs FP | fp->quant SNR (dB) |
+|-------+-----+-------+--------------+--------------------|
+| rtmpose_m_halpe26 | 0 | [32, 1, 48, 26] | 1.19e-6 | -1.54 |
+| rtmw_l | 0 | [32, 1, 108, 133] | 1.15e-6 | -0.28 |
+| rtmw_l | 1 | [32, 1, 432, 133] | 6.14e-7 | 1.61 |
+- Shapes: per-keypoint feature tokens, flattened spatial grid x keypoints: 8x6 = 48 for
+  RTMPose; 12x9 = 108 and 24x18 = 432 for RTMW's two scales.
+- Normalization is fine (native vs FP about 1e-6), so the input path is right.
+- SNR below 0 dB means the error energy exceeds the signal energy: a quantized output of
+  all zeros would score 0 dB. So this is not "a weak metric on small values"; the quantized
+  tensor is substantially wrong. On random frames the same RTMPose split scored +5.0 dB at L0
+  (test 5).
+- Leading hypothesis (likely, not verified): the split puts a normalization step on the chip
+  (reduce_sum / sqrt / scale: DFC's log at test 5 reported activation fitting for
+  =reduce_sum1= and =activation1=, and an avgpool shift limit), and 8-bit emulation of that
+  step is very lossy on real activations. Other candidates: a few extreme activations set the
+  output scale (outliers), or 8-bit is simply too coarse for these features at L0.
+
+* 6. Open items
+- [ ] Diagnose the RTM outputs: value ranges and correlation of native vs quant, per-frame SNR,
+  the on-chip ops before the cut, DFC log warnings.
+- [ ] Depending on the diagnosis: move the cut before the normalization step, give the
+  affected layers 16-bit precision (=script_extra=), or check whether L1 recovers it.
+- [ ] (decide) Full grid after L0 (levels 0-4, ratios 0 / 0.3 / 0.6; runbook B.7).
+- [ ] Prove the RTMPose output rearrangement ([N,1,48,26] -> 1x26x8x6) against onnxruntime
+  (open since dfc_phase0_tests_2-5).
+- [ ] (decide) Motion split (part 1).
+
+* Activity Log
+| Date       | Entry |
+|------------+-------|
+| 2026-12-01 | First real L0 r0 run: 5 done, all gates true; L0 deterministic on CPU; YOLO SNR 7.8-22 dB per output; RTM backbone outputs below 0 dB, investigation opened |

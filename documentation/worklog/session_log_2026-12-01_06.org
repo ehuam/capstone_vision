@@ -1,0 +1,106 @@
+#+TITLE: Session log 2026-12-01 (part 6): RTM quantization failure at L0, diagnosis
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-12-01 Tue>
+#+FILETAGS: :pipekit:dfc:optimize:rtmpose:diagnosis:session:
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+Snapshot log: starts where [[file:claude/session_log_2026-12-01_05.org]] ends (first real L0 run;
+RTM backbone SNR below 0 dB). Earlier logs are not edited.
+Host: VM 102; =torch-cuda= for analysis and optimize, =onnx-tools= for splits. Times are UTC.
+
+* 1. Summary
+- The RTM backbones are destroyed by L0 quantization, measured end to end: RTMPose keypoints off
+  by a median 102 px in a 192x256 crop, keypoint score 0.84 (FP32) -> 0.17 (quantized).
+- Not a measurement error: the DFC output layout was proven against onnxruntime (closes the
+  open item from dfc_phase0_tests_2-5), and the FP path matches to float16 precision.
+- The head's ScaleNorm was on the chip; it is now on the host (new RTM splits). That was right
+  but not the cause: the conv output before it is already wrong.
+- Next: L1 for the two RTM models, for bias correction and DFC's per-layer noise analysis,
+  to find where the backbone breaks.
+
+* 2. Diagnosis, step by step
+** 2.1 Value analysis of the L0 output (RTMPose, record =0507f4ec7debac70=)
+| Measure | Value | Reading |
+|---------+-------+---------|
+| native range | -1.76 .. 1.89; max / p99.9 = 1.16 | no outliers |
+| distinct quantized values | 182 | resolution fine |
+| correlation native vs quant | 0.17 | nearly unrelated |
+| best rescale | SNR 0.05 dB | not a scale error |
+| per-frame SNR | -2.1 .. -0.8 dB | systematic |
+| reorderings (26x48, 8x6 transposed) | corr 0.01, 0.09 | not a layout mix-up |
+| quantiles | quant shifted about -0.2 and compressed | wrong content, not shuffled |
+| per-keypoint corr | -0.06 .. 0.33 | every keypoint affected |
+
+** 2.2 What ended the chip side
+=Mul_220= was the end of the head's ScaleNorm, on the chip:
+=Conv_205 (final_layer) -> Reshape_212 -> Mul_213 (x*x) -> ReduceSum_214 -> Sqrt_215 -> Mul_217 (scale)
+-> Clip_218 -> Div_219 (x / norm) -> Mul_220 (*g)=.
+- RTMW has two of these: =Reshape_403 -> ... -> Mul_411= and =Reshape_422 -> ... -> Mul_430=.
+- The =ReduceSum= / =Sqrt= / =Div= in the old host-op list belonged to a second normalization
+  in the tail (corrected in the chat; one wrong reading).
+- Correction to earlier notes: the 2026-11-24 split ended at the same =Mul_220=. The +5 dB of
+  test 5 (random frames) was also with ScaleNorm on the chip; the "cut =1x26x8x6=" note in
+  dfc_phase0_tests_2-5 was wrong.
+
+** 2.3 Split rule change: ScaleNorm to the host
+=split_search= semantics (=graph/boundary.py=): host side = forward closure of the seeds; cut
+tensors = chip tensors entering it. Seeding the norm's first ops moves the whole norm.
+#+begin_src yaml
+rtmpose_m_halpe26_256x192:  seed_nodes: ["Mul_213", "Div_219", "Mul_235", "Add_236"]
+rtmw_l_384x288:             seed_nodes: ["Mul_404", "Div_410", "Mul_423", "Div_429", "Mul_446", "Add_447"]
+#+end_src
+| Model | Split key | End nodes | Host ops | Equivalence (max abs diff) |
+|-------+-----------+-----------+----------+----------------------------|
+| RTMPose (old) | =035a2fb7f2f79724= | =Mul_220= | 30 | 1.5e-7 |
+| RTMPose (new) | =7cb208e3fdd9959c= | =Reshape_212= | 37 | 1.5e-7 |
+| RTMW (old) | =04e3efb6ef9b8ab8= | =Mul_411=, =Mul_430= | 32 | 1.2e-6 / 1.3e-6 |
+| RTMW (new) | =df213a3e0e940fee= | =Reshape_403=, =Reshape_422= | 46 | 1.2e-6 / 1.3e-6 |
+- DFC accepted both new cuts on the first iteration; host gained exactly the 7 (RTMW 2 x 7)
+  ScaleNorm nodes. =optimize_calib01.yaml= points at the new keys; calib-check probe cross-check
+  passed for both.
+- Split ledger =split_schema3_2026-12-01.json=: plan added 2 (=already_present=3=: only contracts
+  still in the YAML count; the old RTM contracts stay =done= in the ledger).
+
+** 2.4 L0 on the new splits (10:45-10:53, real ledger)
+| Model | Split | Record | Backbone SNR (dB) |
+|-------+-------+--------+-------------------|
+| RTMPose | norm on chip | =0507f4ec7debac70= | -1.54 |
+| RTMPose | norm on host | =72219a7f97a3e319= | -0.23 |
+| RTMW | norm on chip | =ae855c3bf3672ffd= | -0.28 / 1.61 |
+| RTMW | norm on host | =7af5353c72bb4cc9= | 0.92 / 0.63 |
+Both old RTM records stay: "ScaleNorm on the chip" is a result in its own right.
+
+** 2.5 End to end through the host tail (RTMPose, new split, 32 probe crops)
+FP32 =backbone.onnx= (onnxruntime) vs DFC's native and quantized outputs, then =tail.onnx= on each.
+| Measure | Value |
+|---------+-------|
+| Layout: max abs onnxruntime - DFC native (rearranged [N,1,48,26] -> [N,26,48]) | 0.0078 vs max abs 30.4 (float16 storage) |
+| Per-row cosine, FP32 vs quant (what survives the host's ScaleNorm) | median 0.11, p10 -0.08, min -0.31 |
+| Keypoint error, px in a 192x256 crop | median 102, p90 235, max 249 |
+| Mean keypoint score | FP32 0.838, quant 0.171 |
+| Worst keypoints | Halpe 21-23 and 25 (toes, heels): median about 240 px |
+- Layout proven: the rearrangement is a transpose of the last two axes.
+- Backbone SNR was not misleading here: the quantized backbone at L0 is unusable.
+
+* 3. Interpretation (to test)
+- YOLOv8 at L0 is fine (7.8-22 dB per output); RTMPose and RTMW are not. Both RTM backbones are
+  CSPNeXt: depthwise 5x5 convolutions and channel attention (global average pooling, a sigmoid
+  gate) in every block. Depthwise convolutions with per-tensor 8-bit weights are a known weak
+  point (likely); test 5's log also reported a shift limit on an avgpool (the attention's pooling).
+- L0 runs no bias correction and no noise analysis. L1 adds both: bias correction may recover
+  part of it, and the Layer Noise Analysis shows which layer the SNR collapses at.
+
+* 4. Open items
+- [ ] RTMPose and RTMW at L1 r0 (bias correction + per-layer noise analysis): localize the break.
+- [ ] Depending on the result: L2 (QFT), 16-bit precision for the sensitive layers
+  (=script_extra=), or both.
+- [ ] Make the end-to-end check (backbone -> tail -> keypoint error) part of the evaluation
+  tooling; it is the metric that matters, the backbone SNR only a screen.
+- [ ] YOLO: the same end-to-end check (host decode of the 9 outputs) for comparison.
+- [ ] (decide) Full grid; (decide) motion split.
+
+* Activity Log
+| Date       | Entry |
+|------------+-------|
+| 2026-12-01 | RTM L0 failure diagnosed: not layout, not scale; ScaleNorm moved to host (new splits, equivalent); still broken end to end (102 px median); layout of DFC output proven |
