@@ -148,12 +148,19 @@ class Take:
     lux: Optional[float] = None
     outfit: Optional[Outfit] = None
     notes: Optional[str] = ""
+    block: str = ""                                             # shot list block, e.g. 1 or A
+    repeat : Optional[int] = None                               # evaluation repeat: 1 or 2
+    role: str = ""                                              # calibration | probe | evaluation
+    
     
     @classmethod
     def from_dict(cls, raw: Any) -> Take:
         where = f"take {raw.get('take', '?') if isinstance(raw, dict) else '?'}"
         _check_keys(cls, raw, where)
         d = dict(raw)
+        if d.get("role", "") not in ("", *ROLES):
+            raise SystemExit(f"[config] {where}: role {d['role']!r} not in {ROLES}")
+        d["block"] = str(d.get("block", ""))
         d["moves"] = tuple(d.get("moves", ()))
         if d.get("outfit"):
             d["outfit"] = Outfit.from_dict(d["outfit"], f"{where} outfit")
@@ -178,6 +185,8 @@ class SessionConfig:
     wb: Optional[int] = None
     kbps: Optional[int] = None
     root: Optional[str] = None
+    seconds: Optional[int] = None                                   # default for every session
+    bpm: Optional[int] = None                                       # the session's song tempo (use a tool to measure)
     notes: str = ""
     rig: Dict[str, Any] = field(default_factory=dict)                # free-form, copied to every manifest
     takes: Tuple[Take, ...] = ()
@@ -248,5 +257,9 @@ class TakeSettings:
                 raise SystemExit(
                     f"[config] {name} {getattr(self, name)!r}: letters, digits, _ or - only"
                 )
+        if self.kind in ("calibration", "evaluation") and self.orientation not in FACINGS:
+            raise SystemExit(
+                f"[config] orientation {self.orientation!r} not in {FACINGS} (direction the dancer is facing)"
+            )
     
     
