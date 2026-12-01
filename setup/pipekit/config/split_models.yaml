@@ -11,13 +11,18 @@ models:
     source_file: rtmpose_m_halpe26_256x192_static.onnx
     expected_sha256: "ca42b8d4ee6e5da00839ce15f40508221efd87a9104ac8c7978225c6008f1af9"
     rule:
-      seed_nodes: ["Mul_235", "Add_236"]
+      seed_nodes: ["Mul_213", "Div_219", "Mul_235", "Add_236"]   # ScaleNorm (x*x, x/norm) on the host: cut at Reshape_212
+      # ScaleNorm (Mul_213 x*x ... Div_219 x/norm, Mul_220 *g) on the host: on the chip its 8-bit
+      # emulation destroyed the output (L0 SNR -1.5 dB, corr 0.17; session log 2026-12-01_05/06).
+      # Cut moves to Reshape_212 (the flattened final_layer conv).
+
 
   - model_name: rtmw_l_384x288
     source_file: rtmw_l_384x288_static.onnx
     expected_sha256: "3dad1156d603cdf7c58e6280c7d72bc37061522eefe3977a09f299659c194690"
     rule:
-      seed_nodes: ["Mul_446", "Add_447"]
+      # both ScaleNorms on the host (Mul_404..Mul_411 and Mul_423..Mul_430); cuts at Reshape_403, Reshape_422
+      seed_nodes: ["Mul_404", "Div_410", "Mul_423", "Div_429", "Mul_446", "Add_447"]   
 
   - model_name: yolov8n_pose_640
     source_file: yolov8n-pose.onnx
