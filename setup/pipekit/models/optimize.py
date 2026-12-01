@@ -15,7 +15,7 @@ from .files import FileFact
 from .stage import Telemetry
 
 
-OPTIMIZE_RECORD_SCHEMA = 2
+OPTIMIZE_RECORD_SCHEMA = 3                  # 3: worker sha256, worker schema, tensorflow in record_key
 
 @dataclass(frozen=True)
 class OptimizeParams:
@@ -93,6 +93,7 @@ class OptimizeInputs:
     job_path: Path
     dfc_dir: Path                        # worker cwd: job.json, result.json, DFC log, outputs
     dfc_version: str
+    worker_sha256: str = ""              # hailo/optimize_worker.py as run (part of the record key)
     
     
 @dataclass(frozen=True)
@@ -156,6 +157,7 @@ class OptResolveTelemetry(Telemetry):
     probe_set: str = ""
     synthetic: Optional[bool] = None
     calib_checks: dict = field(default_factory=dict)     # role -> {set, check, passed}; synthetic: passed None
+    worker_sha256: str = ""
     seconds: float = 0.0
 
 

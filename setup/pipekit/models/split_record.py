@@ -6,7 +6,7 @@ split.json is written last and atomically by RecordSplit; a split dir without it
 """
 from dataclasses import asdict, dataclass
 
-SPLIT_RECORD_SCHEMA = 2                     # 2: net_name added (DFC network / layer-name)
+SPLIT_RECORD_SCHEMA = 3 # 3: onnx / onnxsim / onnxruntime versions in record_key                     
 
 @dataclass(frozen=True)
 class SplitRecord:

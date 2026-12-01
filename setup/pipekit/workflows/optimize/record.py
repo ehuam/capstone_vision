@@ -13,6 +13,11 @@ from pipekit.models.stage import StageContext
 def build_optimize_record(ctx: StageContext, g: GatedOptimize, files: dict[str, FileFact]) -> OptimizeRecord:
     run, inp = g.run, g.run.inputs
     p = inp.params
+    worker_schema = run.result.get("schema")
+    tensorflow = run.result.get("tools", {}).get("tensorflow")
+    if not inp.worker_sha256 or worker_schema is None or not tensorflow:
+        raise ValueError(f"record key incomplete: worker_sha256={inp.worker_sha256!r}, "
+                         f"worker schema={worker_schema!r}, tensorflow={tensorflow!r}")
     inputs = {
         "split_key": p.split_key,
         "har_sha256": inp.har.sha256,
@@ -21,6 +26,9 @@ def build_optimize_record(ctx: StageContext, g: GatedOptimize, files: dict[str, 
         "probe_frames_sha256": inp.probe.frames_sha256,
         "hw_arch": p.hw_arch,
         "dfc": inp.dfc_version,
+        "worker_sha256": inp.worker_sha256,                   # numerics of the worker (e.g. TF32 off)
+        "worker_schema": worker_schema,
+        "tensorflow": tensorflow,                             # QFT / AdaRound run in TensorFlow
     }
     profile = ctx.profile
     return OptimizeRecord(

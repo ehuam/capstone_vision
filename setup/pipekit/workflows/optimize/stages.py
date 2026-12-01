@@ -113,6 +113,8 @@ class ResolveOptimize(Stage):
         
         tel.calib_checks = require_checks(root, p.model_name, split["source_sha256"],    # real sets only
                                           {"calibration": calib, "probe": probe})
+        tel.worker_sha256 = file_fact(WORKER).sha256          # the code that will produce the record
+        
          
         
         dfc_dir = ctx.work_dir / "dfc"
@@ -132,10 +134,11 @@ class ResolveOptimize(Stage):
             "out_har": str(dfc_dir / "optimized.har"),
             "result": str(dfc_dir / "result.json"),
             "probe_outputs": str(dfc_dir / "probe_outputs.npz") if p.save_probe_outputs else None,
+            "worker_sha256": tel.worker_sha256,                  # provenance only; the worker ignores it
         }, indent=2))
         tel.seconds = round(time.monotonic() - t0, 2)
         return OptimizeInputs(p, split, har, calib, calib_dir, probe, probe_dir,
-                              script, script_path, job_path, dfc_dir, tel.dfc_version)
+                              script, script_path, job_path, dfc_dir, tel.dfc_version, tel.worker_sha256)
     
     
 class RunOptimize(Stage):
