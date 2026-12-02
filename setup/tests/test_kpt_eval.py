@@ -127,13 +127,15 @@ def test_layout_and_script():
 
 
 def make_record(root: Path, name: str, native: np.ndarray, quant: np.ndarray, frames_sha: str,
-                probe_key: str, extra: str = "") -> Path:
+                probe_key: str, extra: str = "", tag: str = "") -> Path:
     d = root / "optimized" / "rtm" / name
     d.mkdir(parents=True)
-    (d / "optimize.json").write_text(json.dumps({
-        "record_key": name, "model_name": "rtm", "opt_level": 1, "probe_set": probe_key,
-        "inputs": {"split_key": "s1", "probe_frames_sha256": frames_sha},
-        "normalization": {"mean": [10, 20, 30], "std": [50, 60, 70]}}))
+    opt = {"record_key": name, "model_name": "rtm", "opt_level": 1, "probe_set": probe_key,
+           "inputs": {"split_key": "s1", "probe_frames_sha256": frames_sha},
+           "normalization": {"mean": [10, 20, 30], "std": [50, 60, 70]}}
+    if tag:
+        opt["tag"] = tag                                 # records made after tags existed
+    (d / "optimize.json").write_text(json.dumps(opt))
     (d / "model_script.alls").write_text("model_optimization_flavor(optimization_level=1)\n" + extra)
     np.savez(d / "probe_outputs.npz", native_0=native, quant_0=quant)
     return d
@@ -163,8 +165,10 @@ def test_end_to_end():
             "badgate": make_record(root, "badgate", native * 1.1, native, sha, cs.set_key),
             "badlayout": make_record(root, "badlayout", fp[:, None], fp[:, None], sha, cs.set_key),
             "badsha": make_record(root, "badsha", native, native, "0" * 64, cs.set_key),
+            "tagged": make_record(root, "tagged", native, native, sha, cs.set_key, tag="E9 own"),
         }
-        res = {k: probe_or_error(d, root, models, root, session=factory) for k, d in cases.items()}
+        tags = {"same": "L1", "noisy": "E2 dw16", "badsha": "bad", "tagged": "E9 file"}
+        res = {k: probe_or_error(d, root, models, root, session=factory, tags=tags) for k, d in cases.items()}
 
         r = res["same"]
         assert r.status == "ok" and r.n_frames == N and r.gate.passed, r
@@ -175,8 +179,12 @@ def test_end_to_end():
         assert res["badgate"].status == "gate_failed" and not res["badgate"].gate.passed
         assert res["badlayout"].status == "error" and "does not fit" in res["badlayout"].message
         assert res["badsha"].status == "error" and "frames sha" in res["badsha"].message
-        assert res["badsha"].model_name == "rtm"                      # identity kept on errors
-        print("end to end ok: identical -> 0 px; noisy -> error > 0; gate, layout and sha failures reported")
+        assert res["badsha"].model_name == "rtm" and res["badsha"].tag == "bad"   # identity kept on errors
+        assert res["same"].tag == "L1" and res["noisy"].tag == "E2 dw16" and res["badgate"].tag == ""
+        assert res["tagged"].tag == "E9 own" and "--tags file says 'E9 file'" in res["tagged"].message
+        assert res["tagged"].status == "ok"                           # a tag note is not a failure
+        print("end to end ok: identical -> 0 px; noisy -> error > 0; gate, layout and sha failures reported; "
+              "tags: record's own wins, --tags file fills the rest")
 
         # the record survives JSON and the sinks
         for x in res.values():
@@ -187,7 +195,7 @@ def test_end_to_end():
         for x in res.values():
             sink.write(x)
         lines = buf.getvalue().splitlines()
-        assert len(lines) == 5 and KptProbeResult.from_dict(json.loads(lines[1])) == res["noisy"]
+        assert len(lines) == 6 and KptProbeResult.from_dict(json.loads(lines[1])) == res["noisy"]
         js = JsonSink(root / "out" / "k.json")
         js.open({"tool": "kpt_probe"})
         js.write(res["same"])
@@ -200,7 +208,7 @@ def test_end_to_end():
         for x in res.values():
             table.write(x)
         text = tb.getvalue()
-        assert "gate_failed" in text and "does not fit" in text and "{dw*}" in text
+        assert "gate_failed" in text and "does not fit" in text and "{dw*}" in text and "E2 dw16" in text
         print(text, end="")
         for kind, path, also in (("json", None, False), ("jsonl", None, True)):
             try:
