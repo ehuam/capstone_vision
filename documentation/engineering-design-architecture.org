@@ -1,0 +1,566 @@
+#+TITLE: Capstone Vision — Engineering Design Notes
+#+SUBTITLE: Architecture, design patterns, dependencies, and operational considerations
+#+OPTIONS: toc:3 num:t
+#+STARTUP: overview
+
+* Purpose and scope
+
+This document describes how the repository is engineered: its architectural boundaries, recurring design patterns,
+runtime dependencies, persistence and provenance strategy, testing approach, and operational constraints.
+
+The codebase supports two related but distinct activities:
+
+1. Recording synchronized RGB and depth data from OAK-D cameras, validating capture conditions, and preparing
+   calibration and probe image sets.
+2. Managing model-processing workflows: splitting ONNX graphs, optimizing Hailo models, compiling them, evaluating
+   outputs, and optionally distributing work through bundles.
+
+The primary implementation lives under `setup/`. The `pipekit` package provides the workflow engine and model-processing
+jobs. The `capstone_tools` package provides camera and capture utilities. `documentation/runs/` contains separate
+command-recording and PostgreSQL-ingestion utilities.
+
+* Architectural overview
+
+** `pipekit`: contract-driven workflow engine
+
+Pipekit separates a job’s *description* from its *execution*:
+
+- A `Contract` identifies a workflow, ordered stage names, parameters, and host requirements.
+- A `Scheduler` turns configuration into contracts.
+- A `Ledger` tracks contracts and their status.
+- An `Executor` claims eligible work and builds a typed stage pipeline.
+- Workflow stages perform the actual work and produce records and telemetry.
+
+A typical execution path is:
+
+#+begin_example
+workflow YAML
+    |
+    v
+Scheduler.contracts()
+    |
+    v
+Contract(s) -> Ledger
+    |
+    v
+Executor claims eligible contract
+    |
+    v
+Pipeline runs registered stages in order
+    |
+    +--> stage telemetry and attempt files
+    |
+    +--> content-addressed artifact record
+#+end_example
+
+The workflow stages are deliberately specific to the task. The engine is shared across workflows, but the workflow’s
+parameters, input resolution, stages, records, and validation rules remain specialized.
+
+** Two execution modes
+
+Pipekit supports local execution and bundle-based execution.
+
+- **Local mode:** `Executor` claims contracts directly from the ledger and runs them on the current host.
+- **Bundle mode:** pending contracts and their inputs are packaged for a declared target. The target executes each task
+  against a private ledger; results are later checked and adopted into the main ledger.
+
+The bundle model allows the central ledger and artifact store to remain separate from the machine that performs the
+compute. Bundles include source snapshots, input files, task metadata, launch scripts, and checksums.
+
+** `capstone_tools`: device and capture utilities
+
+The capture tooling is organized as standalone utilities rather than being routed through the contract engine. It covers
+network preflight, device discovery, DHCP bootstrap, EEPROM configuration, live stream testing, session configuration,
+and actual recording.
+
+Capture outputs are organized around a take directory and its `manifest.json`. The manifest is written last and
+represents a complete take. This mirrors Pipekit’s marker-file convention while serving the capture domain rather than
+the workflow ledger.
+
+** Data flow between subsystems
+
+The main data path is:
+
+#+begin_example
+OAK-D capture
+  -> corpus take directory + manifest
+  -> selected frame list
+  -> calibration/probe image sets
+  -> ONNX split record
+  -> optimized HAR record
+  -> compiled HEF record
+  -> evaluation or keypoint probe results
+#+end_example
+
+Configuration and files connect these steps. The pipeline ledger tracks *work state*; artifact records track *produced
+data and provenance*. They are related, but they are not the same persistence mechanism.
+
+* Design patterns
+
+** Pipeline and stage pattern
+
+`Stage` represents one step with a `run(context, data)` operation. `Pipeline` executes stages sequentially, passing each
+stage’s output as the next stage’s input.
+
+This provides several useful properties:
+
+- Stage logic can be reasoned about independently.
+- Intermediate values have explicit model types.
+- Stage ordering is recorded in the contract.
+- Each stage can write its own telemetry.
+- A failure identifies the stage that failed.
+
+Stage annotations are used to validate adjacent stage input and output types when a pipeline is built. The check is
+useful, but it is a lightweight runtime check rather than a static type-system guarantee for every value.
+
+** Registry and plugin-style command registration
+
+Commands and stages register through Python subclass creation:
+
+- `Command` subclasses with a `name` are added to the CLI registry.
+- `Stage` subclasses with a `name` are added to the stage registry.
+
+Workflow modules are imported at application startup to register their commands and stages. This makes adding a workflow
+relatively direct: define its stages, scheduler, and CLI command in a workflow package.
+
+Registration is import-driven, so an unimported module is not registered. The app attempts to import workflow modules
+and logs a warning if an optional import fails; a command may therefore be unavailable in an environment missing that
+workflow’s dependencies.
+
+** Strategy pattern
+
+Several policies are selected by a stable interface and vary by implementation or configuration:
+
+- A workflow scheduler decides which contracts to create.
+- A stage implements one workflow operation.
+- Inference adapters implement model-specific output decoding (`YoloV8PoseModel` or `SimCCModel`).
+- Output sinks implement table, JSONL, or JSON serialization.
+- Runtime and launch configuration select venv versus Apptainer and local versus Slurm execution.
+
+This keeps callers relatively stable while allowing behavior to vary at the boundary. For example, a tool can produce
+result objects without owning its output format; a sink determines how those results are written.
+
+** Template Method pattern
+
+Base classes define the lifecycle shape while subclasses provide specialized behavior:
+
+- `Command` supplies shared argument handling and requires `run`.
+- `PlanCommand` supplies the common “create contracts and add them to the ledger” behavior while subclasses provide a
+  scheduler.
+- `Stage` defines the common execution interface while subclasses implement `run`.
+- `Sink` defines the open/write/close lifecycle while concrete sinks implement output behavior.
+
+** Data Transfer Objects and immutable models
+
+Workflow boundaries use dataclasses such as `Contract`, `HostProfile`, `OptimizeInputs`, and `CompileRecord` to make the
+data passed between components explicit.
+
+Many configuration and result models are frozen dataclasses. This reduces accidental mutation and makes pipeline values
+easier to inspect. Some runtime telemetry classes are intentionally mutable because stages fill them in as work
+proceeds.
+
+Serialization methods such as `to_dict`, `from_dict`, and `from_params` are used to cross JSON/YAML and workflow
+boundaries. These methods often normalize tuples and sets to JSON-friendly lists and perform validation during
+reconstruction.
+
+** Functional core and imperative shell
+
+Several utilities are close to pure functions:
+
+- Capture status calculation (`take_status`)
+- Numerical evaluation metrics
+- Image preprocessing functions
+- Graph cut calculation
+- Log parsing
+
+These can be tested without cameras, DFC, or a full workflow run. Around them, imperative components handle file I/O,
+process launching, network access, device access, and ledger mutation.
+
+This separation improves testability, although it is not absolute: functions such as calibration selection combine image
+decoding, detector calls, and selection policy.
+
+** Adapter pattern
+
+The ONNX inference layer adapts differing model output conventions to a common `Person` result shape. The calibration
+checker and keypoint probe can use the shared model specification while selecting an adapter for YOLO pose or SimCC
+outputs.
+
+`graph_from_onnx` is also an adapter: it converts an ONNX graph into the repository’s simpler `GraphView`
+representation, keeping ONNX-specific imports out of the graph-search algorithm.
+
+** Repository and unit-of-work patterns
+
+`Ledger` is the repository for contract records: callers use methods such as `claim`, `complete`, `fail`, and `adopt`
+instead of directly coordinating JSON updates.
+
+Ledger mutation is performed as a locked read-modify-write operation, followed by replacement of the JSON file. The
+optional `before` callback in `adopt` and `release` supports a small unit-of-work-like operation: install associated
+artifacts only while the matching attempt still owns the contract.
+
+This coordination is local-filesystem based. It is not a distributed database or a safe shared ledger over arbitrary
+network filesystems.
+
+** Builder and factory patterns
+
+- `build_bundle` assembles a complete portable execution unit from contracts, inputs, source, target settings, and
+  launch configuration.
+- `build` in the calibration workflow converts a frame list into role-specific image sets.
+- `load_model` selects an inference adapter based on model configuration.
+- `make_sink` selects and constructs an output sink based on requested output format.
+
+** Content-addressed records and marker files
+
+Calibration sets and workflow records use hashes to identify the inputs that determine their content or result. Records
+carry file hashes, tool versions, parameters, and other provenance.
+
+A completion marker is written after the associated files:
+
+- `calib.json` for a calibration/probe set
+- `split.json` for a graph split
+- `optimize.json` for an optimization
+- `compile.json` for a compiled model
+- `manifest.json` for a recorded take
+- `DONE` for a run or bundle task result
+
+Consumers should treat a directory without its expected marker as incomplete, even if some files are present. Several
+writers use temporary paths and atomic replacement for markers.
+
+** Defensive configuration parsing
+
+Configuration constructors generally reject unknown keys and validate required values rather than silently accepting
+typos. Examples include `SelectConfig.from_dict`, `OptimizeParams.from_params`, `CompileParams.from_params`,
+`SessionConfig.from_dict`, and the session loader.
+
+This makes configuration a deliberate interface. When adding a parameter, update the relevant model, serializer,
+validation, workflow use, and documentation together.
+
+* Coding paradigms and implementation style
+
+** Object-oriented boundaries, data-oriented workflow internals
+
+The repository uses classes where identity, lifecycle, or polymorphism is useful:
+
+- Ledgers, executors, stages, sinks, inference models, and session configuration.
+- Dataclasses for configuration, telemetry, intermediate results, and records.
+
+Many algorithms themselves operate on ordinary values and mappings. This is a pragmatic mix rather than a class-heavy
+domain model.
+
+** Explicit orchestration
+
+Workflow steps are represented explicitly in the contract’s ordered stage list. Side effects—subprocesses, writes,
+hardware access, and artifact installation—are visible at the stage or command boundary.
+
+This makes the execution order inspectable and supports per-stage telemetry, but requires that stage registration and
+contract stage names remain consistent.
+
+** Type hints as executable documentation
+
+Type hints describe much of the intended stage and utility API. The pipeline uses selected annotations for runtime chain
+validation. Type hints should still be treated as guidance, not complete runtime validation: NumPy shapes, external file
+formats, and third-party outputs require explicit checks.
+
+** Configuration-driven behavior
+
+YAML configuration and dotenv settings are used for distinct purposes:
+
+- Workflow YAML describes models, sweeps, targets, requirements, and calibration selection.
+- Host settings describe machine-local paths such as artifact root, model cache, and DFC binaries.
+- Capture session YAML describes session-level and take-level recording metadata.
+- Bundle target YAML describes the target’s declared capabilities and launch/runtime environment.
+
+Keeping machine paths out of contract parameters helps contracts remain portable. Keep host-specific paths in settings
+or target configuration rather than embedding them in workflow parameters.
+
+** Numerical and image-processing conventions
+
+Important data conventions include:
+
+- Calibration frames are `uint8` NHWC RGB arrays.
+- Pose-model input is normalized and transposed to NCHW float32 inside the inference adapter.
+- Keypoint coordinates are expressed in model-input pixels.
+- The capture stream stores encoded H.265 RGB and compressed raw uint16 depth.
+- Frame index, camera sequence number, device time, and host time are distinct values; do not assume they are
+  interchangeable.
+
+These conventions are part of the effective API and should be checked when adding preprocessing, evaluation, or
+inference code.
+
+* Dependencies and runtime boundaries
+
+** Dependency manifests
+
+The repository includes:
+
+- `requirements.txt`
+- `hailo-venv-requirements.txt`
+- `onnx-tools-venv-requirements.txt`
+
+These are broad environment package lists, not a minimal package manifest for each module. They include substantial
+scientific, notebook, and machine-learning stacks. The Hailo manifests refer to a local wheel path for
+`hailo-dataflow-compiler`; that path is environment-specific and is not a portable public package URL.
+
+Before creating or rebuilding an environment, check which manifest matches the intended host and workflow. Do not assume
+that installing the repository’s general requirements alone installs camera hardware support or a usable Hailo DFC.
+
+** Core Python and platform dependencies
+
+The implementation uses Python standard-library facilities for:
+
+- CLI parsing
+- dataclasses and typing
+- JSON and hashing
+- subprocess execution
+- filesystem operations
+- threading and timing
+- logging
+
+Some behavior is platform-specific:
+
+- The ledger uses `fcntl` file locking, which is Unix-oriented.
+- Host capability probing reads Linux cgroup and `/proc` files and understands Slurm environment variables.
+- Network commands branch between Linux and macOS.
+- DHCP interface binding uses Linux `SO_BINDTODEVICE` or Darwin’s `IP_BOUND_IF`.
+
+The project therefore contains cross-platform code paths, but not every subsystem is portable to every operating system.
+
+** Scientific Python and ONNX dependencies
+
+Calibration, graph splitting, inference, and evaluation use some combination of:
+
+- NumPy
+- OpenCV
+- ONNX
+- ONNX Runtime
+- ONNX Simplifier (`onnxsim`)
+- PyYAML
+- ffmpeg, invoked as an external executable for raw HEVC frame decoding
+
+Calibration selection also requires a CPU ONNX Runtime detector. Model inference and checks use ONNX Runtime’s CPU
+execution provider in the inspected code paths.
+
+The ONNX tools environment is the relevant environment for ONNX preparation and graph work; capture/calibration tasks
+may need additional image-processing dependencies.
+
+** Hailo dependencies
+
+Optimization and compilation require a Hailo Dataflow Compiler installation. The workflow locates the DFC environment
+through `DFC_BIN` and launches its Python or CLI executables.
+
+The workflow also interacts with DFC-generated logs and artifacts such as HAR and HEF files. Some record and gate logic
+depends on the DFC log wording matching the patterns in `pipekit.hailo.dfc_log`; log parser behavior should be rechecked
+when upgrading DFC.
+
+Optimization worker dependencies include the Hailo SDK and TensorFlow. The worker is launched separately from the
+Pipekit interpreter so the core orchestration process does not need to import the full DFC/TensorFlow stack.
+
+** Camera and capture dependencies
+
+The capture and device tools require:
+
+- DepthAI Python bindings and compatible OAK-D devices for hardware operations
+- Zstandard support for compressed depth recording
+- Network utilities such as `ping`, `ip`, and/or `arp`, depending on operating system
+- Elevated privileges for operations such as DHCP service, EEPROM writes, and static ARP changes
+
+The camera tools have external effects. They can contact devices, change persistent camera settings, modify ARP state,
+bind to DHCP ports, and write large recordings.
+
+** Database and run-ingest dependencies
+
+`documentation/runs/ingest.py` uses Psycopg and PostgreSQL. It requires `PG_DSN`; `RUNS_ROOT` can select the run
+directory root. This ingestion tool is separate from the JSON contract ledger and Pipekit’s bundle ingestion.
+
+** Dependency boundaries are part of the architecture
+
+The project uses lazy imports and subprocesses to keep some dependencies out of unrelated execution paths. For example:
+
+- ONNX graph loading imports ONNX inside the adapter function.
+- Calibration selection/checking imports image and inference dependencies near command execution.
+- DFC work is invoked through the configured DFC environment.
+- Some workflows are imported by the application to register themselves, with import failures logged.
+
+When adding a dependency, prefer importing it at the narrowest boundary that needs it. Also ensure the intended
+environment’s manifest includes it, and document any required external executable or device runtime.
+
+* Persistence, integrity, and provenance
+
+** Ledger state versus artifact records
+
+The ledger answers: *What is the current state of this contract?* Its statuses are `pending`, `running`, `done`, and
+`failed`.
+
+Artifact records answer: *What was produced, and from which inputs and tools?* They include hashes, configuration,
+selected metrics, and tool/runtime facts.
+
+A successful ledger status should not be used as a substitute for validating that the expected artifact marker exists
+and its recorded file hashes match.
+
+** Attempt ownership
+
+A ledger attempt number identifies a specific execution. `complete`, `fail`, `adopt`, and `release` verify ownership
+before changing state. This prevents a stale remote result from overwriting a contract that has since been reset or
+reclaimed.
+
+When integrating a new remote execution path, preserve the attempt number and bundle ID and use the ledger’s ownership
+methods. Do not directly overwrite a ledger record based only on a result file.
+
+** Hashes and reproducibility
+
+Hashes are used to:
+
+- Identify contracts from their workflow/stages/parameters.
+- Identify calibration sets from frames and preprocessing metadata.
+- Validate source and produced files.
+- Identify optimization and compile records from relevant inputs.
+- Validate bundle files before execution or ingestion.
+
+Some identity values use only the first 16 hexadecimal characters of SHA-256. This is a convenient compact key, not a
+full digest; the full file hashes are stored separately where artifact integrity matters.
+
+Reproducibility also depends on software versions, model files, preprocessing parameters, DFC behavior, TensorFlow, and
+runtime hardware. Records preserve much of this information, but a hash alone does not recreate a missing external
+dependency or source artifact.
+
+** Atomicity and recovery
+
+Writers commonly use staging directories, temporary files, marker-last writes, and rename operations. These reduce the
+chance that consumers mistake partially written data for a complete result.
+
+They do not eliminate every failure mode. For example, bundle creation may mark contracts running before a bundle is
+finally published. If creation fails after marking, the code logs that state and indicates that resetting running
+contracts returns them to pending. Operators should inspect the ledger and bundle directory before retrying.
+
+* Testing and verification
+
+The repository includes focused tests under `setup/tests/` for:
+
+- Calibration checking and selection/build behavior
+- Keypoint evaluation metrics and SimCC decoding
+- Recording key construction
+- Take-status classification
+
+The tests use fakes for some external components, enabling selected policy and data-flow behavior to be tested without
+hardware or a full DFC installation.
+
+A sensible validation strategy for changes is:
+
+1. Run the focused test corresponding to the changed behavior.
+2. Run related workflow tests if configuration or serialization changed.
+3. Verify output schemas and marker behavior when modifying records or storage.
+4. Use a real DFC, ONNX Runtime, or camera environment only for behavior that a fake cannot validate.
+
+Hardware, network, GPU, and DFC integration paths cannot be fully validated by ordinary unit tests. Their environment,
+versions, device state, and permissions should be recorded with test results.
+
+* Engineering constraints and caveats
+
+** Local ledger limitations
+
+The JSON ledger is protected by a local file lock and atomic replacement. Its own documentation explicitly warns against
+relying on it across NFS or SMB mounts. For multi-host coordination, the intended pattern is to bundle work and ingest
+results through the authoritative ledger host, not to mount and mutate one JSON ledger concurrently from multiple
+machines.
+
+** Log parsing is version-sensitive
+
+DFC log parsing is regex-based. New DFC versions may change message wording or omit lines, causing parsed facts or gates
+to change. Preserve raw logs, inspect parsed telemetry after upgrades, and update parser tests and expected gate
+behavior alongside regex changes.
+
+** Hardware capability is process-visible
+
+The executor probes the resources available to the process, including cgroups, Slurm limits, and visible GPUs. A
+machine’s advertised capacity may differ from the resources a job actually receives. Requirements should express what
+the contract needs; target profiles are selection declarations, not proof of actual runtime capacity.
+
+** Error and fallback behavior varies by tool
+
+Core workflow code generally raises on missing inputs, invalid records, and gate failures. Some convenience utilities
+use best-effort behavior. For example, device scanning can suppress discovery errors and return whatever devices it
+found. Callers should not treat an empty device list as proof that no hardware exists unless they also verify the tool
+and network environment.
+
+** External side effects require care
+
+Before running capture or network utilities, confirm:
+
+- The selected camera keys and expected addresses
+- The active network interface and local IP
+- Whether elevated privileges are required
+- The recording root and available disk capacity
+- That persistent network changes are intended
+
+Before running model workflows, confirm the DFC environment, model-cache paths, artifact root, GPU visibility, and
+expected tool versions.
+
+** Configuration and schema evolution
+
+Persisted JSON records carry schema fields. When changing a persisted format:
+
+- Update the dataclass/model and conversion methods.
+- Decide how older schema versions are read or rejected.
+- Update the record-key inputs if the new field changes the computation’s identity.
+- Preserve marker-last write behavior.
+- Add a test for the expected serialized shape and version handling.
+
+Avoid adding optional configuration that silently changes semantics. Configuration defaults should be explicit and,
+where they affect results, included in recorded provenance.
+
+* Extension guide
+
+** Adding a new Pipekit workflow
+
+A typical workflow addition involves:
+
+1. Define validated parameter and intermediate-result models.
+2. Implement stages as `Stage` subclasses with unique names and annotated `run` methods.
+3. Define an ordered stage-name tuple.
+4. Implement a `Scheduler` that creates contracts from configuration.
+5. Add a `PlanCommand` and ensure its module is imported by `pipekit.app.WORKFLOWS`.
+6. If the workflow is bundleable, register its artifact input resolver with `register_inputs`.
+7. Write a record with a completion marker and output registration.
+8. Add focused tests for parameter validation, scheduling, and core stage behavior.
+
+** Adding a new output format
+
+Implement a `Sink` with the `open`, `write`, and `close` lifecycle, then register the format in `make_sink`. Keep
+serialization conversions centralized so tools do not each implement custom handling for paths, NumPy values, or
+dataclasses.
+
+** Adding an inference adapter
+
+Add an adapter name and its decoder in the inference package, validate the adapter in `ModelSpec.from_entry`, and route
+it in `load_model`. Document input layout, normalization, output shape, coordinate system, and failure cases. Add
+numerical tests using known outputs before relying on model-level integration checks.
+
+* Repository map
+
+#+begin_example
+setup/
+  pipekit/
+    app.py, __main__.py            CLI entry points and workflow registration
+    core/                          ledger, executor, pipeline, bundles, settings
+    models/                        contracts, configuration, records, telemetry
+    workflows/
+      split/                       ONNX graph partitioning
+      calib/                       calibration/probe data preparation and checks
+      optimize/                    Hailo model optimization and gating
+      compile/                     HEF compilation and compile records
+    graph/                         graph model and boundary-search algorithm
+    inference/                     ONNX pose adapters and SimCC decoding
+    hailo/                         DFC subprocess helpers and worker
+    eval/                          numerical evaluation metrics
+  capstone_tools/
+    session.py, record.py          capture configuration and recording
+    network_probe.py, preflight.py network readiness checks
+    device_scanner.py              DepthAI discovery
+    stream_test.py                 concurrent stream validation
+    sinks.py                       table/JSON output strategies
+    kpt_probe.py                   model-output comparison tool
+  tests/                           focused unit and mechanics tests
+
+documentation/runs/
+  runrec.py                        command execution and run artifact capture
+  ingest.py                        run-record ingestion into PostgreSQL
+#+end_example
