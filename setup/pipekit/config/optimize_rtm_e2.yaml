@@ -32,7 +32,7 @@ models: # order = run order within a level
     colour: rgb
     overrides:
       script_extra: 
-      - "quantization_param({dw*}, precision_mode=a16_w16)" #E2 : E1 plus 16-bit depthwise layers
+      - "quantization_param({dw*}, precision_mode=a16_w16)" #E2 : E1 plus 16-bit depthwise layers only (no conv line); record 0bad58a7369457af
       
       
     
