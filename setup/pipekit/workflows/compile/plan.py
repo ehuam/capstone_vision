@@ -63,7 +63,7 @@ class CompileScheduler(Scheduler):
                             p.to_params(),
                             label,
                             COMPILE_REQUIRES,
-                            str(opt.get("tag" or "")) # information only, not in the key
+                            str(opt.get("tag") or "") # information only, not in the key
                         )))
         if missing := self.records - found:
             raise ValueError(f"[COMPILE-PLAN] no complete optimize record (or filtered out) for {sorted(missing)}")
