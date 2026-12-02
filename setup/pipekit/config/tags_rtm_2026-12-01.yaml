@@ -1,0 +1,12 @@
+# Tags for RTMPose records made before optimize.json carried a tag (2026-12-01 series).
+# Used by: python -m capstone_tools.kpt_probe ... --tags pipekit/config/tags_rtm_2026-12-01.yaml
+# Reference: claude/rtmpose_quant_experiments.org
+72219a7f97a3e319: "L0"
+ef476a2dd11b0065: "L1"
+a7eee4228bcafc8e: "E1 conv16"
+0bad58a7369457af: "E2 dw16"
+9cad720dd63455da: "E3 equalize"
+8574f95d78949efc: "E4 dw16+conv16"
+f50bd95e8e109e46: "E5 dw16+conv1-18"
+197c244c5d571abb: "E2-L0 dw16"
+b3a2c3c37983ad8a: "E4-L0 dw16+conv16"
