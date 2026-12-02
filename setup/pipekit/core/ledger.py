@@ -174,14 +174,21 @@ class Ledger:
                 r.status, r.host, r.started_at = Status.PENDING, None, None
                 return True    
     
-    def reset(self, statuses: Iterable[Status]) -> int:
+    def reset(self, statuses: Iterable[Status], keys: Iterable[str]= tuple()) -> int:
         """
-        Send contracts in the given statuses back to pending.
+        Send contracts in the given statuses back to pending; with keys, only those contracts.
+        A key that is not in the ledger, or not in one of the statuses, is an error (nothing is reset).
         """
-        wanted, n = set(statuses), 0
+        wanted, keys, n = set(statuses), set(keys), 0
         with self._locked() as records:
+            if keys:
+                bad = {k: (records[k].status.value if k in records else "missing") for k in keys
+                       if k not in records or records[k].status not in wanted}
+                if bad:
+                    raise ValueError(f"reset: not resettable with --status {sorted(s.value for s in wanted)}: {bad}")
+            
             for r in records.values():
-                if r.status in wanted:
+                if r.status in wanted and (not keys or r.contract.key in keys):
                     r.status = Status.PENDING
                     n += 1
         return n

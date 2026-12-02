@@ -68,7 +68,7 @@ class RunCommand(Command):
     --env is required (host paths). Exported [to shell environment] ARTIFACT_ROOT, MODEL_CACHE, and DFC_BIN override the file.
     """
     name = "run"
-    help = "claim and execute a single contract from the ledger"
+    help = "claim and execute pending contracts until none are left (or --limit)"    
     
     def add_arguments(self, parser):
         super().add_arguments(parser)
@@ -121,10 +121,14 @@ class ResetCommand(Command):
             default=None,
             help="repeatable; default: failed"
         )
+        parser.add_argument("--key", action="append", default=[],
+                            help="contract key, repeatable: reset only these (they must be in one of --status)")
+             
         
     def run(self, args):
         statuses = [Status(s) for s in args.status] if args.status else [Status.FAILED]
-        print(f"[RESET] {Ledger(args.ledger).reset(statuses)} contracts -> pending")
+        print(f"[RESET] {Ledger(args.ledger).reset(statuses, args.key)} contracts -> pending")
+        
         return 0
     
 
