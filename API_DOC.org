@@ -1,0 +1,620 @@
+#+TITLE: Capstone Vision API Reference
+#+SUBTITLE: Python packages, command-line tools, workflows, and persisted data
+#+OPTIONS: toc:3 num:t
+#+STARTUP: overview
+
+* Scope and conventions
+
+This reference covers the first-party Python code under =setup/= and the run-recording utilities under =documentation/runs/=. It focuses on interfaces intended for direct use or integration: CLI commands, workflow entry points, data models, and reusable utility functions. A number of underscore-prefixed functions are implementation details and are not stable extension points.
+
+Run setup commands from the =setup/= directory. This makes the =pipekit= and =capstone_tools= packages importable:
+
+#+begin_src sh
+cd setup
+python -m pipekit --help
+#+end_src
+
+The repository has two main Python areas:
+
+- =pipekit=: contract-based model splitting, calibration-set preparation, Hailo optimization and compilation, and remote bundle execution.
+- =capstone_tools=: camera network and recording utilities, calibration-frame evaluation helpers, structured output sinks, and keypoint comparison tools.
+
+Paths in pipeline contracts are generally machine-independent. Machine-specific paths are supplied through =HostSettings= and an environment file.
+
+* Quick start
+
+** Pipekit settings
+
+A settings file is required by commands accepting =--env=. It is a dotenv-style file:
+
+#+begin_src sh
+ARTIFACT_ROOT=/data/artifacts
+MODEL_CACHE=/data/models
+DFC_BIN=/home/user/envs/hailo-dfc/bin
+#+end_src
+
+Shell variables with the same names override file entries. Defaults, when variables are absent, are =ARTIFACT_ROOT=/data=, =MODEL_CACHE=$ARTIFACT_ROOT/models=, and =DFC_BIN=~/envs/hailo-dfc/bin=.
+
+** Plan and run contracts
+
+#+begin_src sh
+python -m pipekit split-plan \
+  --ledger /data/artifacts/ledger.json \
+  --config pipekit/config/split.yaml
+
+python -m pipekit run \
+  --ledger /data/artifacts/ledger.json \
+  --work-root /scratch/pipekit \
+  --env pipekit/envs/ws.env
+#+end_src
+
+** Calibration-set flow
+
+#+begin_src sh
+python -m pipekit calib-select \
+  --env pipekit/envs/ws.env \
+  --config pipekit/config/calib_select_calib01.yaml
+
+python -m pipekit calib-build \
+  --env pipekit/envs/ws.env \
+  --list FRAME_LIST_KEY \
+  --prep topdown_crop \
+  --size 384x288
+
+python -m pipekit calib-check \
+  --env pipekit/envs/ws.env \
+  --config pipekit/config/optimize_calib01.yaml \
+  --model MODEL_NAME \
+  --role both
+#+end_src
+
+** Bundle, run remotely, and ingest
+
+#+begin_src sh
+python -m pipekit bundle \
+  --ledger /data/artifacts/ledger.json \
+  --target pipekit/targets/target.yaml \
+  --env pipekit/envs/ws.env
+
+# On the target, run the generated launch.sh.
+# Back on the ledger host:
+python -m pipekit ingest \
+  --ledger /data/artifacts/ledger.json \
+  --bundle /data/artifacts/bundles/BUNDLE_ID \
+  --env pipekit/envs/ws.env \
+  --work-root /scratch/pipekit
+#+end_src
+
+* Pipekit command-line API
+
+The executable entry point is =python -m pipekit [COMMAND]=. Workflow modules register commands when loaded. Optional workflow dependencies may prevent a workflow from loading; the entry point logs a warning if an import fails.
+
+** Shared command behavior
+
+All ordinary commands use =--ledger PATH=. The ledger is a JSON file protected by a local file lock. It is not designed for NFS or SMB use.
+
+- =pipekit.main(argv=None, logger=None) -> int= configures logging, imports workflow registrations, and passes arguments to the CLI.
+- =pipekit.core.cli.main(argv=None) -> int= parses a command and invokes its =run(args)= method. Returns the command’s exit code. A missing file produces a concise error and exit code 2.
+- =Command.add_arguments(parser)= adds =--ledger= by default. Subclasses add command-specific arguments.
+- =Command.run(args) -> int= is the required command implementation.
+- =PlanCommand.scheduler(args) -> Scheduler= supplies contracts to plan.
+- =PlanCommand.run(args) -> int= adds the scheduler’s contracts to the ledger. Existing contract keys are skipped.
+- =Scheduler.contracts() -> list[Contract]= returns the work items in preferred scheduling order.
+
+**Registered commands**
+
+*** =split-plan=
+
+Plans one split contract per model in the YAML =models= list. Required arguments: =--ledger= and =--config=.
+
+*** =optimize-plan=
+
+Plans optimization contracts from a sweep YAML. Required arguments: =--ledger= and =--config=. Configuration determines model entries, sweep grid, target levels, requirements, calibration/probe sets, normalization, and optimization parameters.
+
+*** =compile-plan=
+
+Plans compilation for completed optimization records under =ARTIFACT_ROOT/optimized=. Required arguments: =--ledger= and =--env=. Optional =--model MODEL= may be repeated; default selects all models. =--include-synthetic= includes records produced from synthetic calibration data.
+
+*** =calib-synthetic=
+
+Writes a deterministic synthetic calibration or probe set for mechanics testing, not model evaluation. Required arguments: =--env=, =--role calibration|probe=, =--n=, and =--shape H,W,C=. Optional =--seed= defaults to 0. Prints JSON describing the set key, directory, role, shape, and whether it was newly created.
+
+*** =calib-select=
+
+Selects calibration and probe frames from one recorded session. Required arguments: =--env= and =--config=. Optional =--detector= overrides the detector ONNX path from the config. Prints the frame-list key, output path, counts, and per-cell shortfall.
+
+*** =calib-build=
+
+Builds calibration and probe image sets from a frame list. Required arguments: =--env=, =--list=, =--prep yolo_letterbox|topdown_crop=, and =--size HxW=. Optional =--pad= defaults to 114; =--padding= defaults to 1.25. Outputs JSON with set keys, shapes, locations, and contact-sheet paths.
+
+*** =calib-check=
+
+Runs an FP32 model check against calibration and/or probe data. Required arguments: =--env=, =--config=, and =--model=. =--role= is =both=, =calibration=, or =probe= (default =both=). Returns 1 if any selected check fails.
+
+*** =run=
+
+Claims and executes pending contracts eligible for the current host. Required arguments: =--ledger=, =--work-root=, and =--env=. Optional =--limit= caps the number of attempted contracts; repeat =--tag= to declare host tags.
+
+*** =status=
+
+Prints a JSON count of contracts grouped by status. Required argument: =--ledger=.
+
+*** =reset=
+
+Returns selected statuses to =pending=. Required argument: =--ledger=. Repeat =--status= with =pending=, =running=, =done=, or =failed=. Default is =failed=.
+
+*** =bundle=
+
+Packages eligible pending contracts for a target host. Required arguments: =--ledger=, =--target=, and =--env=. Optional arguments include =--out=, =--limit=, repeated =--label=, =--allow-dirty=, and launch overrides =--qos=, =--time=, =--max-parallel=. The default destination is =ARTIFACT_ROOT/bundles=. The source archive contains committed Git HEAD; uncommitted tracked changes require =--allow-dirty=.
+
+*** =task-run=
+
+Runs one task from a bundle. Required arguments: =--bundle=, =--index=, =--scratch=, =--results=, and =--dfc-bin=. Used by the generated bundle launcher. Writes task result files and prints a JSON summary.
+
+*** =ingest=
+
+Validates and adopts completed bundle results into the artifact root, work root, and main ledger. Required arguments: =--ledger=, =--bundle=, =--env=, and =--work-root=. Optional =--results= defaults to =<bundle>/results=. Prints JSON counts such as =done=, =failed=, =ineligible=, =corrupt=, =foreign=, =incomplete=, and =missing=.
+
+* Pipekit core API
+
+** Contracts and host requirements
+
+*** =Contract=
+
+Defined in =pipekit.models.contract=.
+
+Constructor fields:
+
+- =workflow: str=: workflow identifier such as ="split"= or ="optimize"=.
+- =stages: tuple[str, ...]=: registered stage names, executed in order.
+- =params: dict=: workflow parameters consumed by stages.
+- =label: str=: readable display label; defaults to an empty string.
+- =requires: Requirements=: host constraints; defaults to unconstrained minimum resources.
+
+Methods and properties:
+
+- =key -> str=: stable first 16 hexadecimal characters of SHA-256 over JSON-serialized =workflow=, =stages=, and =params=. The label and requirements are intentionally excluded.
+- =to_dict() -> dict=: JSON-compatible contract representation.
+- =Contract.from_dict(mapping) -> Contract=: rebuilds a contract, including nested requirements.
+
+*** =Requirements=
+
+Defined in =pipekit.models.requirements=. Constructor fields include =cpus= (default 1), =mem_gb= (0.0), =gpus= (0), =gpu_compute_caps= (empty means any), =gpu_mem_gb= (0.0), =disk_gb= (0.0), =walltime_h= (0.0), =platform= (default ="linux-x86_64"=), and =tags= (empty set).
+
+- =unmet(profile: HostProfile) -> list[str]= returns human-readable reasons the host does not satisfy this requirement.
+- =usable_gpus(profile) -> tuple[GPU, ...]= returns GPUs satisfying this requirement’s architecture and memory filters.
+- =to_dict() -> dict= serializes sets and tuples as JSON-friendly lists.
+- =Requirements.from_dict(mapping) -> Requirements= restores set/tuple fields.
+
+The resource comparison is against the measured process-visible host profile, not a nominal machine specification. Unknown memory or disk values are not treated as a failed comparison.
+
+*** Host models and settings
+
+- =GPU(index, name, compute_cap, mem_gb, driver)= represents one GPU.
+- =HostProfile(hostname, platform, cpus, mem_gb, gpus, deadline, scheduler, tags, disk_free_gb)= represents process-available resources.
+- =HostProfile.seconds_left() -> float | None= estimates remaining time before a known deadline.
+- =HostProfile.to_dict() -> dict= serializes the profile.
+- =HostInfo(hostname, pid, platform, python)= records execution identity.
+- =HostInfo.current() -> HostInfo= reads the current host and Python process details.
+- =HostSettings(artifact_root, model_cache, dfc_bin)= stores machine-specific paths.
+- =HostSettings.to_dict() -> dict[str, str]= emits string path values.
+
+*** =ContractRecord= and =Status=
+
+=Status= is a string enum: =pending=, =running=, =done=, =failed=.
+
+=ContractRecord= fields: =contract=, =status=, =attempts=, =host=, =started_at=, =finished_at=, =failed_stage=, =error=. =to_dict()= and =ContractRecord.from_dict(mapping)= serialize/restore records. Attempts increment on each claim; timestamps and failure details describe the current/latest attempt.
+
+** Host discovery and settings
+
+*** =probe(tags=(), disk_path=None) -> HostProfile=
+
+In =pipekit.core.capabilities=. Reads CPU affinity, cgroup and Slurm limits, visible NVIDIA GPUs, deadline information, and optionally free space at =disk_path=. =tags= are assigned to the resulting profile. The implementation is Linux-oriented.
+
+*** =read_dotenv(path: Path) -> dict[str, str]=
+
+In =pipekit.core.settings=. Reads simple =KEY=VALUE= lines, ignoring comments and blank lines, expands environment-variable references, and strips surrounding quotes and inline comments. Shell environment precedence is applied by =load_settings= rather than this function.
+
+*** =load_settings(dotenv: Path) -> HostSettings=
+
+Requires an existing file; missing files raise =FileNotFoundError=. Returns settings with shell variables taking precedence over file values.
+
+** Ledger
+
+Defined in =pipekit.core.ledger.Ledger(path: Path)=. The ledger reads and writes a JSON mapping from contract key to record. Mutations use an exclusive local file lock and atomic replacement.
+
+- =add(contracts: Iterable[Contract]) -> tuple[int, int]= adds unseen contracts and returns =(added, skipped)=.
+- =claim(host: HostInfo, eligible: Callable | None = None) -> ContractRecord | None= atomically claims the first pending eligible contract. A claim increments its attempt count and marks it running.
+- =mark_bundled(keys, bundle_id) -> dict[str, int]= claims still-pending keys for a bundle and returns key-to-attempt numbers.
+- =complete(key, attempt) -> bool= marks a currently owned attempt done; returns false if superseded.
+- =fail(key, attempt, stage, error) -> bool= marks a currently owned attempt failed.
+- =adopt(key, attempt, status, host, started_at, finished_at, failed_stage=None, error=None, before=None) -> bool= adopts a remote =done= or =failed= result only if this attempt still owns the contract. Optional =before= runs under the ledger lock before updating; its exception prevents the ledger update.
+- =release(key, attempt, before=None) -> bool= returns an owned but ineligible bundled attempt to pending. The consumed attempt number remains consumed.
+- =reset(statuses: Iterable[Status]) -> int= moves matching records back to pending and returns the count.
+- =records() -> dict[str, ContractRecord]= reads all records.
+- =summary() -> dict[str, int]= returns counts for every status.
+
+Malformed JSON, mismatched contract keys, invalid statuses, and file errors are not converted into successful results; callers should handle them explicitly.
+
+** Pipeline and stage extension API
+
+*** =Stage=
+
+Subclass =pipekit.core.stage.Stage= to add a stage:
+
+- Set a unique class attribute =name=.
+- Optionally set =telemetry_type= to a dataclass subclass of =Telemetry=.
+- Implement =run(self, ctx: StageContext, data: InputType) -> OutputType= with type annotations.
+
+Named stages register at class definition time. Duplicate stage names raise =ValueError=. =input_type()= and =output_type()= inspect the type hints. =stage_a | stage_b= creates a =Pipeline= containing both stages.
+
+*** =Pipeline=
+
+- =Pipeline(stages: Sequence[Stage])= constructs a chain and validates adjacent input/output types.
+- =Pipeline.from_names(names: Sequence[str]) -> Pipeline= instantiates registered stages; unknown names raise =KeyError=.
+- =names -> list[str]= reports the chain’s stage names.
+- =run(ctx: StageContext, data: Any) -> Any= runs sequentially and returns the last stage’s output. Writes one JSON telemetry file per stage into =ctx.work_dir/telemetry=. Stage exceptions are surfaced as =StageFailed(stage, cause)=; telemetry is written even when a stage fails.
+- =ChainError= indicates incompatible stage type annotations.
+- =StageFailed.stage= identifies the failing stage; =StageFailed.cause= retains the original exception.
+
+*** =StageContext= and telemetry
+
+=StageContext(contract, work_dir, host, settings, profile=None)= passes contract, attempt working directory, host identity, host settings, and optional resource profile to each stage. The optional profile is mainly for tests or ad-hoc execution. =Telemetry= is an empty base dataclass; stage-specific telemetry classes define fields with defaults.
+
+** Executor
+
+Defined in =pipekit.core.executor.Executor(ledger, work_root, settings, tags=())=.
+
+- =eligible(contract) -> bool= checks the contract requirements against the executor’s measured profile.
+- =ineligible() -> dict[str, list[str]]= describes pending contracts that this host cannot run.
+- =work_dir(record) -> Path= returns =<work_root>/<contract-key>/attempt-<number>=.
+- =run_one() -> Status | None= claims and executes one eligible contract; returns its status or =None= if none is available.
+- =run_all(limit=None) -> dict[str, int]= repeatedly runs contracts and returns counts by status. =limit= limits the number of attempts.
+- =write_error(work_dir, exception)= writes the full traceback to =error.txt=.
+- =host= and =profile= expose the executor’s detected identity and capability profile.
+
+Each attempt writes =attempt.json= with the contract, host, profile, settings, timestamps, status, and bundle provenance. The ledger stores the latest state; attempt directories preserve per-attempt artifacts.
+
+** File, output, process, and logging utilities
+
+- =sha256_file(path, chunk=1<<20) -> str=: file SHA-256 hex digest.
+- =sha256_json(obj) -> str=: SHA-256 of compact, key-sorted JSON.
+- =file_fact(path) -> FileFact=: path, SHA-256, and byte size.
+- =write_outputs(ctx, *dirs) -> None=: records artifact-root-relative output directories in =outputs.json=. Rejects directories outside =ARTIFACT_ROOT=.
+- =read_outputs(work_dir) -> list[str]=: returns recorded output paths, or an empty list if no marker exists.
+- =place(src, dst) -> None=: hardlinks a finished file when possible, otherwise copies it.
+- =run_logged(cmd, cwd, log, stdin="", env=None, timeout=None) -> tuple[int, str]=: executes a child process with combined output recorded to a log; returns exit code and log contents. A timeout kills the child and returns =-9=.
+- =configure_logging(level=logging.INFO) -> None=: configures one root stderr handler if none exists.
+- =get_logger(logger, module_name) -> Logger=: returns a supplied logger or a named logger.
+
+* Bundles and remote execution
+
+** Target profiles
+
+=Target= contains =name=, =profile=, =runtime=, =launch=, and original YAML =raw= mapping. The profile is a declared selection profile, while the actual executor checks resources on the target host at runtime.
+
+- =load_target(path: Path) -> Target= reads and validates target YAML. Runtime requires =python= and =dfc_bin=. Supported launch kinds are =local= and =slurm=; supported runtimes are =venv= and =apptainer=.
+- With Apptainer runtime =image: current=, image metadata is resolved using =setup/container/current.json= and =runtime.image_dir=.
+
+** Bundle public functions
+
+- =register_inputs(workflow)= is a decorator registering a function that maps =(Contract, artifact_root)= to required artifact-root-relative input file paths. Workflow plan modules register their own resolvers.
+- =build_bundle(ledger, target, artifact_root, out_root, limit=None, labels=(), allow_dirty=False) -> Path= selects pending contracts supported by the target, verifies inputs, snapshots committed source, creates per-task metadata and private ledgers, generates launch scripts, writes =SHA256SUMS=, and returns the bundle directory. Raises if no eligible work exists, required inputs are absent, source state is disallowed, or target settings are invalid.
+- =write_sha256sums(root, exclude_top=("SHA256SUMS", "results")) -> int= hashes bundle files and returns the number of entries written.
+- =verify_sha256sums(root) -> list[str]= returns missing or mismatched relative paths; an empty list means all checksums match.
+- =source_snapshot(allow_dirty) -> dict= returns repository root/path, HEAD commit, branch, and tracked-file dirty status. Raises if tracked changes exist and =allow_dirty=False=.
+
+A bundle contains =bundle.json=, task folders with =task.json= and private =ledger.json=, required input data, a source archive, checksum manifest, =run_one.sh=, and generated launch scripts.
+
+** Task and ingestion functions
+
+- =task_run(bundle, index, scratch, results, dfc_bin) -> dict= executes the indexed task, exports output and work files to a result directory, and returns its task result mapping. Result status is =done=, =failed=, or =ineligible=.
+- =ingest(bundle, results, ledger, artifact_root, work_root) -> dict[str, int]= validates complete results and checksums, installs outputs, and updates the ledger only if the result’s attempt still owns the contract.
+- Incomplete result directories are not adopted. Foreign bundle IDs, wrong attempts, and corrupt checksums are skipped and counted.
+- Output installation and ledger adoption are protected by the ledger’s attempt-ownership check.
+
+* Workflow API
+
+Workflow stages run through the pipeline API and use named stage registration. The stages listed below are ordered.
+
+** Split
+
+Module: =pipekit.workflows.split=.
+
+Stages: =split_prepare= → =split_search= → =split_extract= → =split_verify= → =split_record=.
+
+- =SplitScheduler(config).contracts() -> list[Contract]= reads YAML defaults and model entries, producing one contract per model.
+- =SplitParams.from_params(mapping) -> SplitParams= validates model name, source file, expected SHA-256, fixed dimensions, simplification, split rule, equivalence seed, and tolerance. Only =hailo8= is accepted.
+- =graph_from_onnx(path) -> GraphView= loads an ONNX graph and builds node, input, output, and initializer views.
+- =compute_cut(graph, seeds) -> Cut= computes host-side forward closure from seed nodes and the tensors crossing the host/chip boundary.
+- =initial_seeds(graph, rule) -> tuple[str, ...]= combines configured seed nodes and nodes whose operation is host-only.
+- =search_cut(graph, rule, oracle=None) -> SearchResult= iteratively expands a cut to avoid host-only producers at the boundary and, optionally, to satisfy a compiler oracle. Raises =SplitSearchError= when no valid cut is found within the iteration limit.
+- =Cut.violations(host_only_ops) -> tuple[CutTensor, ...]= identifies cut tensors produced by forbidden operations.
+- =GraphView.op_count(names=None) -> dict[str, int]= counts graph operations, optionally restricted to named nodes.
+- =name_unnamed_nodes(src, dst) -> tuple[Path, int]= saves a named ONNX model if unnamed nodes exist and returns the selected path and number renamed; duplicate existing node names raise =ValueError=.
+
+Stage results are typed data carriers: =PreparedModel=, =SplitDecision=, =ExtractedSplit=, and =VerifiedSplit=. Equivalence verification compares the original model and extracted backbone-plus-tail on deterministic random input. Final records are stored under =ARTIFACT_ROOT/splits/<model>/<record-key>=; =split.json= is the completion marker.
+
+** Calibration and probe data
+
+Modules: =pipekit.workflows.calib= and =pipekit.models.calib_list=.
+
+*** Configuration and persisted records
+
+- =DetectorConfig=: =onnx= path, =input= size (default 640), confidence threshold, NMS IoU, and minimum accepted person-box height fraction.
+- =SelectConfig=: takes-list path, corpus path, detector config, camera keys, calibration/probe frame counts, trim, candidate step, motion lag/fraction, detector headroom, and degraded-take permission. =from_dict(mapping)= rejects unknown keys and invalid motion settings; =to_dict()= provides JSON-compatible configuration.
+- =FrameRef=: metadata for a selected frame, including role/session/take/camera/frame identity, rotation, timestamps, motion score, detector box, and score. =to_dict()= serializes its box as a list; =from_dict(mapping)= restores the tuple.
+- =FrameList=: selected frame references plus config, source session, shortfalls, environment versions, and creation host. =refs(role=None) -> list[FrameRef]= returns all refs or filters to a role.
+- =CalibSet=: metadata for =frames.npy=, with set key, role, source, image shape, dtype, preprocessing, source references, and SHA-256. =hwc -> tuple[int, int, int]= returns image shape without batch. =refs() -> set[tuple]= returns frame identities. =from_dict(mapping)= checks schema.
+- =CheckRules.from_dict(mapping) -> CheckRules= loads calibration checks and rejects unknown rule names.
+- =CheckRecord.to_dict() -> dict= serializes one model/set check; =CheckRecord.from_dict(mapping)= validates schema and fields.
+
+*** Frame selection
+
+- =load_takes(cfg) -> list[tuple[Path, dict, str]]= reads and validates take manifests and returns =(take directory, manifest, manifest SHA-256)= entries. Rejects invalid take kinds/statuses/roles, missing camera data, duplicate takes, and mixed sessions.
+- =motion_scores(path, rotation, lag) -> ndarray= computes per-frame motion scores on shrunken grayscale frames; the final lag frames are NaN.
+- =pick_even(items, k) -> list[int]= chooses evenly spaced elements; returns none for nonpositive k and all elements when k is at least the available count.
+- =split_quota(n, k) -> list[int]= distributes an integer total across k cells.
+- =rebalance(quota, capacity) -> list[int]= reallocates shortfalls to cells with remaining capacity; raises if total capacity cannot fill the requested total.
+- =scan_cell(cell, cfg, quota, detector) -> None= evaluates evenly sampled motion candidates using the person detector and fills accepted high/low motion frame lists and boxes.
+- =pick_cell(cell, k, motion_frac) -> list[int]= selects accepted frames, preferring the requested high-motion fraction while filling from the other group when needed.
+- =refs_for(cell, picked) -> list[FrameRef]= combines selected frames with manifest and CSV metadata.
+- =select(cfg) -> tuple[str, dict, list[FrameRef], dict[str, int]]= returns session source, parameters, calibration-then-probe frame references, and quota shortfalls.
+- =write_list(root, source, params, refs, shortfall, env) -> tuple[FrameList, Path, bool]= writes or reuses a content-addressed frame list. The boolean indicates whether a new list was created.
+- =load_list(root, key) -> FrameList= loads an existing frame list; missing keys raise =FileNotFoundError=.
+- =PersonDetector(cfg)= loads a CPU ONNX detector. Calling it with an upright uint8 RGB image returns a list of =(x1, y1, x2, y2, score)= boxes in source-frame pixels.
+
+*** Decode and preprocessing
+
+- =upright_size(rotation, size=(1280, 720)) -> tuple[int, int]= returns upright width/height for =none=, =cw=, =ccw=, or =180= rotation.
+- =iter_frames(path, rotation, shrink=1, gray=False)= yields =(frame index, uint8 image)= pairs. RGB output shape is =(H,W,3)=; grayscale output is =(H,W)=. Requires ffmpeg; invalid rotation, incompatible shrink factor, truncated frames, or decode errors raise.
+- =read_rgb_csv(path) -> dict[int, tuple[int, float]]= maps frame index to sequence number and host timestamp.
+- =letterbox(rgb, out_h, out_w, pad=114) -> tuple[ndarray, float, tuple[int, int]]= returns resized/padded image, scale, and =(pad_x,pad_y)=.
+- =topdown_crop(rgb, box, out_h, out_w, padding=1.25) -> ndarray= applies a padded, aspect-preserving affine crop around a source-image box.
+- =contact_sheet(frames, n=16, cols=4, tile=256) -> ndarray= produces a tiled BGR image for OpenCV output.
+- =preprocessing_record(frame_list, prep, h, w, pad, padding) -> dict= creates metadata that identifies all preprocessing choices.
+- =build_frames(frame_list, refs, prep, h, w, pad, padding) -> ndarray= decodes selected frames and creates an NHWC uint8 image batch.
+- =build(root, frame_list, prep, h, w, pad=114, padding=1.25) -> dict= writes calibration and probe sets and contact sheets. Supported preprocessing is =yolo_letterbox= and =topdown_crop=.
+
+*** Calibration set storage and checks
+
+- =set_dir(root, role, set_key) -> Path= maps role to the =calib/= or =probe/= set directory.
+- =write_set(root, role, frames, source, preprocessing, items=(), seed=None) -> tuple[CalibSet, Path, bool]= writes or reuses a content-addressed set. =frames= must be uint8 =(N,H,W,3)=; optional items must match N. Writes =calib.json= last as the completion marker.
+- =load_set(directory) -> CalibSet= loads the marker; missing marker raises =FileNotFoundError=.
+- =verify_set(directory) -> CalibSet= re-hashes =frames.npy= and raises =ValueError= on mismatch.
+- =set_dir= and storage use roles =calibration= and =probe=; role names map to directories =calib= and =probe=.
+- =pixel_stats(frames) -> dict= returns per-channel pixel means and standard deviations.
+- =check_yolo(model, frames, rules) -> tuple[dict, dict[str, bool], list[str]]= measures person counts/scores and checks the one-person fraction.
+- =check_simcc(model, frames, rules) -> tuple[dict, dict[str, bool], list[str]]= checks stored versus swapped channel order, body score, and feet/body score warnings.
+- =run_check(spec, calib_set, set_dir, rules, model, env) -> CheckRecord= runs the adapter-specific check and records color order, pixel statistics, checks, and warnings.
+- =write_check(root, record) -> Path= persists the check record.
+- =load_check(root, set_key, onnx_sha256) -> CheckRecord= loads a stored check.
+- =require_checks(root, model_name, onnx_sha256, sets) -> dict= requires matching successful checks for real data before optimization; synthetic sets are handled separately.
+
+** Inference API
+
+Module: =pipekit.inference.onnx_pose=.
+
+- =ModelSpec.from_entry(name, entry, model_cache) -> ModelSpec= validates the model’s ONNX path, adapter, layout, color order, and three-channel normalization. Relative ONNX paths are resolved beneath =model_cache=.
+- =PoseModel(spec, session=None)= provides CPU ONNX Runtime session initialization and input normalization.
+- =PoseModel.tensor(rgb) -> ndarray= validates fixed input dimensions and converts NHWC uint8 RGB to normalized NCHW float32 with a batch dimension.
+- =PoseModel.__call__(rgb) -> list[Person]= abstract model inference operation.
+- =YoloV8PoseModel(spec, session=None, conf=0.5, iou=0.45)= decodes YOLOv8 pose output into sorted people with boxes and 17 keypoints. Unexpected output channel count raises =ValueError=.
+- =SimCCModel(spec, session=None)= decodes SimCC x/y distributions into a single person with =K= keypoints determined by the layout.
+- =Person= fields: =keypoints= (K,3) x/y/score, =score=, and optional =box=.
+- =load_model(spec, session=None) -> PoseModel= chooses YOLO or SimCC adapter.
+- =simcc_decode(sx, sy, hw) -> ndarray= converts SimCC bin arrays to coordinates and confidence, returning (...,K,3). Requires matching leading shapes for x and y arrays.
+
+Supported adapters are =yolov8_pose= and =simcc=. Supported layouts are =coco17=, =halpe26=, and =wholebody133=. Coordinate outputs are in model-input pixels.
+
+** Optimization
+
+Module: =pipekit.workflows.optimize=.
+
+Stages: =optimize_resolve= → =optimize_run= → =optimize_gate= → =optimize_record=.
+
+- =OptimizeParams.from_params(mapping) -> OptimizeParams= validates Hailo-8 architecture, optimization level 0–4, ratio in [0,1], three means and positive standard deviations, and positive calibration-set size. =to_params()= returns canonical JSON-compatible parameters used in the contract key.
+- =OptimizeScheduler(config).contracts() -> list[Contract]= expands the YAML grid over models, levels, and ratios, deduplicates contract keys, and orders by level, ratio, and model order.
+- =optimize_inputs(contract, artifact_root) -> list[str]= returns the artifact-relative split, calibration, and probe files needed to bundle the contract.
+- =render_script(params) -> str= renders the DFC model script with normalization, optimization level, 4-bit ratio, calibration size, and optional extra lines. Verifies that required directives are present.
+- =build_optimize_record(ctx, gated_result, files) -> OptimizeRecord= creates provenance-rich output metadata and a content-addressed record key. Requires worker hash, worker schema, and TensorFlow version metadata.
+- Successful records are stored under =ARTIFACT_ROOT/optimized/<model>/<record-key>= with =optimize.json= written last. Other files include the optimized HAR, model script, DFC log, worker result, and optional probe outputs.
+
+=OptimizeRecord= records the requested and achieved ratios, quantized layers, sets and normalization, gates, algorithms, outputs, SNR, timings, resources, tools, file hashes, and creator information.
+
+** Compilation
+
+Module: =pipekit.workflows.compile=.
+
+Stages: =compile_resolve= → =compile_run= → =compile_parse= → =compile_record=.
+
+- =CompileParams.from_params(mapping) -> CompileParams= validates compiler inputs and Hailo-8 architecture. =to_params()= returns canonical parameters.
+- =CompileScheduler(artifact_root, include_synthetic, models).contracts() -> list[Contract]= scans complete optimization records and creates compile contracts.
+- =compile_inputs(contract, artifact_root) -> list[str]= returns required optimize and split artifact paths.
+- =parse_compile_log(text) -> dict= extracts context counts, partition information, utilization, bandwidth, and timing facts from DFC output.
+- =parse_optimize_log(text) -> dict= extracts optimization algorithms, achieved 4-bit ratio, assigned layers, SNR, and scratch estimates.
+- =level_ok(level, facts) -> tuple[bool, str]= checks expected algorithm behavior for a requested optimization level and reports details.
+- Compilation records are written under =ARTIFACT_ROOT/compiled/<model>/<record-key>= with =compile.json= as the completion marker. The record includes the HEF, compiler facts, tail ONNX reference, inputs, resource use, and tool versions.
+
+** Hailo subprocess helpers
+
+- =dfc_version(dfc_bin: Path) -> str= queries the DFC package version using the DFC virtual environment’s Python. Raises =RuntimeError= if it cannot determine the version.
+- =dfc_env(ctx, tmpdir=None) -> dict[str, str]= builds a subprocess environment with the DFC environment first on PATH. It hides GPUs for CPU contracts and rejects a GPU contract when =CUDA_VISIBLE_DEVICES= explicitly hides them.
+
+* Evaluation metrics
+
+Module: =pipekit.eval.metrics=. Functions accept NumPy-compatible values.
+
+- =keypoint_error(candidate, reference) -> ndarray=: Euclidean distance per keypoint in pixels. Inputs must have matching leading dimensions and at least x/y in the final dimension. Output shape is (...,K).
+- =summarize(values) -> dict[str, float]=: returns median, 90th percentile, and maximum. Rejects empty arrays and NaN/infinity.
+- =group_medians(errors, groups) -> dict[str, float]=: computes median error for named keypoint-index groups. Rejects empty or out-of-range index lists.
+- =row_cosine(candidate, reference, eps=1e-12) -> ndarray=: cosine similarity along the final feature axis for each row. Zero-norm rows produce zero. Shapes must match.
+- =rel_max_abs(candidate, reference) -> float=: maximum absolute difference divided by maximum absolute reference value; if the reference is all zero, returns the absolute maximum difference.
+
+* Camera capture and OAK-D utilities
+
+** Camera configuration
+
+Module: =capstone_tools.config=.
+
+- =CameraEndpoint(name, target_ip, mac_bytes, mac_str, switch_port)= describes a configured device.
+- =CAMERAS= maps camera keys to endpoints. Configured keys include =front=, =side=, and =s1=.
+- =VLAN_INTERFACE= and =LOCAL_IP= are selected by host and can be overridden with =OAK_IFACE= and =OAK_LOCAL_IP=.
+- Network constants include =NETMASK=, =GATEWAY=, =BROADCAST_IP=, and =SUBNET_BROADCAST=.
+
+** Network and device APIs
+
+Module: =capstone_tools.network_probe=.
+
+- =ping(ip, count=3, timeout_sec=2) -> tuple[bool, float, float]= returns reachable, average RTT milliseconds, and packet-loss percentage.
+- =flush_arp(ip, interface=VLAN_INTERFACE) -> bool= deletes the neighbor entry.
+- =set_static_arp(ip, mac, interface=VLAN_INTERFACE) -> bool= creates or replaces a permanent ARP entry; typically requires elevated privileges.
+- =get_arp_table(interface=VLAN_INTERFACE) -> dict[str, str]= returns IP-to-lowercase-MAC mappings.
+- =diagnose_all() -> None= prints diagnostics for all configured cameras.
+
+Module: =capstone_tools.preflight=.
+
+- =wait_online(ip, timeout_s=30) -> bool= polls reachability until timeout.
+- =check_network(keys, timeout_s=30) -> list[dict]= waits for each configured camera and compares its ARP mapping against the expected MAC. Each result includes camera, IP, online state, RTT, observed and expected MAC, status (=pass=, =warn=, or =fail=), and detail.
+
+Module: =capstone_tools.device_scanner=.
+
+- =scan_depthai_devices() -> list[dict]= discovers active and bootloader devices and returns name/IP, device ID, protocol, state, raw description, and discovery source. If DepthAI is unavailable, prints a notice and returns an empty list.
+- =print_device_report() -> None= prints the discovery results.
+
+Module: =capstone_tools.device_eeprom=.
+
+- =flash_static_ip(target_ip, netmask=NETMASK, gateway=GATEWAY) -> tuple[bool, str]= writes static IPv4 configuration to device EEPROM and returns success plus message.
+- =flash_all_configured_devices() -> None= flashes each configured camera and prints status.
+
+Module: =capstone_tools.dhcp_bootstrap.DhcpBootstrapper(interface=VLAN_INTERFACE, local_ip=LOCAL_IP)= creates an interface-bound DHCP bootstrap responder. Construction fails if the local interface binding fails or no local IP is configured.
+
+- =run_until_bound(expected_count=2, timeout_sec=60) -> set[str]= services DHCP discovery/request packets for known camera MAC addresses and returns assigned IPs after handshakes or timeout.
+- Internal =_build_packet(msg_type, xid, mac, client_ip) -> bytearray= builds the response packet.
+
+** Stream test
+
+Module: =capstone_tools.stream_test=.
+
+- =StreamResult= contains camera key/name/IP, frames, drops, FPS, throughput in Mbps, RGB/depth dimensions, and optional error.
+- =run_stream(key, cam, seconds, rgb_size, fps, depth, barrier, out, encoded=False, kbps=20000) -> None= runs one camera’s DepthAI pipeline and stores its result in the shared dictionary. RGB may be encoded H.265; depth can be enabled or omitted.
+- =run_concurrent(keys, seconds=10, rgb_size=(1280,720), fps=30, depth=True, encoded=False, kbps=20000) -> list[StreamResult]= starts one synchronized worker per camera and returns collected results.
+- Stream tests require reachable OAK-D devices and the DepthAI package. A worker error is recorded in its =StreamResult= and aborts the shared barrier.
+
+** Session configuration and recording
+
+Module: =capstone_tools.models.session=.
+
+- =Shoes.from_dict(mapping, where) -> Shoes= validates shoe type and optional descriptive attributes.
+- =Outfit.from_dict(mapping, where) -> Outfit= parses outfit and optional shoes.
+- =Take.from_dict(mapping) -> Take= validates a take entry, role, moves, and outfit.
+- =SessionConfig.from_dict(mapping) -> SessionConfig= validates a session mapping, camera rotations, and unique take numbers. =find_take(number) -> Take | None= looks up a configured take.
+- =TakeSettings= is the resolved flat set of capture settings. Construction validates session/move labels, subject-code format, kind, and orientation for calibration/evaluation.
+
+Module: =capstone_tools.session=.
+
+- =validate(mapping) -> None= rejects unknown keys and invalid nested take/outfit/shoe/camera values; validation failures exit with a configuration message.
+- =load(path) -> tuple[SessionConfig, str]= reads YAML and returns the parsed config and SHA-256 of the original file bytes.
+- =write_template(path) -> None= writes a template but refuses to overwrite an existing file.
+- =take_entry(mapping, take) -> dict= returns the selected raw take mapping; errors if a nonempty take list does not contain the requested take.
+- =resolve(cli_values, config, take) -> tuple[TakeSettings, Take | None]= resolves each flat setting with precedence CLI > take entry > session > dataclass defaults. Missing required settings raise a configuration exit.
+- =check_required(values) -> None= validates required capture values, kind, subject codes, and folder-safe session/move strings.
+- =cameras(cli_cam, config) -> tuple[list[str], dict[str, str]]= chooses CLI camera keys, configured camera keys, or the defaults; returns camera keys and per-camera rotation mapping.
+
+Script: =setup/record.py=. Its CLI entry point is =main()=; it resolves session settings, performs network preflight, records cameras concurrently, computes take status, and writes the manifest last. Important helpers:
+
+- =build_pipeline(pipeline, args) -> tuple= builds RGB H.265 and aligned stereo-depth output queues.
+- =ts(frame) -> tuple[float, float]= extracts host and device timestamps in seconds.
+- =gaps(sequences) -> int= counts missing sequence numbers.
+- =sha256(path, bufsize=1<<20) -> str= hashes a file.
+- =link_check(rgb_queue, depth_queue, seconds) -> dict= checks FPS, frame counts, and gaps before capture.
+- =device_facts(device) -> dict= returns available device name and bootloader facts.
+- =sample_telemetry(device) -> list= samples temperature, CPU, and DDR use; unavailable readings are blank.
+- =git_info(repo) -> dict= returns commit, branch, and tracked-file dirty status when available.
+- =run_camera(key, outdir, settings, barrier, stop, summary) -> None= captures one camera into a take directory and fills the shared summary.
+
+The recorder writes camera streams, per-frame CSVs, calibration, telemetry, and a take-level =manifest.json=. The manifest is the completion marker. =take_status(summary, cameras, requested_s, interrupted, criteria)= determines =ok=, =degraded=, or =failed= and returns =(status, reasons)=.
+
+** Capture status
+
+Module: =capstone_tools.take_status=.
+
+=take_status(summary, cameras, requested_s, interrupted, c=CRITERIA) -> tuple[str, list[str]]= evaluates each camera’s stop reason, RGB/depth frame counts, spans, gaps, FPS, and stream count discrepancy. Status is =failed= if any hard failure exists; otherwise =degraded= if quality warnings exist; otherwise =ok=. The criteria mapping can be supplied for testing or alternate thresholds.
+
+* Output sinks
+
+Module: =capstone_tools.sinks=.
+
+- =as_dict(result) -> dict= accepts objects with =to_dict()= or mappings; otherwise raises =TypeError=.
+- =dumps(obj, indent=None) -> str= JSON-serializes paths, NumPy scalars/arrays, and sets using repository conversions. NaN values are rejected.
+- =dig(mapping, path) -> Any= retrieves a dotted path; =".“= returns the complete value; absent path components return =None=.
+- =Sink= defines =open(header)=, =write(result)=, and =close()= lifecycle methods and supports context-manager use.
+- =Column(header, path, width=8, fmt="{}", align=">")= describes a table column. =fmt= may be a format string or callable.
+- =TableSink(columns, stream=None)= writes headers and fixed-width rows to the provided text stream or stdout.
+- =JsonlSink(path=None, stream=None, append=False)= writes one JSON result per line; without a path, writes to stream/stdout.
+- =JsonSink(path)= accumulates results and atomically writes ={ "header": ..., "results": [...] }= on close.
+- =MultiSink(sinks)= forwards each lifecycle call to all contained sinks.
+- =make_sink(kind, path, columns, also_table=False) -> Sink= creates =table=, =jsonl=, or =json= output. JSON requires a path; JSONL to stdout cannot be combined with a table on stdout.
+
+Example:
+
+#+begin_src python
+from pathlib import Path
+from capstone_tools.sinks import Column, make_sink
+
+columns = [
+    Column("Model", "model_name", width=20, align="<"),
+    Column("Median px", "errors.median", width=10, fmt="{:.2f}"),
+]
+sink = make_sink("json", Path("results.json"), columns, also_table=True)
+with sink:
+    sink.open({"tool": "example"})
+    sink.write({"model_name": "pose_model", "errors": {"median": 1.25}})
+#+end_src
+
+* Keypoint probe utility
+
+Module: =capstone_tools.kpt_probe=. It compares FP32, DFC-native, and quantized outputs for SimCC pose models. It is a CLI utility as well as a collection of reusable comparison functions.
+
+- =script_extra(alls_text) -> tuple[str, ...]= extracts model-script lines beyond pipekit’s standard directives.
+- =dfc_to_cut(array, cut_shape) -> ndarray= converts DFC layout into the ONNX cut tensor layout. Accepts =(N,1,C,R)= or =(N,R,C)= when compatible with the supplied =[1,R,C]= shape.
+- =match_outputs(dfc_outputs, cuts) -> dict[str, ndarray]= matches each DFC output to exactly one cut tensor by shape; refuses ambiguous, missing, or invalid pairings.
+- =evaluate(fp_cut, native_cut, quant_cut, fp_kpts, native_kpts, quant_kpts, groups, gate_rel=GATE_REL) -> tuple[Gate, dict, ErrorStats, ScoreStats]= gates native-vs-FP32 cut agreement, computes cut-row cosine medians, keypoint pixel-error statistics, and mean keypoint scores.
+- =ort_session(path) -> ONNX Runtime session= opens a CPU inference session.
+- =run_backbone(session, frames, mean, std) -> dict[str, ndarray]= runs normalized uint8 NHWC frames and returns batches for each cut output.
+- =run_tail(session, cuts) -> tuple[ndarray, ndarray]= runs tail inference for each frame and returns SimCC x/y distributions.
+- =identity(record_dir, opt=None) -> dict= returns identifying fields from =optimize.json= and the model script.
+- =probe_record(record_dir, root, models, model_cache, gate_rel=GATE_REL, session=ort_session) -> KptProbeResult= evaluates one optimization record. Requires a SimCC model and saved DFC probe outputs. It verifies source sets and artifacts before evaluation.
+- CLI usage accepts =--env=, =--config=, one or more record directories, and sink-output options. Exit status is zero only when all records pass their gates and can be checked.
+
+* Run capture and database ingestion utilities
+
+These scripts are separate from =pipekit=’s contract ledger.
+
+** =documentation/runs/runrec.py=
+
+Runs a supplied external command while recording its inputs, outputs, environment/version metadata, stdout, side logs, and timing.
+
+- =sha256(path, buf=1<<20) -> str= computes a file digest.
+- =describe(paths) -> list[dict]= returns resolved path, byte count, and SHA-256 for each path.
+- =versions() -> dict= queries Python, Git, DFC, and HailoRT versions on a best-effort basis.
+- =main() -> None= parses stage/model/parameters/input/output globs and a command after =--=, executes it, and writes a run directory under =RUNS_ROOT= (default =/data/runs=). It exits with the wrapped command’s status.
+
+** =documentation/runs/ingest.py=
+
+Loads completed run directories into PostgreSQL. Requires =PG_DSN=; =RUNS_ROOT= defaults to =/data/runs=.
+
+- =sha256(path, buf=1<<20) -> str= computes a file digest.
+- =parse(text) -> dict= extracts recognized metrics from tool output using the module’s regex rules.
+- =ingest_run(cursor, directory) -> None= inserts the run, artifacts, extracted metrics, and raw-file metadata.
+- =main() -> None= creates the schema/tables if needed and ingests directories containing =DONE= markers.
+
+* Errors and integration guidance
+
+- Validate configuration at the boundary with the provided =from_dict= and =from_params= constructors. Unknown keys are generally rejected to avoid silent configuration mistakes.
+- Treat content-addressed record directories as complete only when their marker exists: =split.json=, =calib.json=, =optimize.json=, or =compile.json=.
+- Preserve attempt numbers and contract keys when transferring bundle results; ingestion intentionally rejects stale or superseded attempts.
+- Keep the ledger on a local filesystem. Its file locking is not a distributed coordination mechanism.
+- Hailo workflows require a working DFC installation and configured =DFC_BIN=. Calibration selection/build/check also require the relevant ffmpeg, OpenCV, ONNX Runtime, and model artifacts.
+- Camera and DHCP utilities have real network/device effects. Confirm interface, host IP, camera selection, and required privileges before invoking them.
+- NumPy arrays passed to pose and calibration APIs are expected to follow the documented dtype, layout, channel order, and dimensions. In particular, calibration images are uint8 NHWC RGB; pose-model tensors are normalized NCHW float32 internally.
