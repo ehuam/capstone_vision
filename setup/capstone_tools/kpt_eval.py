@@ -1,0 +1,83 @@
+"""
+Keypoint-evaluation family: the result of comparing one optimize record's keypoints with FP32.
+
+Written today by capstone_tools.kpt_probe (a one-off screen, not stored under ARTIFACT_ROOT); the
+same shape is meant to become the record of the HEF evaluation stage on VM 103, so the schema is
+defined once, here.
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field, fields
+from typing import Any, Dict, Optional, Tuple
+
+KPT_PROBE_SCHEMA = 1
+STATUSES = ("ok", "gate_failed", "error")
+
+
+@dataclass(frozen=True)
+class Gate:
+    """The candidate's FP path must equal FP32, or the comparison is not trustworthy (layout, inputs)."""
+    native_vs_fp_rel: float          # max |native - fp32| / max |fp32| at the cut, worst cut tensor
+    native_error_px_max: float       # keypoint error of native vs FP32 (expected about 0)
+    threshold_rel: float
+    passed: bool
+
+
+@dataclass(frozen=True)
+class ErrorStats:
+    """Keypoint error of the quantized output against FP32, in model-input pixels."""
+    median: float
+    p90: float
+    max: float
+    groups: Dict[str, float]         # median per keypoint group (body, ankles, feet, ...)
+
+
+@dataclass(frozen=True)
+class ScoreStats:
+    """Mean keypoint score (SimCC: min of the x and y peaks)."""
+    fp32_mean: float
+    native_mean: float
+    quant_mean: float
+
+
+@dataclass(frozen=True)
+class KptProbeResult:
+    schema: int
+    status: str                      # ok | gate_failed | error
+    record_dir: str
+    record_key: Optional[str] = None
+    model_name: Optional[str] = None
+    split_key: Optional[str] = None
+    probe_set: Optional[str] = None
+    opt_level: Optional[int] = None
+    script_extra: Tuple[str, ...] = ()   # model-script lines beyond the pipekit base script
+    layout: Optional[str] = None
+    n_frames: Optional[int] = None
+    gate: Optional[Gate] = None
+    row_cosine_median: Dict[str, float] = field(default_factory=dict)   # per cut tensor, quant vs FP32
+    error_px: Optional[ErrorStats] = None
+    score: Optional[ScoreStats] = None
+    message: str = ""
+    tool: Dict[str, Any] = field(default_factory=dict)                  # name, version, created_on, host
+
+    def __post_init__(self):
+        if self.status not in STATUSES:
+            raise ValueError(f"status {self.status!r} not in {STATUSES}")
+
+    def to_dict(self) -> Dict[str, Any]:
+        d = asdict(self)
+        d["script_extra"] = list(self.script_extra)
+        return d
+
+    @classmethod
+    def from_dict(cls, raw: Dict[str, Any]) -> KptProbeResult:
+        if raw.get("schema") != KPT_PROBE_SCHEMA:
+            raise ValueError(f"kpt probe schema {raw.get('schema')} != {KPT_PROBE_SCHEMA}")
+        if unknown := set(raw) - {f.name for f in fields(cls)}:
+            raise ValueError(f"kpt probe result: unknown keys {sorted(unknown)}")
+        d = dict(raw)
+        d["script_extra"] = tuple(d.get("script_extra") or ())
+        for name, sub in (("gate", Gate), ("error_px", ErrorStats), ("score", ScoreStats)):
+            if d.get(name) is not None:
+                d[name] = sub(**d[name])
+        return cls(**d)
