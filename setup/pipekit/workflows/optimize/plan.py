@@ -63,6 +63,8 @@ class OptimizeScheduler(Scheduler):
                     if lv not in by_level:
                         raise ValueError(f"level {lv} has no target")
                     for r in g["ratios"]:
+                        overrides = dict(mc.get("overrides") or dict())
+                        tag = str(overrides.pop("tag", ""))     # information: not a parameter, not in key
                         p = OptimizeParams.from_params({
                             **defaults,
                             "model_name": m,
@@ -73,10 +75,10 @@ class OptimizeScheduler(Scheduler):
                             "std": mc["normalization"]["std"],
                             "opt_level": lv,
                             "ratio": r,
-                            **mc.get("overrides", {}),                        
+                            **overrides,
                         })
                         c = Contract("optimize", OPTIMIZE_STAGES, p.to_params(),
-                                     f"{m}_L{lv}_r{p.ratio:g}", by_level[lv][1])
+                                     f"{m}_L{lv}_r{p.ratio:g}", by_level[lv][1], tag)
                         if c.key not in seen:
                             seen.add(c.key)
                             out.append(c)

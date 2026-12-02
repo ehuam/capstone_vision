@@ -34,6 +34,7 @@ class Contract:
     params: dict[str, Any]      # read by stages; never host specific
     label: str = ""             # easy to read file name; e.g. "rtmw_l_384x288"
     requires: Requirements = field(default_factory=Requirements) # where it may run; NOT in key
+    tag: str = ""               # experiment name from the YAML (e.g. "E2 dw16"); informational only, not in key
     
     @property
     def key(self) -> str:
@@ -56,6 +57,7 @@ class Contract:
             "stages": list(self.stages),
             "params": self.params,
             "label": self.label,
+            "tag": self.tag,
             "requires": self.requires.to_dict()
         }
     
@@ -66,7 +68,8 @@ class Contract:
             tuple(d["stages"]),
             d["params"],
             d.get("label", ""),
-            Requirements.from_dict(d.get("requires", {}))
+            Requirements.from_dict(d.get("requires", {})),
+            d.get("tag", "")
         )
     
 @dataclass(frozen=True)

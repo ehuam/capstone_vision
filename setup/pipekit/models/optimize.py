@@ -141,6 +141,7 @@ class OptimizeRecord:
     tools: dict
     files: dict                          # name -> {sha256, bytes}
     created_on: dict                     # host facts (information, not part of record_key)
+    tag: str = ""                        # experiment name from the contrat (information, not part of record_key)
 
     def to_dict(self) -> dict:
         return asdict(self)

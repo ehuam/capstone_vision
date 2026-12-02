@@ -18,6 +18,9 @@ Run from setup/ (torch-cuda: numpy, onnxruntime, yaml):
     python -m capstone_tools.kpt_probe --env pipekit/envs/ws.env \\
         --config pipekit/config/optimize_calib01.yaml RECORD_DIR [RECORD_DIR ...]
 
+Tag: the experiment's human name (e.g. "E2 dw16"), from the record's optimize.json (the
+optimize YAML's overrides: tag:), else from a --tags file for records made before tags existed.
+
 Exit status: 0 when every record is ok, 1 when any gate failed or any record could not be checked.
 """
 from __future__ import annotations
@@ -166,6 +169,24 @@ def run_tail(sess, cuts: Mapping[str, np.ndarray]) -> Tuple[np.ndarray, np.ndarr
 def _tool_info() -> Dict[str, Any]:
     return {"name": TOOL_NAME, "version": TOOL_VERSION, "host": socket.gethostname(),
             "created_on": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")}
+
+def load_tags(path: Optional[Path]) -> Dict[str, str]:
+    """--tags file: YAML mapping record_key -> tag, for records made before optimize.json had a tag."""
+    if path is None:
+        return {}
+    import yaml
+    raw = yaml.safe_load(Path(path).read_text()) or {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"{path}: expected a mapping record_key -> tag")
+    return {str(k): str(v) for k, v in raw.items()}
+
+
+def resolve_tag(opt: Mapping[str, Any], tags: Mapping[str, str]) -> Tuple[str, str]:
+    """-> (tag, note). The record's own tag wins over the --tags file; a disagreement is noted."""
+    own, given = str(opt.get("tag") or ""), tags.get(str(opt.get("record_key")), "")
+    if own and given and own != given:
+        return own, f"tag {own!r} from optimize.json; --tags file says {given!r}"
+    return own or given, ""
 
 
 def identity(record_dir: Path, opt: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:

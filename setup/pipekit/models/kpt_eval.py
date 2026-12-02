@@ -45,6 +45,7 @@ class KptProbeResult:
     schema: int
     status: str                      # ok | gate_failed | error
     record_dir: str
+    tag: str = ""                    # human-readable name of the experiment (e.g. "E2 dw16"), from the record's optimize.json (the optimize YAML's overrides: tag:), else from a --tags file for records made before tags existed.
     record_key: Optional[str] = None
     model_name: Optional[str] = None
     split_key: Optional[str] = None

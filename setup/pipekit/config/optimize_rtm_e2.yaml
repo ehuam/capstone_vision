@@ -31,8 +31,9 @@ models: # order = run order within a level
     layout: halpe26
     colour: rgb
     overrides:
+      tag: "E2 dw16" # E2 : E1 plus 16-bit depthwise layers only (no conv line); 
       script_extra: 
-      - "quantization_param({dw*}, precision_mode=a16_w16)" #E2 : E1 plus 16-bit depthwise layers only (no conv line); record 0bad58a7369457af
+      - "quantization_param({dw*}, precision_mode=a16_w16)" # L1 plus 16-bit depthwise layers only
       
       
     
