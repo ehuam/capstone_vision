@@ -1,0 +1,169 @@
+#+TITLE: Session log 2026-12-01/02 (part 7): RTM quantization experiments, kpt_probe
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-12-02 Wed>
+#+FILETAGS: :pipekit:dfc:optimize:rtmpose:diagnosis:eval:session:
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+Snapshot log: starts where [[file:claude/session_log_2026-12-01_06.org]] ends (ScaleNorm on the
+host; RTM still broken at L0; next: L1). Earlier logs are not edited.
+Host: VM 102 (=capstone-ws=); =torch-cuda= for pipekit, =hailo-dfc= for DFC tools. DFC 3.34.0 on
+the CPU. Times from the record directories (VM clock).
+Related: [[file:claude/kpt_probe_design.org]], [[file:claude/kpt_probe_runbook.org]].
+
+* 1. Summary
+- L1 (bias correction) barely helps the RTM backbones: RTMPose 0.50 dB, RTMW 2.57 / 1.36 dB.
+- The damage sits at the *pointwise convolution right after each depthwise convolution*. 16-bit
+  depthwise layers (E2) lift RTMPose to 3.59 dB: the best configuration so far.
+- 16-bit regular convolutions *hurt*, alone (E1), with the depthwise layers (E4), restricted to
+  the first stage (E5), and also without bias correction (L0 pair). DFC's equalization is a
+  silent no-op on this model (E3).
+- Reading: a systematic error that bit width does not fix and bias correction partly fixes
+  (hypothesis: the hardware SiLU approximation over wide ranges, or saturation). Not confirmed.
+- Simple-mode per-layer SNR does not predict output SNR (E5): rank runs by output, use the
+  per-layer numbers only to locate.
+- Built =kpt_probe= (keypoint error against FP32) to judge whether E2 is usable; design and
+  runbook written. Not yet run on the VM.
+
+* 2. L1 for the RTM models (2026-12-01, real ledger)
+| Model | Record | Output SNR (dB) | DFC's SNR (dB) |
+|-------+--------+-----------------+----------------|
+| RTMPose | =ef476a2dd11b0065= | 0.50 | 0.44 |
+| RTMW | (ledger =optimize_calib01.json=) | 2.57 / 1.36 | - |
+- Our SNR and DFC's agree for RTMPose, so the metric is not the problem.
+- Algorithms at L1 (from =hailo_sdk.client.log=): ran Mixed Precision, Statistics Collector, Fix
+  zp_comp Encoding, MatmulDecomposeFix, Bias Correction (1,024 entries, 6 min 40 s), Layer Noise
+  Analysis; skipped MatmulDecompose, LayerNorm Decomposition, Matmul Equalization, Finetune
+  encoding, Adaround, QFT. Regular equalization is not in the list.
+
+* 3. Per-layer noise analysis (RTMPose)
+Tools: =hailo analyze-noise HAR --data-path /data/probe/2340c25ef7f884b9/frames.npy --batch-size 8
+--data-count 32 --analyze-mode simple=, then =hailo profiler HAR --out-path X.html= (its =--csv= is
+empty; the HTML embeds =snr_per_layer= and =ranges=), then =~/dfc-test/noise/snr_per_layer.py X.html
+X.har= (per-layer SNR and precision mode in network order). Each run in its own folder under
+=~/dfc-test/noise/=; =analyze-noise= writes into the HAR, so it works on a copy.
+
+** 3.1 L1
+- Many convolution, avgpool, ew_mult, concat and ew_add layers below 0 dB; depthwise layers fine
+  (median 12.7 dB).
+- Ranges: the destructive convolutions have kernel ranges 10-20x the healthy ones (=conv16= -71..46,
+  =conv10= +-33, =conv13= -40..20); activations up to 250; =ew_mult2= input up to 305.
+
+** 3.2 The pattern
+Every large drop is the convolution right after a depthwise layer (E1 numbers):
+| Pair | Depthwise (dB) | Next conv (dB) |
+|------+----------------+----------------|
+| =dw1= -> =conv8= | 14.73 | 6.47 |
+| =dw2= -> =conv10= | 19.76 | -1.26 |
+| =dw3= -> =conv16= | 17.42 | -6.38 |
+| =dw4= -> =conv18= | 4.74 | -3.47 |
+| =dw5= -> =conv20= | 8.26 | -2.17 |
+| =dw6= -> =conv22= | 8.90 | -1.33 |
+Hypothesis behind E2: small-range depthwise channels lose precision, and the pointwise kernels
+that follow carry large weights for exactly those channels (the classic depthwise-separable case
+that cross-layer equalization was invented for).
+
+** 3.3 Reading the simple-mode SNR
+Not a layer's own error: 16-bit convolutions in E1 still scored -7 dB. Not purely cumulative
+either: some layers score above the layer before them. Used only to locate.
+
+* 4. Experiments (RTMPose, ledger =/data/ledgers/rtm_quant_experiments.json=)
+Each experiment is a copy of =pipekit/config/optimize_rtm_exp.yaml= with its own =script_extra=
+(configs under =setup/pipekit/config/=).
+| Run | Config | Record | Level | Change | Output SNR (dB) |
+|-----+--------+--------+-------+--------+-----------------|
+| L0 | calib01 | =72219a7f97a3e319= | 0 | none | -0.23 |
+| L1 | calib01 | =ef476a2dd11b0065= | 1 | none | 0.50 |
+| E1 | =optimize_rtm_exp= | =a7eee4228bcafc8e= | 1 | =quantization_param({conv*}, precision_mode=a16_w16)= | 0.18 |
+| E2 | =optimize_rtm_e2= | =0bad58a7369457af= | 1 | =quantization_param({dw*}, precision_mode=a16_w16)= | *3.59* |
+| E3 | =optimize_rtm_e3= | =9cad720dd63455da= | 1 | =pre_quantization_optimization(equalization, policy=enabled)= | 0.50 |
+| E4 | =optimize_rtm_e4= | =8574f95d78949efc= | 1 | =dw*= and =conv*= at 16-bit | -0.96 |
+| E5 | =optimize_rtm_e5= | =f50bd95e8e109e46= | 1 | =dw*= and =[conv1 ... conv18]= at 16-bit | -0.32 |
+| E2-L0 | =optimize_rtm_e2_l0= | =197c244c5d571abb= | 0 | as E2 | -0.51 |
+| E4-L0 | =optimize_rtm_e4_l0= | =b3a2c3c37983ad8a= | 0 | as E4 | -1.62 |
+
+** 4.1 E1: 16-bit convolutions (12:12-12:21)
+- Applied: 62 =a16_w16_a16= layers, 150 layers in total (L1: 100).
+- Early layers improved by 8-17 dB (=conv1-conv7=); the losses after the depthwise layers did not.
+- Conclusion at the time: convolution precision is not the cause.
+
+** 4.2 E2: 16-bit depthwise layers only
+- Intended as "E1 plus depthwise"; the hand-edited config kept only the =dw*= line, which turned
+  out to be the cleaner test. Its comment still reads "E1 plus ..." (fix pending).
+- All 12 depthwise layers =a16_w16_a16=; 109 layers. The gain carries through the network:
+  =conv10= -1.27 -> 6.43, =concat1= 0.62 -> 7.71, =ew_mult2= -3.20 -> -0.41.
+- Still lossy: the pointwise conv after each depthwise layer (=dw3= 36.4 -> =conv16= -4.8), now fed
+  by a clean 16-bit output cut back to 8 bits (=precision_change= layers).
+
+** 4.3 E3: equalization
+Probe outputs bit-identical to L1 (=native_0=, =quant_0=: equal, max diff 0.0). DFC accepts the
+command and does nothing, with nothing in the log. Plausible reason: SiLU between each depthwise
+and pointwise pair (equalization is exact only for activations such as ReLU). Not verified.
+
+** 4.4 E4: depthwise and convolutions at 16-bit (21:34-21:44)
+- Up to =conv18=, better than E2 (=conv8= 8.3 -> 15.1, =conv10= 6.4 -> 10.1, =conv16= -4.8 -> 3.4).
+- From =conv19= on, behind E2 by 2-4 dB per block; output -0.96 dB.
+- Checked and rejected: SiLU split off from 16-bit convolutions. The HN (=.hn= inside each HAR)
+  shows the convolutions keep SiLU fused in every run; the extra =activation= layers are linear
+  precision changes (L1 4, E2 13, E4 30, E1 54 of which 12 SiLU: the depthwise SiLUs split off
+  when the depthwise layers stayed 8-bit).
+- No warnings in =hailo_sdk.client.log= or =worker.log= (only TensorFlow's absl notice).
+
+** 4.5 E5: 16-bit only where E4 won (22:03-22:13)
+=dw*= plus =conv1-conv18=: -0.32 dB. Adding 16-bit exactly where per-layer SNR improved lowered
+the output by 3.9 dB.
+Caution: the cut at =conv18= was chosen from the 32 probe frames.
+
+** 4.6 L0 pair: is bias correction the reason? (22:14-22:18)
+| Run | L0 (dB) | L1 (dB) |
+|-----+---------+---------|
+| none | -0.23 | 0.50 |
+| E2 | -0.51 | 3.59 |
+| E4 | -1.62 | -0.96 |
+No. Without bias correction 16-bit convolutions still hurt, and at L0 every 16-bit change lowers
+the output, even 16-bit depthwise alone. Only 16-bit depthwise together with bias correction
+gives a large gain.
+
+* 5. Interpretation (to test)
+- More bits do not help at L0, so rounding precision is not the dominant error; bias correction
+  (which removes the systematic, per-channel mean error) is what makes E2 work.
+- Candidates for a systematic error that bit width does not touch: the hardware SiLU
+  approximation over the wide activation ranges of this model (YOLOv8 uses SiLU too, with much
+  narrower ranges), or saturation of clipped ranges. Neither confirmed.
+- Thesis-level finding so far: on DFC 3.34, RTMPose at L0-L1 carries a large systematic
+  quantization error in its CSPNeXt backbone, concentrated at the depthwise -> pointwise pairs;
+  16-bit depthwise layers plus bias correction is the best configuration (3.6 dB, against
+  YOLOv8's 8-22 dB).
+
+* 6. kpt_probe (2026-12-02)
+Why: backbone SNR ranks runs but is not the thesis metric; the 2026-12-01 end-to-end check was an
+ad hoc heredoc and is gone. Rebuilt as a reusable utility.
+| Decision | Choice |
+|----------+--------|
+| Home | driver in =capstone_tools= (one-off, read-only); metrics, decode and result schema in pipekit's library (reused later by a VM 103 stage on =.hef= outputs) |
+| Metrics | keypoint error in pixels (median, p90, max, per group), scores, row cosine, all against FP32 |
+| Gate | native vs FP32 at the cut, relative, 1e-3 |
+| Output | sinks: table, JSON lines (file or stream), JSON document; new formats are new sinks |
+| Scope | SimCC (RTMPose, RTMW); YOLO later |
+Files: =capstone_tools/kpt_probe.py=, =capstone_tools/sinks.py=, =pipekit/eval/{__init__,metrics}.py=,
+=pipekit/models/kpt_eval.py=, =pipekit/inference/onnx_pose.py= (=simcc_decode= extracted),
+=pipekit/inference/__init__.py=, =tests/test_kpt_eval.py=. Tests pass with stand-in sessions; the
+existing =test_calib_check.py= still passes.
+Package conventions learned: =capstone_tools= modules are 4-space library modules (only the
+top-level =cli.py= uses 2), imported by =cli.py= / =record.py=; the package has no =__init__.py=.
+Practice change: any diagnostic worth rerunning goes in a file, not a heredoc.
+
+* 7. Open items
+- [ ] Install kpt_probe on VM 102 (runbook section 2) and run the RTMPose series (runbook 3.2).
+- [ ] Decide from keypoint error: E2 usable for the thesis or not.
+- [ ] Apply the E2 recipe to RTMW (same CSPNeXt backbone): one L1 run.
+- [ ] One L2 (QFT) run with the E2 configuration on the GPU / HPC: the remedy for systematic error.
+- [ ] Fix the comment in =optimize_rtm_e2.yaml= ("L1 plus 16-bit depthwise layers only").
+- [ ] Commit the experiment configs (=optimize_rtm_e2/e3/e4/e5/e2_l0/e4_l0.yaml=) and kpt_probe.
+- [ ] (carried) Full grid; motion split; YOLO end-to-end decode; =calib_set_workflow.org= update.
+
+* Activity Log
+| Date       | Entry |
+|------------+-------|
+| 2026-12-01 | RTM L1; per-layer noise analysis; E1-E5 and the L0 pair; depthwise layers located as the main noise source; 16-bit convolutions and equalization ruled out |
+| 2026-12-02 | kpt_probe designed with Edgar (placement, sinks), built and tested; design doc and runbook |
