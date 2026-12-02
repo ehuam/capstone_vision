@@ -4,12 +4,15 @@ and a record without them is refused. Stand-in objects, no DFC.
 Run from the repo root:  python tests/test_record_keys.py
 """
 import sys
-from dataclasses import dataclass
+
 from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from pipekit.models.contract import Contract, HostInfo
+from pipekit.models.settings import HostSettings
+from pipekit.models.stage import StageContext
 from pipekit.models.files import FileFact                                    # noqa: E402
 from pipekit.models.optimize import OPTIMIZE_RECORD_SCHEMA, OptimizeParams   # noqa: E402
 from pipekit.workflows.optimize.record import build_optimize_record         # noqa: E402
@@ -30,18 +33,26 @@ def gated(worker_sha="w" * 64, schema=1, tf="2.18.0"):
              "dfc_snr": {}, "scratch_gb_announced": None}
     return SimpleNamespace(run=run, facts=facts, gates={})
 
+def context(tag: str = "") -> StageContext:
+    return StageContext(
+        contract=Contract(workflow="optimize", stages=(), params={}, tag=tag),
+        work_dir=Path("."),
+        host=HostInfo.current(),
+        settings=HostSettings(Path("."), Path("."), Path(".")),
+    )
 
-@dataclass
-class Host:
-    hostname: str = "test"
 
 
 def main() -> None:
-    ctx = SimpleNamespace(contract=SimpleNamespace(key="k"), profile=None, host=Host())
+    ctx = context()
     files = {"model_script.alls": FileFact(Path("x"), "a" * 64, 1)}
     base = build_optimize_record(ctx, gated(), files)
     assert base.schema == OPTIMIZE_RECORD_SCHEMA == 3
     assert {"worker_sha256", "worker_schema", "tensorflow"} <= set(base.inputs)
+    tagged = build_optimize_record(context(tag="E2 dw16"), gated(), files)
+    assert tagged.tag == "E2 dw16" and base.tag == ""
+    assert tagged.record_key == base.record_key, "a tag changed the record key"
+    assert "tag" not in base.inputs    
     for kw in ({"worker_sha": "v" * 64}, {"schema": 2}, {"tf": "2.19.0"}):
         other = build_optimize_record(ctx, gated(**kw), files)
         assert other.record_key != base.record_key, kw
@@ -54,6 +65,10 @@ def main() -> None:
             assert "record key incomplete" in str(e)
     print(f"optimize key ok: {base.record_key}; worker, worker schema and TF each change it; "
           f"missing values refused")
+from pipekit.models.contract import Contract, HostInfo
+from pipekit.models.settings import HostSettings
+from pipekit.models.stage import StageContext    print("tag ok: copied into the record, not part of the record key")
+    
     print("all passed")
 
 
