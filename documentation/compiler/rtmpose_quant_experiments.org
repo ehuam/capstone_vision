@@ -1,0 +1,154 @@
+#+TITLE: RTMPose quantization experiments: what each run is, and what the results mean
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-12-02 Wed>
+#+FILETAGS: :rtmpose:dfc:quantization:results:reference:
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+Reference for the RTMPose runs of 2026-12-01 (E1-E5 and their controls) and the keypoint check
+of 2026-12-02. Use it to translate a record hash into an experiment and a result.
+Detail and timeline: [[file:claude/session_log_2026-12-02.org]]. Tool: [[file:claude/kpt_probe_runbook.org]].
+
+* 1. Quick lookup: record hash -> experiment
+All records are under =/data/optimized/rtmpose_m_halpe26_256x192/<record>/=. Model: RTMPose-m
+Halpe-26, 256 x 192 crop, split =7cb208e3fdd9959c= (ScaleNorm on the host), calibration set
+=de8ba3ac4f5c172d=, probe set =2340c25ef7f884b9=. All at 4-bit ratio 0.
+| Record | Name | Level | What changed | Config file (=setup/pipekit/config/=) | Ledger |
+|--------+------+-------+--------------+---------------------------------------+--------|
+| =72219a7f97a3e319= | L0 | 0 | nothing (control) | =optimize_calib01.yaml= | =optimize_calib01.json= |
+| =ef476a2dd11b0065= | L1 | 1 | nothing (control) | =optimize_calib01.yaml= | =optimize_calib01.json= |
+| =a7eee4228bcafc8e= | E1 | 1 | regular convolutions 16-bit | =optimize_rtm_exp.yaml= | =rtm_quant_experiments.json= |
+| =0bad58a7369457af= | E2 | 1 | depthwise convolutions 16-bit | =optimize_rtm_e2.yaml= | =rtm_quant_experiments.json= |
+| =9cad720dd63455da= | E3 | 1 | equalization switched on | =optimize_rtm_e3.yaml= | =rtm_quant_experiments.json= |
+| =8574f95d78949efc= | E4 | 1 | depthwise and regular convolutions 16-bit | =optimize_rtm_e4.yaml= | =rtm_quant_experiments.json= |
+| =f50bd95e8e109e46= | E5 | 1 | depthwise 16-bit, regular convolutions 16-bit only in =conv1-conv18= | =optimize_rtm_e5.yaml= | =rtm_quant_experiments.json= |
+| =197c244c5d571abb= | E2-L0 | 0 | E2 without bias correction | =optimize_rtm_e2_l0.yaml= | =rtm_quant_experiments.json= |
+| =b3a2c3c37983ad8a= | E4-L0 | 0 | E4 without bias correction | =optimize_rtm_e4_l0.yaml= | =rtm_quant_experiments.json= |
+Older RTMPose records in the same folder (=0507f4ec7debac70= L0 with ScaleNorm on the chip,
+=43d724be15b9cc35= and =77e34c3f8b8314a2= from 2026-11-28) are not part of this series.
+
+** Finding out what any record is, without this table
+The record carries the answer: the model script DFC actually ran.
+#+begin_src sh
+R=/data/optimized/rtmpose_m_halpe26_256x192
+for d in $(ls -t $R); do
+  printf "%s  %s  " "$d" "$(date -r $R/$d +%m-%d_%H:%M)"
+  grep -oE "optimization_level=[0-9]" $R/$d/model_script.alls | tr '\n' ' '
+  grep -vE "^normalization|^model_optimization|^\s*$" $R/$d/model_script.alls | tr '\n' ' '
+  echo
+done
+#+end_src
+=kpt_probe= prints the same lines in its last column (=script_extra=). Section 7 proposes a
+proper fix: a human label stored in the record.
+
+* 2. Background in plain terms
+** Quantization and the optimization levels
+The Hailo-8 runs integer arithmetic. DFC converts the FP32 backbone to 8-bit integers (by
+default) using statistics from the calibration set. Levels add correction steps:
+| Level | What DFC does (from its logs) | Where it runs |
+|-------+-------------------------------+---------------|
+| 0 | quantize from calibration statistics only | CPU, ~3 min |
+| 1 | level 0 plus *bias correction*: measure each layer's average error on the calibration set and subtract it; plus DFC's per-layer noise analysis | CPU, ~10 min |
+| 2-4 | adds fine-tuning (QFT, AdaRound): train the quantized model to match the FP32 one | GPU |
+L0 and L1 are the controls. Every E run is L1 (or L0 for the last two) plus one change to the
+model script, given in =script_extra=.
+
+** The model script lines
+| Line | Meaning |
+|------+---------|
+| =quantization_param({conv*}, precision_mode=a16_w16)= | every layer named =conv...= uses 16-bit activations and weights instead of 8-bit |
+| =quantization_param({dw*}, precision_mode=a16_w16)= | the same for every depthwise layer (=dw...=) |
+| =quantization_param([conv1, ..., conv18], ...)= | the same for the listed layers only |
+| =pre_quantization_optimization(equalization, policy=enabled)= | rescale pairs of consecutive layers so their value ranges suit 8-bit better |
+16-bit costs chip resources and speed, so the aim is the smallest set of 16-bit layers that works.
+
+** Why depthwise layers matter here
+RTMPose's backbone (CSPNeXt) is built from blocks of a *depthwise* convolution (each channel
+filtered on its own, 5 x 5) followed by a *pointwise* convolution (1 x 1, mixing all channels).
+DFC's noise analysis showed the large losses at the pointwise convolution right after each
+depthwise one. The hypothesis tested by E2: some depthwise channels carry small values that 8-bit
+rounds away, and the pointwise convolution that follows multiplies exactly those channels by
+large weights, so the rounding error is amplified.
+
+* 3. What each experiment asked
+| Run | Question | Answer |
+|-----+----------+--------|
+| L0, L1 | baselines: how bad is plain quantization, and does bias correction fix it? | very bad; bias correction helps only a little |
+| E1 | is 8-bit precision of the regular convolutions the problem? | no: 16-bit convolutions did not help |
+| E2 | is 8-bit precision of the depthwise convolutions the problem? | largely yes: the only big improvement |
+| E3 | does DFC's equalization fix the depthwise / pointwise imbalance? | it did nothing: output bit-identical to L1 |
+| E4 | do E1 and E2 add up? | no: worse than E2 alone |
+| E5 | 16-bit convolutions only in the early stage, where E4 looked better layer by layer? | no: still worse than E2 |
+| E2-L0, E4-L0 | is bias correction what makes 16-bit convolutions harmful? | no; and E2 only works *with* bias correction |
+
+* 4. Results
+** 4.1 Numbers
+Keypoint error: pixels in the 192 x 256 crop, quantized against FP32, 32 probe frames. Score: mean
+SimCC keypoint score, FP32 then quantized. Backbone SNR: from the optimize record.
+| Run | Backbone SNR (dB) | Row cosine | Median px | p90 px | Body | Ankles | Feet | Score |
+|-----+-------------------+------------+-----------+--------+------+--------+------+-------|
+| L0 | -0.23 | 0.11 | 102.2 | 235.0 | 93.9 | 104.1 | 231.8 | 0.84 -> 0.17 |
+| L1 | 0.50 | 0.36 | 57.1 | 108.9 | 58.2 | 12.8 | 39.8 | 0.84 -> 1.25 |
+| E1 | 0.18 | 0.28 | 65.0 | 108.5 | 62.8 | 61.9 | 79.1 | 0.84 -> 0.77 |
+| *E2* | *3.59* | *0.77* | *5.1* | *13.2* | *4.3* | *5.7* | *8.6* | 0.84 -> 0.43 |
+| E3 | 0.50 | 0.36 | 57.1 | 108.9 | 58.2 | 12.8 | 39.8 | 0.84 -> 1.25 |
+| E4 | -0.96 | 0.25 | 80.1 | 137.8 | 78.3 | 96.7 | 104.0 | 0.84 -> 0.11 |
+| E5 | -0.32 | 0.24 | 44.4 | 120.0 | 44.8 | 28.0 | 41.3 | 0.84 -> 0.08 |
+| E2-L0 | -0.51 | 0.19 | 104.7 | 235.0 | 101.6 | 110.3 | 230.2 | 0.84 -> 0.09 |
+| E4-L0 | -1.62 | 0.14 | 112.2 | 237.2 | 106.9 | 52.6 | 231.5 | 0.84 -> 0.19 |
+Raw data: =~/dfc-test/kpt/rtmpose_series_2026-12-02.jsonl= on VM 102 (one JSON object per row).
+Every row passed the gate (native vs FP32 2.6e-4), so the comparisons are sound.
+
+** 4.2 How to read each number
+| Number | Meaning | Good | Bad |
+|--------+---------+------+-----|
+| Backbone SNR | energy of the FP32 backbone output over the energy of the quantization error, in dB; a screen only | YOLOv8 at L0: 8-22 dB | 0 dB or below: the error is as large as the signal |
+| Row cosine | per keypoint token at the cut, how closely the quantized vector points the same way as FP32 (1 = identical direction); the host tail normalizes each row, so direction is what survives | close to 1 | near 0: unrelated |
+| Keypoint error | distance between the quantized and FP32 keypoint, in crop pixels; the person is about 200 px tall in the crop | a few px (E2: ~2-3 % of body height) | tens of px: on the wrong body part |
+| p90 | 90 % of keypoints are within this error | close to the median | far above it: a minority of keypoints lost |
+| Body / ankles / feet | median error per group (body = COCO-17; feet = Halpe toes and heels, 20-25) | feet matter most for footwork | |
+| Score | the model's confidence per keypoint | | after quantization not comparable with FP32 (section 5) |
+
+* 5. What the results mean
+1. *E2 is the RTMPose configuration to carry forward*: 16-bit depthwise convolutions plus bias
+   correction (L1). Median error 5 px against 57 px for plain L1 and 102 px for L0. Feet remain the
+   weakest group (8.6 px median).
+2. *The depthwise convolutions are the main source of the damage*; precision of the regular
+   convolutions is not. Making regular convolutions 16-bit makes things worse in every
+   combination tried (E1, E4, E5, E4-L0). Why is not known; the leading hypothesis is a
+   systematic error, such as the hardware approximation of the SiLU activation over this model's
+   wide value ranges, that more bits do not remove.
+3. *Bias correction is necessary*: without it, E2 is as bad as plain L0 (105 px).
+4. *DFC's equalization has no effect on this model* (E3 is bit-identical to L1), with no message
+   in the log.
+5. *Backbone SNR ranks the runs roughly but not exactly*: E5 has a lower SNR than L1 yet a smaller
+   keypoint error. Keypoint error is the deciding number.
+6. *Quantized confidence scores are not calibrated*: L1's scores rise above FP32's while its
+   keypoints are badly wrong; E2's keypoints are good while its scores halve. Any score threshold
+   (visibility, frame rejection) must be set per quantized model, not copied from FP32.
+
+* 6. Limits of these numbers
+- Relative to FP32, not to ground truth: they measure what quantization changes.
+- DFC's emulator, not the Hailo-8: the hardware numbers come from the compiled =.hef= on VM 103.
+- 32 probe frames: enough to rank, small for absolute claims. E5's layer cut was chosen by looking
+  at the same frames, so its numbers are optimistic.
+- One model (RTMPose-m). RTMW shares the backbone design; whether E2 transfers is the next test.
+
+* 7. The traceability problem, and a proposed fix
+A record is identified by a hash of its inputs, which is correct for bookkeeping but unreadable
+for a person: nothing in =/data/optimized/= says "E2". Today the meaning lives in YAML comments
+and in this table.
+
+Proposal (not implemented; for agreement first): an optional =label:= under a model's =overrides:=
+in the optimize YAML, e.g. =label: "E2 dw16"=, copied into =optimize.json= as information. It is
+*not* part of the record key (a label must not change identity), and =kpt_probe= would show it as
+its first column. Records made before the change have no label; the table in section 1 covers them.
+
+* 8. Next
+- [ ] RTMW with the E2 recipe (one L1 run), then =kpt_probe= (face and hands groups too).
+- [ ] One L2 (QFT) run of E2 on the GPU: does fine-tuning recover the rest, especially the feet?
+- [ ] Decide on the =label:= proposal (section 7).
+- [ ] Commit =kpt_probe= and the experiment configs; fix the E2 config comment.
+
+* Change Log
+- 2026-12-02: first version (E1-E5, L0 pair, keypoint results).
