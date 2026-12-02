@@ -16,7 +16,7 @@ calib-check's job), normalized with the record's own mean / std. Results go to a
 
 Run from setup/ (torch-cuda: numpy, onnxruntime, yaml):
     python -m capstone_tools.kpt_probe --env pipekit/envs/ws.env \\
-        --config pipekit/config/optimize_calib01.yaml RECORD_DIR [RECORD_DIR ...]
+        --config pipekit/config/optimize_calib01.yaml [--tags TAGS.yaml] RECORD_DIR [RECORD_DIR ...]
 
 Tag: the experiment's human name (e.g. "E2 dw16"), from the record's optimize.json (the
 optimize YAML's overrides: tag:), else from a --tags file for records made before tags existed.
@@ -42,7 +42,7 @@ from pipekit.models.kpt_eval import KPT_PROBE_SCHEMA, ErrorStats, Gate, KptProbe
 
 from capstone_tools.sinks import Column, make_sink
 
-TOOL_NAME, TOOL_VERSION = "kpt_probe", "0.1.0"
+TOOL_NAME, TOOL_VERSION = "kpt_probe", "0.2.0"
 GATE_REL = 1e-3          # native vs FP32 at the cut; float16 storage of the DFC outputs gives ~3e-4
 BASE_SCRIPT = ("normalization", "model_optimization_flavor", "model_optimization_config")
 SessionFactory = Callable[[Path], Any]
@@ -170,6 +170,7 @@ def _tool_info() -> Dict[str, Any]:
     return {"name": TOOL_NAME, "version": TOOL_VERSION, "host": socket.gethostname(),
             "created_on": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")}
 
+
 def load_tags(path: Optional[Path]) -> Dict[str, str]:
     """--tags file: YAML mapping record_key -> tag, for records made before optimize.json had a tag."""
     if path is None:
@@ -189,26 +190,30 @@ def resolve_tag(opt: Mapping[str, Any], tags: Mapping[str, str]) -> Tuple[str, s
     return own or given, ""
 
 
-def identity(record_dir: Path, opt: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+def identity(record_dir: Path, opt: Optional[Mapping[str, Any]] = None,
+             tags: Optional[Mapping[str, str]] = None) -> Dict[str, Any]:
     """The fields that name a record, from its optimize.json (best effort: missing keys -> None)."""
     record_dir = Path(record_dir)
     if opt is None:
         opt = json.loads((record_dir / "optimize.json").read_text())
     alls = record_dir / "model_script.alls"
-    return dict(schema=KPT_PROBE_SCHEMA, record_dir=str(record_dir), record_key=opt.get("record_key"),
+    tag, _ = resolve_tag(opt, tags or {})
+    return dict(schema=KPT_PROBE_SCHEMA, record_dir=str(record_dir), tag=tag, record_key=opt.get("record_key"),
                 model_name=opt.get("model_name"), split_key=(opt.get("inputs") or {}).get("split_key"),
                 probe_set=opt.get("probe_set"), opt_level=opt.get("opt_level"),
                 script_extra=script_extra(alls.read_text()) if alls.exists() else ())
 
 
 def probe_record(record_dir: Path, root: Path, models: Mapping[str, Any], model_cache: Path,
-                 gate_rel: float = GATE_REL, session: SessionFactory = ort_session) -> KptProbeResult:
+                 gate_rel: float = GATE_REL, session: SessionFactory = ort_session,
+                 tags: Optional[Mapping[str, str]] = None) -> KptProbeResult:
     from pipekit.inference.onnx_pose import simcc_decode
     from pipekit.workflows.calib.store import FRAMES, set_dir, verify_set
 
     record_dir = Path(record_dir)
     opt = json.loads((record_dir / "optimize.json").read_text())
-    base = identity(record_dir, opt)
+    base = identity(record_dir, opt, tags)
+    _, tag_note = resolve_tag(opt, tags or {})
     model, split_key, probe = base["model_name"], base["split_key"], base["probe_set"]
     if not (model and split_key and probe):
         raise ValueError("optimize.json lacks model_name, inputs.split_key or probe_set")
@@ -253,7 +258,9 @@ def probe_record(record_dir: Path, root: Path, models: Mapping[str, Any], model_
                                         kp["quant"], groups, gate_rel)
     return KptProbeResult(**base, status="ok" if gate.passed else "gate_failed", n_frames=n, gate=gate,
                           row_cosine_median=cos, error_px=errors, score=score,
-                          message="" if gate.passed else "native differs from FP32: metrics not trustworthy",
+                          message="; ".join(m for m in (
+                              "" if gate.passed else "native differs from FP32: metrics not trustworthy",
+                              tag_note) if m),
                           tool=_tool_info())
 
 
@@ -263,7 +270,7 @@ def probe_or_error(record_dir: Path, *args, **kwargs) -> KptProbeResult:
         return probe_record(record_dir, *args, **kwargs)
     except Exception as e:                                  # reported in the result, not raised
         try:
-            base = identity(record_dir)
+            base = identity(record_dir, tags=kwargs.get("tags"))
         except Exception:
             base = dict(schema=KPT_PROBE_SCHEMA, record_dir=str(record_dir))
         return KptProbeResult(**base, status="error", message=f"{type(e).__name__}: {e}", tool=_tool_info())
@@ -280,10 +287,12 @@ def _last_cell(d: Mapping[str, Any]) -> str:
     if d.get("status") != "ok":
         return d.get("message") or ""
     extra = d.get("script_extra") or []
-    return " | ".join(extra) if extra else "(base)"
+    text = " | ".join(extra) if extra else "(base)"
+    return f"{text}  [{d['message']}]" if d.get("message") else text
 
 
 COLUMNS = [
+    Column("tag", "tag", 18, align="<"),
     Column("record", "record_key", 16, align="<"),
     Column("model", "model_name", 18, align="<"),
     Column("L", "opt_level", 2),
@@ -311,6 +320,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out-path", type=Path, help="file for jsonl / json (jsonl without it: stdout)")
     p.add_argument("--also", choices=("table",), help="also print the table (with a file output)")
     p.add_argument("--gate-rel", type=float, default=GATE_REL, help=f"native vs FP32 limit (default {GATE_REL})")
+    p.add_argument("--tags", type=Path, help="YAML record_key -> tag, for records without a tag in optimize.json")
     return p
 
 
@@ -323,17 +333,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     root = Path(settings.artifact_root)
     model_cache = Path(getattr(settings, "model_cache", "."))
     models = (yaml.safe_load(args.config.read_text()) or {}).get("models") or {}
+    tags = load_tags(args.tags)
     try:
         sink = make_sink(args.out, args.out_path, COLUMNS, also_table=args.also == "table")
     except ValueError as e:
         raise SystemExit(f"[kpt_probe] {e}")
     header = {"tool": _tool_info(), "config": str(args.config), "env": str(args.env),
-              "artifact_root": str(root), "gate_rel": args.gate_rel, "records": [str(r) for r in args.records]}
+              "artifact_root": str(root), "gate_rel": args.gate_rel, "tags": str(args.tags) if args.tags else None,
+              "records": [str(r) for r in args.records]}
     counts = {s: 0 for s in ("ok", "gate_failed", "error")}
     sink.open(header)
     try:
         for rec in args.records:
-            res = probe_or_error(rec, root, models, model_cache, args.gate_rel)
+            res = probe_or_error(rec, root, models, model_cache, args.gate_rel, tags=tags)
             counts[res.status] += 1
             sink.write(res)
             if res.status == "error" and args.out != "table" and args.also != "table":
