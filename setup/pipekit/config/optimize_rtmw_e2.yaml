@@ -66,9 +66,13 @@ models: # order = run order within a level
     layout: wholebody133    
     colour: rgb
     calib_check: { min_body_score: null} # raw SimCC scores (~5), no 0-1 threshold; the detector vouches
+    overrides:
+      tag: "E2 dw16"
+      script_extra:
+      - "quantization_param({dw*}, precision_mode=a16_w16)"    
 
 grid: # first real run: every model's L0 r0 control on VM 102; the full grid after it passes
-  - { models: [ rtmpose_m_halpe26_256x192, rtmw_l_384x288 ], levels: [ 1 ], ratios: [ 0 ] }   # bias correction + per-layer noise analysis: where RTM quantization breaks 
+  - { models: [ rtmw_l_384x288 ], levels: [ 1 ], ratios: [ 0 ] }   # E2 recipe on RTMW; compare with RTMW L1  
 
 targets:
   cpu:
