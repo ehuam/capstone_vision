@@ -94,7 +94,7 @@ class SimCCModel(PoseModel):
         if sx.shape[0] != k:
             raise ValueError(f"{self.spec.name}: {sx.shape[0]} keypoints, layout {self.spec.layout} has {k}")
         kpts = simcc_decode(sx, sy, rgb.shape[:2])
-        return [Person(kpts, float(kpts[:2].mean()))]
+        return [Person(kpts, float(kpts[:,2].mean()))]
 
 
 def load_model(spec: ModelSpec, session=None) -> PoseModel:
