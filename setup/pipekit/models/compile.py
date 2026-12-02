@@ -43,7 +43,7 @@ class CompileParams:
         )
         if p.hw_arch != "hailo8":
             raise ValueError(f"unsupported hw_arch {p.hw_arch}")
-         if p.compiler_script and "--model-script" in p.compiler_extra:
+        if p.compiler_script and "--model-script" in p.compiler_extra:
             raise ValueError("compiler_script and a --model-script in compiler_extra: give one model script")
         return p
     
