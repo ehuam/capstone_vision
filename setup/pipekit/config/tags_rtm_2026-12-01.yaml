@@ -10,3 +10,7 @@ a7eee4228bcafc8e: "E1 conv16"
 f50bd95e8e109e46: "E5 dw16+conv1-18"
 197c244c5d571abb: "E2-L0 dw16"
 b3a2c3c37983ad8a: "E4-L0 dw16+conv16"
+# RTMW (rtmw_l_384x288), split df213a3e0e940fee
+7af5353c72bb4cc9: "RTMW L0"
+322a9ac0b16de51c: "RTMW L1"
+ae855c3bf3672ffd: "RTMW L0 norm-on-chip"
