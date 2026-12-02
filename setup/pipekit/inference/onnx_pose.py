@@ -4,6 +4,9 @@ size, as a calibration set or the deployment preprocessing makes it), people out
 
     YoloV8PoseModel  one-stage, letterboxed frame -> people (box, score, 17 keypoints)
     SimCCModel       top-down, person crop -> one person (keypoints from SimCC x/y bins)
+    simcc_decode     the SimCC decode alone, for outputs that did not come from a full ONNX run
+                     (a split's tail on DFC outputs; later HEF outputs)
+    
 
 Normalization is the model entry's mean / std: (pixel - mean) / std, the same as the DFC model
 script, so FP32 here and the optimized HAR see the same numbers.
@@ -90,12 +93,8 @@ class SimCCModel(PoseModel):
         k = LAYOUT_SIZE[self.spec.layout]
         if sx.shape[0] != k:
             raise ValueError(f"{self.spec.name}: {sx.shape[0]} keypoints, layout {self.spec.layout} has {k}")
-        h, w = rgb.shape[:2]
-        rx, ry = sx.shape[1] / w, sy.shape[1] / h          # bins per pixel (2.0 for RTMPose / RTMW)
-        x, y = sx.argmax(-1) / rx, sy.argmax(-1) / ry
-        s = np.minimum(sx.max(-1), sy.max(-1))
-        kpts = np.stack([x, y, s], 1).astype(np.float32)
-        return [Person(kpts, float(s.mean()))]
+        kpts = simcc_decode(sx, sy, rgb.shape[:2])
+        return [Person(kpts, float(kpts[:2].mean()))]
 
 
 def load_model(spec: ModelSpec, session=None) -> PoseModel:
@@ -104,3 +103,17 @@ def load_model(spec: ModelSpec, session=None) -> PoseModel:
     if spec.adapter == "simcc":
         return SimCCModel(spec, session)
     raise ValueError(f"no adapter {spec.adapter!r}")
+
+def simcc_decode(sx: np.ndarray, sy: np.ndarray, hw: Tuple[int, int]) -> np.ndarray:
+    """
+    SimCC bins -> keypoints. sx (..., K, W * r), sy (..., K, H * r), hw = model input (H, W).
+    Returns (..., K, 3): x, y in input pixels, score = min(max_x, max_y) (mmpose get_simcc_maximum).
+    Leading axes are free, so one call decodes a batch (kpt_probe) or one person (SimCCModel).
+    """
+    h, w = hw
+    if sx.shape[:-1] != sy.shape[:-1]:
+        raise ValueError(f"simcc_x {sx.shape} and simcc_y {sy.shape} disagree before the bin axis")
+    rx, ry = sx.shape[-1] / w, sy.shape[-1] / h        # bins per pixel (2.0 for RTMPose / RTMW)
+    x, y = sx.argmax(-1) / rx, sy.argmax(-1) / ry
+    s = np.minimum(sx.max(-1), sy.max(-1))
+    return np.stack([x, y, s], -1).astype(np.float32)
