@@ -1,0 +1,202 @@
+#+TITLE: kpt_probe: engineering design
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-12-02 Wed>
+#+FILETAGS: :capstone_tools:pipekit:eval:design:
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+Version 0.1.0. Companion: [[file:claude/kpt_probe_runbook.org]] (how to install and run).
+Origin: [[file:claude/session_log_2026-12-02.org]] (why it was built).
+
+* 1. Purpose
+=kpt_probe= answers one question per DFC optimize record: *how far do the keypoints move when the
+backbone runs quantized instead of in FP32?* It decodes keypoints from the record's FP32 path and
+from its quantized emulator output, through the same host tail, and reports the difference in
+pixels.
+
+Backbone output SNR (in every optimize record) is a screen, not the thesis metric: a SimCC
+keypoint is the peak of a distribution, and a noisy distribution can keep its peak. Today the
+RTMPose experiments E1-E5 differ by a few dB of SNR; only keypoint error says which of them is
+usable.
+
+Scope: SimCC models (RTMPose Halpe-26, RTMW whole-body). YOLOv8-pose is not covered (section 11).
+
+* 2. Where it lives, and why
+| Package | Role (as defined for this project) | What kpt_probe puts there |
+|---------+------------------------------------+---------------------------|
+| =capstone_tools= | one-off utilities that prepare a standard workflow | the driver, =kpt_probe.py=, and the generic =sinks.py= |
+| =pipekit= | sequential steps with bookkeeping, tagging, archiving, retrieval | library only: =simcc_decode=, =pipekit/eval/metrics.py=, =pipekit/models/kpt_eval.py= |
+
+- The check is exploratory today (is E2 usable, which metrics separate configurations), so the
+  driver is a one-off: it reads pipekit artifacts and writes nothing under =ARTIFACT_ROOT=.
+- Its standard form is a later pipekit stage on VM 103 that scores =.hef= outputs on the Hailo-8
+  (fidelity, throughput, power). That stage needs records and archiving, so it belongs in pipekit.
+- The metric functions and the result schema are in pipekit's library *now*, so the stage reuses
+  them instead of moving code later.
+- Dependency rule: =capstone_tools= may import pipekit's library; pipekit never imports
+  =capstone_tools=. =pipekit/eval/metrics.py= is numpy-only, so VM 103 needs nothing from DFC.
+
+* 3. Architecture
+#+begin_example
+ capstone_tools.kpt_probe (driver, read-only)
+   identity()        optimize.json + model_script.alls -> who the record is
+   probe_record()    load -> run -> evaluate -> KptProbeResult
+   probe_or_error()  any failure -> status "error" result; the next record still runs
+   main()            argparse, settings, config, sink
+        |                       |                          |
+        v                       v                          v
+ pipekit.inference        pipekit.eval.metrics        pipekit.models.kpt_eval
+   simcc_decode()           keypoint_error()            KptProbeResult (schema 1)
+                            summarize()                 Gate, ErrorStats, ScoreStats
+                            group_medians()
+                            row_cosine(), rel_max_abs()
+        |
+        v
+ capstone_tools.sinks: TableSink | JsonlSink | JsonSink | MultiSink   (open / write / close)
+#+end_example
+
+* 4. Data flow for one record
+#+begin_example
+ record_dir/optimize.json --> model_name, inputs.split_key, probe_set, opt_level, normalization
+ record_dir/model_script.alls --> script_extra (lines beyond the base script)
+ config models:<name> --> ModelSpec (adapter must be simcc; layout gives keypoint groups)
+
+ ARTIFACT_ROOT/probe/<probe_set>/frames.npy (verify_set re-hashes; first N frames)
+     |  (pixel - mean) / std, NCHW, one frame at a time
+     v
+ ARTIFACT_ROOT/splits/<model>/<split_key>/backbone.onnx --> FP32 cut  {name: (N, R, C)}
+ record_dir/probe_outputs.npz native_i, quant_i (N, 1, C, R) --> dfc_to_cut --> (N, R, C)
+     |  all three, one frame at a time
+     v
+ tail.onnx --> simcc_x (N, K, W*r), simcc_y (N, K, H*r) --> simcc_decode --> (N, K, 3)
+     v
+ evaluate(): gate (native vs FP32), row cosine (quant vs FP32), keypoint error, scores
+#+end_example
+
+* 5. Inputs
+| Input | Source | Note |
+|-------+--------+------|
+| record | =optimize.json=: =record_key=, =model_name=, =opt_level=, =probe_set=, =inputs.split_key=, =normalization= | normalization from the record, i.e. what DFC used |
+| experiment | =model_script.alls= | lines other than =normalization=, =model_optimization_flavor=, =model_optimization_config= |
+| model | the optimize YAML's =models:= entry, via =ModelSpec.from_entry= | adapter and layout only; the ONNX path is not used |
+| frames | probe set via =verify_set= | integrity re-hashed; compared with =inputs.probe_frames_sha256= when the record has it |
+| FP32 halves | split's =backbone.onnx=, =tail.onnx= | equivalent to the source ONNX to 1.5e-7 (split record) |
+| DFC outputs | =probe_outputs.npz= | =native_i= (DFC's FP emulation), =quant_i= (quantized emulation) |
+| settings | pipekit env file (=--env=) | =artifact_root=, =model_cache= |
+
+Frames go in exactly as the DFC run saw them. There is deliberately no colour swap: colour order
+is calib-check's job, and a swap here would compare against a different input than DFC's.
+
+* 6. Layout adapter
+DFC stores a cut tensor =[1, R, C]= (backbone ONNX output) as =(N, 1, C, R)=: the last two axes
+transposed. Proven against onnxruntime ([[file:claude/session_log_2026-12-01_06.org]], 2.5).
+- =dfc_to_cut=: =(N, 1, C, R)= -> =(N, R, C)=; =(N, R, C)= accepted as is; anything else refused.
+- =match_outputs=: pairs each DFC output with the one cut tensor its shape fits. RTMW has two cut
+  tensors (=[1,133,108]=, =[1,133,432]=) told apart by shape; an ambiguous or incomplete pairing
+  is an error, never a guess. DFC's output order is not relied on.
+
+* 7. Gate
+The comparison is only meaningful if the record's FP path equals FP32.
+| Field | Definition |
+|-------+------------|
+| =native_vs_fp_rel= | max over cut tensors of max abs(native - FP32) / max abs(FP32) |
+| =native_error_px_max= | largest keypoint error of native vs FP32 (expected 0) |
+| =threshold_rel= | default 1e-3 (=--gate-rel=) |
+Why 1e-3: the DFC outputs are stored in float16; the measured value on RTMPose was 0.0078 against
+a maximum of 30.4, about 2.6e-4. A wrong layout, wrong frames or wrong normalization gives errors
+of order 1. A failed gate sets status =gate_failed=: the metrics are still written, marked as not
+trustworthy.
+
+* 8. Metrics
+All quantized against FP32, over N probe frames and K keypoints.
+| Metric | Definition | Reading |
+|--------+------------+---------|
+| keypoint error | Euclidean distance in model-input pixels (192 x 256 crop for RTMPose) | the screen's main number |
+| =error_px.median=, =p90=, =max= | over all N x K errors | p90 catches a minority of lost keypoints |
+| =error_px.groups= | median per =LAYOUTS= group: body (COCO-17), ankles, feet (Halpe 20-25); face, hands for whole-body | feet matter most for dance footwork |
+| score means | SimCC score = min of the x and y peaks, mean over N x K, for FP32, native, quant | a collapse shows as a drop (L0: 0.84 -> 0.17) |
+| row cosine | per row of the cut tensor, median over N x R, per cut tensor | scale-free: what survives the tail's ScaleNorm |
+Not computed here: ground-truth accuracy, 3D error, jitter. Those belong to the evaluation
+session and to the VM 103 stage.
+
+* 9. Result record: =KptProbeResult= (schema 1)
+In =pipekit/models/kpt_eval.py=, frozen dataclass, =to_dict()= / =from_dict()= (round-trip tested).
+#+begin_example
+schema, status (ok | gate_failed | error), record_dir
+record_key, model_name, split_key, probe_set, opt_level, script_extra[], layout, n_frames
+gate:              {native_vs_fp_rel, native_error_px_max, threshold_rel, passed}
+row_cosine_median: {<cut tensor>: float}
+error_px:          {median, p90, max, groups: {body, ankles, feet, ...}}
+score:             {fp32_mean, native_mean, quant_mean}
+message:           why a record is not ok
+tool:              {name, version, host, created_on (UTC)}
+#+end_example
+An =error= result keeps the identity fields it could read, so a failed record is still findable.
+
+* 10. Output sinks
+=capstone_tools/sinks.py=: the tool computes results; a sink writes them.
+| Sink | Writes | When |
+|------+--------+------|
+| =TableSink(columns)= | fixed-width rows, stdout | per result (streaming) |
+| =JsonlSink(path or stream)= | one JSON object per line, flushed | per result (streaming; pipes, =jq=) |
+| =JsonSink(path)= | ={"header": ..., "results": [...]}= | on close, atomically (tmp + rename) |
+| =MultiSink(sinks)= | fan-out | e.g. a JSON file and the table together |
+- Interface: =open(header)=, =write(result)=, =close()=. A result is anything with =to_dict()= or
+  a mapping. JSON is written with sorted keys and no NaN.
+- Columns are data (=Column(header, path, width, fmt, align)=, dotted paths into the result), so
+  the table is defined by the tool, not by the sink.
+- A new format (CSV, a database, a socket) is a new sink class; the tool does not change.
+- Refused combinations: =json= without a path; =jsonl= to stdout together with a table on stdout.
+
+* 11. Error handling
+| Situation | Result |
+|-----------+--------|
+| model not in the config, adapter not =simcc= | =error= |
+| split files missing, probe set incomplete or re-hash mismatch, frames sha differs from the record | =error= |
+| DFC outputs do not fit the cut layout, or pair ambiguously | =error= |
+| native differs from FP32 beyond the threshold | =gate_failed= (metrics kept) |
+| anything unexpected in one record | =error= with the exception text; the next record runs |
+Exit status 0 only when every record is =ok=.
+
+* 12. Testing
+=tests/test_kpt_eval.py= (stand-in ONNX sessions; no onnxruntime needed):
+- metrics: zero error for identical inputs, exact error for a known offset, groups, cosine signs.
+- =simcc_decode= on a batch equals =SimCCModel='s decode of one person.
+- layout: the DFC order converts, wrong orders are refused, RTMW-style outputs pair by shape;
+  =script_extra= parsing.
+- end to end on a temporary =ARTIFACT_ROOT=: identical outputs -> 0 px; perturbed -> error > 0;
+  gate failure, layout failure and frames-sha failure each reported, identity kept.
+- the record survives JSON; JSONL, JSON and table sinks.
+=tests/test_calib_check.py= still passes after the =simcc_decode= refactor.
+
+* 13. Limitations
+- Emulator, not hardware: DFC's quantized emulation stands in for the Hailo-8. The VM 103 stage
+  replaces it with =.hef= outputs.
+- Relative to FP32, not to ground truth: it measures what quantization changes, not whether FP32
+  was right.
+- 32 probe frames: enough to rank configurations, small for absolute claims. Experiment choices
+  made by looking at the probe set (E5's layer cut) make its numbers optimistic; held-out frames
+  (eval session) give the honest number.
+- One frame at a time through ONNX (batch-1 graphs): fine for 32 frames, slow for thousands.
+- SimCC only.
+
+* 14. Next steps
+- [ ] YOLOv8-pose: decode of the 9 split outputs (DFL boxes, keypoints per stride) plus NMS, as
+      a second adapter.
+- [ ] VM 103 stage in pipekit: =.hef= outputs through the same metrics, with records and
+      archiving; =KptProbeResult= becomes, or is extended into, that record.
+- [ ] Optional: per-frame and per-keypoint arrays to a sidecar =.npz= for plots.
+
+* 15. Decisions
+| Date | Decision | Why |
+|------+----------+-----|
+| 2026-12-02 | Driver in =capstone_tools=, library in pipekit | exploratory today; standard stage later on VM 103 needs pipekit's bookkeeping |
+| 2026-12-02 | Metrics numpy-only | reusable on VM 103 without DFC or onnxruntime |
+| 2026-12-02 | Result schema in =pipekit/models= | defined once for the screen and the future stage |
+| 2026-12-02 | Output through sinks | adapt to structured files or streams without touching the tool |
+| 2026-12-02 | No colour swap; record's normalization | compare against exactly what DFC saw |
+| 2026-12-02 | Gate 1e-3 relative | float16 storage gives ~3e-4; real faults give ~1 |
+| 2026-12-02 | Read-only, no store under =/data= | a one-off utility; records come with the VM 103 stage |
+
+* Change Log
+- 2026-12-02: v0.1.0, first version (SimCC; table, JSONL, JSON sinks).

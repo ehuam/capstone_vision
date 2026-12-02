@@ -1,0 +1,141 @@
+#+TITLE: kpt_probe: runbook
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-12-02 Wed>
+#+FILETAGS: :capstone_tools:eval:runbook:
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+Version 0.1.0. Design: [[file:claude/kpt_probe_design.org]].
+Host: VM 102 (=capstone-ws=). Env: =torch-cuda= (numpy, onnxruntime, PyYAML). Working directory:
+=~/scripts/capstone_vision/setup= for every command below.
+
+* 1. What it does
+Reads DFC optimize records (SimCC models: RTMPose, RTMW) and reports how far the quantized
+keypoints are from FP32, in pixels, plus scores and a gate that says whether the comparison can
+be trusted. It writes nothing under =/data=.
+
+* 2. Install
+** 2.1 Files
+| File (relative to =setup/=) | New or changed |
+|-----------------------------+----------------|
+| =capstone_tools/kpt_probe.py= | new |
+| =capstone_tools/sinks.py= | new |
+| =pipekit/eval/__init__.py=, =pipekit/eval/metrics.py= | new |
+| =pipekit/models/kpt_eval.py= | new |
+| =pipekit/inference/onnx_pose.py= | changed: =simcc_decode= extracted from =SimCCModel= |
+| =pipekit/inference/__init__.py= | changed: exports =simcc_decode= |
+| =tests/test_kpt_eval.py= | new |
+
+** 2.2 Unpack beside the tree, check the two changed files, then copy
+From the Mac, copy the download to VM 102:
+#+begin_src sh
+scp ~/Downloads/kpt_probe_v0.1.0.tar.gz max@capstone-ws:/tmp/
+#+end_src
+On VM 102:
+#+begin_src sh
+cd ~/scripts/capstone_vision/setup
+mkdir -p /tmp/kpt && tar xzf /tmp/kpt_probe_v0.1.0.tar.gz -C /tmp/kpt
+diff -u pipekit/inference/onnx_pose.py /tmp/kpt/pipekit/inference/onnx_pose.py
+diff -u pipekit/inference/__init__.py /tmp/kpt/pipekit/inference/__init__.py
+#+end_src
+Each diff should show only the =simcc_decode= change. If it shows anything else, your copy has
+changed since 2026-12-01: stop and merge by hand.
+#+begin_src sh
+cp -r /tmp/kpt/* .
+git status --short
+#+end_src
+
+** 2.3 Test
+#+begin_src sh
+python tests/test_kpt_eval.py
+python tests/test_calib_check.py
+#+end_src
+Both end with =all passed=.
+
+* 3. Run
+Arguments common to every run:
+#+begin_src sh
+E=pipekit/envs/ws.env
+C=pipekit/config/optimize_calib01.yaml        # any optimize YAML whose models: has the entry
+R=/data/optimized/rtmpose_m_halpe26_256x192
+#+end_src
+
+** 3.1 One record, table on screen
+#+begin_src sh
+python -m capstone_tools.kpt_probe --env $E --config $C $R/0bad58a7369457af
+#+end_src
+
+** 3.2 The RTMPose quantization series (2026-12-01)
+#+begin_src sh
+python -m capstone_tools.kpt_probe --env $E --config $C \
+  $R/72219a7f97a3e319 $R/ef476a2dd11b0065 $R/a7eee4228bcafc8e $R/0bad58a7369457af \
+  $R/9cad720dd63455da $R/8574f95d78949efc $R/f50bd95e8e109e46 $R/197c244c5d571abb $R/b3a2c3c37983ad8a
+#+end_src
+| Record | Run | Level | 16-bit layers / change | Backbone SNR (dB) |
+|--------+-----+-------+------------------------+-------------------|
+| =72219a7f97a3e319= | L0 | 0 | none | -0.23 |
+| =ef476a2dd11b0065= | L1 | 1 | none | 0.50 |
+| =a7eee4228bcafc8e= | E1 | 1 | =conv*= | 0.18 |
+| =0bad58a7369457af= | E2 | 1 | =dw*= | 3.59 |
+| =9cad720dd63455da= | E3 | 1 | equalization (no-op) | 0.50 |
+| =8574f95d78949efc= | E4 | 1 | =dw*= + =conv*= | -0.96 |
+| =f50bd95e8e109e46= | E5 | 1 | =dw*= + =conv1-18= | -0.32 |
+| =197c244c5d571abb= | E2-L0 | 0 | =dw*= | -0.51 |
+| =b3a2c3c37983ad8a= | E4-L0 | 0 | =dw*= + =conv*= | -1.62 |
+
+** 3.3 Every record of one model
+#+begin_src sh
+python -m capstone_tools.kpt_probe --env $E --config $C $(ls -d $R/*/)
+#+end_src
+
+** 3.4 Structured output
+JSON lines to a file, table on screen as well:
+#+begin_src sh
+mkdir -p ~/dfc-test/kpt
+python -m capstone_tools.kpt_probe --env $E --config $C --out jsonl \
+  --out-path ~/dfc-test/kpt/rtmpose_series.jsonl --also table $R/*/
+#+end_src
+One JSON document (header plus results), for keeping with a report:
+#+begin_src sh
+python -m capstone_tools.kpt_probe --env $E --config $C --out json \
+  --out-path ~/dfc-test/kpt/rtmpose_series.json $R/*/
+#+end_src
+Streaming into =jq= (JSON lines on stdout):
+#+begin_src sh
+python -m capstone_tools.kpt_probe --env $E --config $C --out jsonl $R/*/ \
+  | jq -r '[.record_key, .status, .error_px.median, .error_px.groups.feet] | @tsv'
+#+end_src
+
+* 4. Reading the table
+| Column | Meaning |
+|--------+---------|
+| =record=, =model=, =L= | record key, model, optimization level |
+| =status= | =ok=; =gate_failed= (do not trust the row); =error= (see the last column) |
+| =gate_rel= | native vs FP32 at the cut, relative; ok up to 1e-3 (typical ~3e-4) |
+| =cos= | median row cosine at the cut, quantized vs FP32 (worst cut tensor); 1 = same direction |
+| =px_med=, =px_p90= | keypoint error in crop pixels (RTMPose crop 192 x 256) |
+| =body=, =ankles=, =feet= | median error per keypoint group |
+| =sc_fp=, =sc_q= | mean keypoint score, FP32 and quantized |
+| last column | the experiment's extra model-script lines, or the error message |
+The table is about 180 characters wide; widen the terminal or use =--out jsonl=.
+Exit status: 0 when every record is =ok=, 1 otherwise; the counts go to stderr.
+
+Rough reading for a 192 x 256 crop (a screen, not a verdict): a few pixels is small next to a
+limb; tens of pixels means keypoints land on the wrong body part; the L0 baseline was a median of
+102 px with scores falling from 0.84 to 0.17.
+
+* 5. Troubleshooting
+| Symptom | Cause | Action |
+|---------+-------+--------|
+| =ModuleNotFoundError: capstone_tools= or =pipekit= | not run from =setup/= | =cd ~/scripts/capstone_vision/setup= |
+| =ModuleNotFoundError: onnxruntime= | wrong env | =torch-cuda=, not =hailo-dfc= |
+| =error ... not under models:= | the model is missing from =--config= | use =optimize_calib01.yaml= |
+| =error ... handles simcc only= | a YOLO record | not supported in v0.1.0 |
+| =error ... does not fit any cut tensor= | DFC output shape not the expected layout | check the split key in the record against the split |
+| =error ... frames sha= | probe set changed or differs from the record's | find the record's probe set; do not overwrite sets |
+| =error ... missing= (backbone or tail) | split directory missing | the split was moved; check =/data/splits_superseded= |
+| =gate_failed= | the FP path differs from FP32: layout, frames or normalization | do not use the row; compare the record's normalization with the config |
+| =--out json needs --out-path= | json writes a file | give =--out-path= |
+
+* 6. Change Log
+- 2026-12-02: v0.1.0.
