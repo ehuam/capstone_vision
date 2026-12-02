@@ -23,6 +23,9 @@ class CompileParams:
     dfc_version: str                    # expected; resolve fails if the runtime differs
     hw_arch: str = "hailo8"
     compiler_extra: tuple[str, ...] = tuple()   # extra 'hailo compiler' args; empty = default settings (sweep rule)
+    compiler_script: tuple[str, ...] = tuple()  # model-script lines for compile only (e.g. performance_param);
+                                                # written to dfc/compile_script.alls, passed as --model-script
+    
     
     
     @classmethod
@@ -36,9 +39,12 @@ class CompileParams:
             dfc_version=str(raw["dfc_version"]),
             hw_arch=str(raw.get("hw_arch", "hailo8")),
             compiler_extra=tuple(str(s) for s in raw.get("compiler_extra", ())),
+            compiler_script=tuple(str(s) for s in raw.get("compiler_script", ()))
         )
         if p.hw_arch != "hailo8":
             raise ValueError(f"unsupported hw_arch {p.hw_arch}")
+         if p.compiler_script and "--model-script" in p.compiler_extra:
+            raise ValueError("compiler_script and a --model-script in compiler_extra: give one model script")
         return p
     
     
@@ -48,6 +54,10 @@ class CompileParams:
         """
         d = asdict(self)
         d["compiler_extra"] = list(d["compiler_extra"])
+        if self.compiler_script:
+            d["compiler_script"] = list(self.compiler_script)
+        else:
+            del d["compiler_script"]        # absent when empty: default compiles keep their contract keys        
         return d
     
 @dataclass(frozen=True)

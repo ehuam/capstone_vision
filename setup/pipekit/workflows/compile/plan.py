@@ -14,6 +14,7 @@ from pipekit.core.settings import load_settings
 from pipekit.models.compile import CompileParams
 from pipekit.models.contract import Contract
 from pipekit.models.requirements import Requirements
+from typing import Optional
 
 from . import stages  # noqa: F401  registers the compile_* stages
 
@@ -35,9 +36,11 @@ def compile_inputs(c: Contract, artifact_root: Path) -> list[str]:
             f"{split}/split.json", f"{split}/tail.onnx"]
 
 class CompileScheduler(Scheduler):
-    def __init__(self, artifact_root: Path, include_synthetic: bool, models: list[str], records: list[str] ):
+    def __init__(self, artifact_root: Path, include_synthetic: bool, models: list[str], records: list[str] = (),
+                 compiler_script: list[str] = (), tag: Optional[str] = None):
         self.root, self.include_synthetic, self.models = artifact_root, include_synthetic, set(models)
         self.records = set(records)
+        self.compiler_script, self.tag = list(compiler_script), tag                
 
     def contracts(self) -> list[Contract]:
         out, skipped, found = [], 0 , set()
@@ -54,7 +57,9 @@ class CompileScheduler(Scheduler):
                 "optimize_key": opt["record_key"],
                 "dfc_version": opt["tools"]["hailo-dataflow-compiler"],
                 "hw_arch": opt["inputs"]["hw_arch"],
+                "compiler_script": self.compiler_script,
             })
+            tag = self.tag if self.tag is not None else str(opt.get("tag") or "")
             label = f"{opt['model_name']}_L{opt['opt_level']}_r{opt['ratio_requested']:g}_compile"
             out.append((opt["opt_level"], opt["ratio_requested"], opt["model_name"],
                         Contract(
@@ -63,7 +68,7 @@ class CompileScheduler(Scheduler):
                             p.to_params(),
                             label,
                             COMPILE_REQUIRES,
-                            str(opt.get("tag") or "") # information only, not in the key
+                            tag,  # information only, not in the key
                         )))
         if missing := self.records - found:
             raise ValueError(f"[COMPILE-PLAN] no complete optimize record (or filtered out) for {sorted(missing)}")
@@ -82,5 +87,16 @@ class CompilePlanCommand(PlanCommand):
         parser.add_argument("--include-synthetic", action="store_true")
         parser.add_argument("--model", action="append", default=[], help="repeatable; default: all")
         parser.add_argument("--record", action="append", default=[], help="repeatable; default: all (after the other filters)")
+        parser.add_argument("--compiler-script", action="append", default=[], metavar="LINE",
+                            help="model-script line for compile only (e.g. performance_param(...)), repeatable")
+        parser.add_argument("--tag", help="tag for these compile contracts (default: the optimize record's tag)")
+        
     def scheduler(self, args: argparse.Namespace) -> Scheduler:
-        return CompileScheduler(load_settings(args.env).artifact_root, args.include_synthetic, args.model, args.record)
+        return CompileScheduler(
+            load_settings(args.env).artifact_root,
+            args.include_synthetic,
+            args.model,
+            args.record,
+            args.compiler_script,
+            args.tag          
+        )

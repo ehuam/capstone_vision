@@ -102,12 +102,18 @@ class RunCompile(Stage):
         t0, tel, p = time.monotonic(), self.telemetry, data.params
         tmp = data.dfc_dir / "tmp"
         tmp.mkdir(exist_ok=True)
+        script_args: tuple[str, ...] = ()
+        if p.compiler_script:                       # the contract holds the lines; the path is this host's
+            script = data.dfc_dir / "compile_script.alls"
+            script.write_text("\n".join(p.compiler_script) + "\n")
+            script_args = ("--model-script", str(script))        
         cmd = (
             str(ctx.settings.dfc_bin / "hailo"),
             "compiler",
             str(data.har.path),
             "--hw-arch", p.hw_arch,
             "--output-dir", str(data.dfc_dir),
+            *script_args,
             *p.compiler_extra
         )
         tel.timeout_s = self._timeout(ctx)
@@ -177,6 +183,8 @@ class RecordCompile(Stage):
             files[run.compiled_har.path.name] = run.compiled_har.path
         if (cl := inp.dfc_dir / "hailo_sdk.client.log").exists():
             files["hailo_sdk.client.log"] = cl
+        if (cs := inp.dfc_dir / "compile_script.alls").exists():
+            files["compile_script.alls"] = cs            
         facts = {n: file_fact(f) for n, f in files.items()}
         inputs = {
             "optimize_key": p.optimize_key,
@@ -185,6 +193,8 @@ class RecordCompile(Stage):
             "compiler_extra": list(p.compiler_extra),
             "dfc": inp.dfc_version,
         }
+        if p.compiler_script:                       # absent when empty: default record keys unchanged
+            inputs["compiler_script"] = list(p.compiler_script)        
         profile = ctx.profile
         record = CompileRecord(
             schema=COMPILE_RECORD_SCHEMA,
