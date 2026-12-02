@@ -1,0 +1,215 @@
+#+TITLE: RTMW quantization: the E2 recipe on the whole-body model
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-12-02 Wed>
+#+FILETAGS: :rtmw:rtmpose:dfc:quantization:results:reference:
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+What was run on RTMW-l (whole-body, 133 keypoints) on 2026-12-02, why, what it showed, the
+obstacles met on the way from the first broken RTM result to this one, and how to get and use the
+data.
+
+Related documents:
+| Document | What it holds |
+|----------+---------------|
+| [[file:claude/rtmpose_quant_experiments.org]] | the RTMPose series E1-E5 that produced the E2 recipe; record lookup; how to read each number |
+| [[file:claude/kpt_probe_design.org]] | engineering design of the keypoint screen (and of tags) |
+| [[file:claude/kpt_probe_runbook.org]] | install, run, read, troubleshoot kpt_probe |
+| [[file:claude/session_log_2026-12-01_06.org]] | RTM failure at L0, ScaleNorm moved to the host |
+| [[file:claude/session_log_2026-12-02.org]] | per-layer analysis, E1-E5, the L0 pair, kpt_probe |
+
+* 1. Why this experiment
+- RTMW is the thesis's whole-body model: body, feet, face and hands. For dance, feet and hands
+  carry much of the movement.
+- Like RTMPose, it failed under plain quantization (backbone SNR 0.92 / 0.63 dB at L0, 2.57 / 1.36
+  dB at L1, against 8-22 dB for YOLOv8 at L0).
+- On RTMPose, one change fixed most of the damage: E2, the depthwise convolutions at 16-bit with
+  bias correction (L1). RTMW uses the same CSPNeXt backbone design (depthwise 5x5 followed by
+  pointwise 1x1 in every block), so the question was: *is E2 a recipe, or an RTMPose-only result?*
+- It was also the first experiment to carry its name (=tag=) from the YAML into the record,
+  testing that new mechanism end to end.
+
+* 2. What was run
+| Item | Value |
+|------+-------|
+| Model | =rtmw_l_384x288= (RTMW-l, 384 x 288 crop, wholebody133 layout) |
+| Split | =df213a3e0e940fee= (both ScaleNorms on the host; 2 cut tensors) |
+| Calibration / probe sets | =cdad7ff026c4b296= (1,024 crops) / =b69688e8dd3221dd= (32 crops) |
+| Config | =setup/pipekit/config/optimize_rtmw_e2.yaml= (copy of =optimize_calib01.yaml=; RTMW grid row only) |
+| Change | =overrides: tag: "E2 dw16"=, =script_extra: quantization_param({dw*}, precision_mode=a16_w16)= |
+| Level / ratio | L1 (bias correction) / 4-bit ratio 0 |
+| Ledger | =/data/ledgers/rtm_quant_experiments.json= |
+| Host / time | VM 102, CPU; 2026-12-02 08:41-09:14 (32.5 min) |
+| Record | =/data/optimized/rtmw_l_384x288/0784d8736c7465c0/= |
+
+Baselines (same split):
+| Record | Tag | Level |
+|--------+-----+-------|
+| =7af5353c72bb4cc9= | RTMW L0 | 0 |
+| =322a9ac0b16de51c= | RTMW L1 | 1 |
+| =ae855c3bf3672ffd= | RTMW L0 norm-on-chip | 0, old split =04e3efb6ef9b8ab8= (not compared) |
+
+* 3. Results
+** 3.1 Backbone SNR (from =optimize.json=)
+| Run | Output 1 (dB) | Output 2 (dB) |
+|-----+---------------+---------------|
+| RTMW L0 | 0.92 | 0.63 |
+| RTMW L1 | 2.57 | 1.36 |
+| *E2 dw16* | *10.76* | *11.10* |
+
+** 3.2 Keypoints against FP32 (=kpt_probe= v0.2.0, 32 probe crops, pixels in the 384 x 288 crop)
+| Run | Row cosine | Median | p90 | Body | Ankles | Feet | Face | Hands | Score FP32 -> quant |
+|-----+------------+--------+-----+------+--------+------+------+-------+---------------------|
+| RTMW L0 | 0.50 | 8.56 | 142.45 | 25.43 | 11.76 | 14.96 | 4.03 | 33.48 | 6.37 -> 1.46 |
+| RTMW L1 | 0.73 | 2.69 | 19.10 | 4.26 | 5.12 | 4.30 | 2.06 | 5.85 | 6.37 -> 3.05 |
+| *E2 dw16* | *0.99* | *1.00* | *2.55* | *1.12* | *1.12* | *1.58* | *0.71* | *1.41* | 6.37 -> 5.36 |
+All gates passed (native vs FP32 2.9e-4).
+
+** 3.3 Reading it
+- *E2 makes RTMW nearly lossless relative to FP32.* RTMW decodes positions in 0.5 px steps (2 SimCC
+  bins per pixel), so its errors come in discrete values: 0.71 px is half a pixel diagonally, 1.00
+  px two bins along one axis, 1.41 px a full pixel diagonally. A median of 1 px is one or two bins; with a
+  person about 300 px tall in the crop, that is about 0.3 % of body height.
+- *Every group improves*, including the ones that matter for dance: feet 4.30 -> 1.58 px, hands
+  5.85 -> 1.41 px. Row cosine at the cut 0.99: quantization barely changes what reaches the tail.
+- *RTMW is more robust than RTMPose overall*: even plain L0 has a median of 8.6 px (RTMPose: 102).
+  But L0's p90 of 142 px and hand median of 33 px show a minority of keypoints lost entirely,
+  which is why the median alone is not enough.
+- *Scores*: RTMW's are raw values around 6, not 0-1. E2 keeps them closest to FP32 (5.36 vs 6.37),
+  but thresholds still have to be set per quantized model.
+
+** 3.4 Both RTM models side by side (E2 dw16, L1)
+| Model | Crop | Backbone SNR (dB) | Median px | Feet px | Row cosine |
+|-------+------+-------------------+-----------+---------+------------|
+| RTMPose-m Halpe-26 | 256 x 192 | 3.59 | 5.06 | 8.55 | 0.77 |
+| RTMW-l whole-body | 384 x 288 | 10.76 / 11.10 | 1.00 | 1.58 | 0.99 |
+Pixel errors are in each model's own crop; compare each model against its own baselines.
+
+* 4. What was solved
+| Problem | Solution | Where documented |
+|---------+----------+------------------|
+| DFC cannot map the SimCC head | split at exact tensor boundaries: backbone on the chip, tail on the host, equivalent to 1e-6 | split records; session logs 2026-11-24 onwards |
+| ScaleNorm quantized on the chip | moved to the host (new splits) | session_log_2026-12-01_06 |
+| RTM backbones destroyed by quantization | E2: depthwise convolutions 16-bit + bias correction; works on both RTM models | rtmpose_quant_experiments; this document |
+| Backbone SNR is not the thesis metric; the first keypoint check was an ad hoc script, lost | =kpt_probe=: reusable keypoint screen against FP32 | kpt_probe_design, kpt_probe_runbook |
+| Record hashes unreadable ("which run was E3?") | tags: =overrides: tag:= in the YAML, carried through the contract into =optimize.json=, shown by =kpt_probe=; a tags file for older records | kpt_probe_design (Tags); runbook 4.1 |
+
+* 5. Obstacles on the way
+** 5.1 Technical
+- *Negative SNR that looked like a measurement error.* It was not: the DFC output layout was
+  proven against onnxruntime before the quantization itself was blamed.
+- *DFC's per-layer noise analysis is easy to misread.* Its simple-mode SNR is neither a layer's own
+  error nor a plain running total; one reading led to E1 (16-bit convolutions), which did not help.
+  Lesson: rank runs by the output, use per-layer numbers only to locate problems.
+- *Three explanations failed in a row*: precision of the regular convolutions (E1), SiLU split off
+  from 16-bit convolutions (disproved from the HN layer list), bias correction failing on 16-bit
+  layers (disproved by the L0 pair). Why 16-bit regular convolutions make things *worse* is still
+  open.
+- *Silent no-ops.* DFC accepted =pre_quantization_optimization(equalization, policy=enabled)= and
+  did nothing (E3 bit-identical to L1), with no message in any log.
+- *Logs that do not say much.* Neither =hailo_sdk.client.log= nor the worker log reported fitting,
+  approximation or precision warnings; the HAR's =.hn= and the profiler HTML were the sources.
+
+** 5.2 Process
+- *Ad hoc diagnostics disappear.* The first end-to-end keypoint check lived in a heredoc and could
+  not be rerun. Rule since 2026-12-02: anything worth rerunning goes in a file.
+- *Hand edits drift from intent.* The E2 config was meant as "E1 plus depthwise" and kept only the
+  depthwise line; its comment still said otherwise. It turned out to be the better experiment, but
+  it showed why the record (=model_script.alls=) is the source of truth, not the comment.
+- *Two copies of the code.* The Mac repo (=~/gitRepos/grad_school/capstone/capstone_vision/setup=)
+  and VM 102 (=~/scripts/capstone_vision/setup=) diverged during hand edits; a one-character typo
+  in =onnx_pose.py= (=kpts[:2]= for =kpts[:, 2]=) was caught only because a new test compared the two
+  decode paths. Commit on the Mac, pull on the VM.
+- *Paths.* The configs live under =setup/pipekit/config/=; commands assume =setup/= as the working
+  directory.
+
+* 6. How it spawned a new utility
+The RTMPose series ranked configurations by backbone SNR, but SNR could not say whether a
+configuration was *usable*: a SimCC keypoint is the peak of a distribution, and a noisy
+distribution can keep its peak. A keypoint check existed only as a throwaway script. Deciding where
+it should live led to a split by role:
+- =capstone_tools.kpt_probe=: a one-off, read-only screen of optimize records (exploration).
+- pipekit's library: =simcc_decode=, =pipekit/eval/metrics.py= (numpy only), the result record
+  =KptProbeResult=, reusable later by an evaluation stage on VM 103 for =.hef= outputs.
+- =capstone_tools.sinks=: output as a table, JSON lines or a JSON document, extendable without
+  touching the tool.
+Using it on the series then exposed the next problem, unreadable record hashes, which produced the
+tags. RTMW was the first run to use both. Details: [[file:claude/kpt_probe_design.org]].
+
+* 7. Getting the data
+** 7.1 Where it is (VM 102)
+| What | Path |
+|------+------|
+| Optimize records | =/data/optimized/rtmw_l_384x288/<record>/= |
+| ... per record | =optimize.json= (tag, inputs, SNR per output, algorithms, timings), =model_script.alls= (the script DFC ran), =optimized.har=, =probe_outputs.npz= (native / quantized outputs on the probe set), =hailo_sdk.client.log= |
+| Ledger | =/data/ledgers/rtm_quant_experiments.json= (contracts, status, tags) |
+| Keypoint results | =~/dfc-test/kpt/rtmw_e2_2026-12-02.jsonl=; RTMPose: =~/dfc-test/kpt/rtmpose_series_2026-12-02.jsonl= |
+| Tags for older records | =setup/pipekit/config/tags_rtm_2026-12-01.yaml= |
+| Config | =setup/pipekit/config/optimize_rtmw_e2.yaml= |
+
+** 7.2 Regenerate the keypoint table
+From =~/scripts/capstone_vision/setup=, env =torch-cuda=:
+#+begin_src sh
+R2=/data/optimized/rtmw_l_384x288
+python -m capstone_tools.kpt_probe --env pipekit/envs/ws.env --config pipekit/config/optimize_calib01.yaml \
+  --tags pipekit/config/tags_rtm_2026-12-01.yaml \
+  --out jsonl --out-path ~/dfc-test/kpt/rtmw_e2_2026-12-02.jsonl --also table \
+  $R2/7af5353c72bb4cc9 $R2/322a9ac0b16de51c $R2/0784d8736c7465c0
+#+end_src
+The table shows body, ankles and feet; face and hands are in the JSON lines.
+
+** 7.3 Read the results
+Face and hands per run:
+#+begin_src sh
+jq -r '[.tag, .record_key, .error_px.groups.face, .error_px.groups.hands] | @tsv' ~/dfc-test/kpt/rtmw_e2_2026-12-02.jsonl
+#+end_src
+All groups and both cut tensors:
+#+begin_src sh
+jq '{tag, median: .error_px.median, p90: .error_px.p90, groups: .error_px.groups, cos: .row_cosine_median}' \
+  ~/dfc-test/kpt/rtmw_e2_2026-12-02.jsonl
+#+end_src
+In Python (for tables or plots in the thesis):
+#+begin_src python
+import json
+rows = [json.loads(line) for line in open("rtmw_e2_2026-12-02.jsonl")]
+for r in rows:
+    g = r["error_px"]["groups"]
+    print(f'{r["tag"]:<10} median {r["error_px"]["median"]:6.2f}  feet {g["feet"]:6.2f}  hands {g["hands"]:6.2f}')
+#+end_src
+The backbone SNR of any record:
+#+begin_src sh
+python -c "import json; o=json.load(open('/data/optimized/rtmw_l_384x288/0784d8736c7465c0/optimize.json')); print(o['tag'], [round(x['fp_vs_quant_snr_db'],2) for x in o['outputs']])"
+#+end_src
+
+** 7.4 Reproduce the run
+The record key is a hash of the inputs, so the same inputs give the same key; a re-plan of the
+same config reports =already_present=1= and runs nothing. To redo it from scratch on another ledger:
+#+begin_src sh
+python -m pipekit optimize-plan --ledger /data/ledgers/<new>.json --config pipekit/config/optimize_rtmw_e2.yaml
+python -m pipekit run --ledger /data/ledgers/<new>.json --work-root /data/work --env pipekit/envs/ws.env
+#+end_src
+L0 runs on this CPU have been bit-reproducible; L1 with bias correction has not been checked for
+that yet.
+
+* 8. Using the data
+- *Choosing what to compile*: the E2 configurations are the RTM candidates for =.hef= compilation:
+  RTMW =0784d8736c7465c0=, RTMPose =0bad58a7369457af=.
+- *Thesis tables*: per-group errors (feet, hands) against FP32 for each level; together with the
+  RTMPose series they show a recipe found on one model and confirmed on another.
+- *Thresholds*: do not reuse FP32 score thresholds on quantized models; derive them per model.
+- *Not for*: accuracy claims. These numbers are relative to FP32, on DFC's emulator, over 32 crops.
+  Accuracy against ground truth comes from the evaluation session; hardware numbers from VM 103.
+
+* 9. Limits
+- Emulator, not the Hailo-8; relative to FP32; 32 probe crops.
+- 16-bit depthwise layers cost chip resources: whether both E2 models compile for the Hailo-8, and
+  at what throughput, is not known yet.
+- Why 16-bit regular convolutions hurt remains unexplained.
+
+* 10. Next
+- [ ] Compile both E2 records to =.hef=: does each fit the Hailo-8, and at what throughput (VM 103)?
+- [ ] E2 at L2 (QFT) for RTMPose only (RTMW does not need it).
+- [ ] Commit =optimize_rtmw_e2.yaml= and the RTMW lines in the tags file.
+
+* Change Log
+- 2026-12-02: first version (RTMW E2; obstacles; data access).
