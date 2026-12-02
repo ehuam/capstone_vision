@@ -101,8 +101,9 @@ class CompileRecord:
     timings_s: dict
     resources: dict
     tools: dict
-    files: dict
-    created_on: dict
+    files: dict                         # name -> {sha256, bytes}
+    created_on: dict                    # host facts (information, not part of record_key)
+    tag: str = ""                       # experiment name from the contract (information, not part of record_key)
     
     def to_dict(self) -> dict:
         return asdict(self)

@@ -32,7 +32,7 @@ from pipekit.models.compile import (
 from pipekit.models.contract import Contract
 from pipekit.models.stage import StageContext
 
-OPTIMIZE_SCHEMAS = (1,2)
+OPTIMIZE_SCHEMAS = (1,2,3)              # 3: key fields only (worker sha, worker scheme, TF); nothing compile reads changed
 DEADLINE_MARGIN_S = 300
 SCRATCH_GLOB = "*_cache_*"
 
@@ -190,6 +190,7 @@ class RecordCompile(Stage):
             schema=COMPILE_RECORD_SCHEMA,
             record_key=sha256_json(inputs)[:16],
             contract_key=ctx.contract.key,
+            tag=ctx.contract.tag,
             model_name=p.model_name,
             optimize_key=p.optimize_key,
             opt_level=opt["opt_level"],

@@ -35,16 +35,20 @@ def compile_inputs(c: Contract, artifact_root: Path) -> list[str]:
             f"{split}/split.json", f"{split}/tail.onnx"]
 
 class CompileScheduler(Scheduler):
-    def __init__(self, artifact_root: Path, include_synthetic: bool, models: list[str]):
+    def __init__(self, artifact_root: Path, include_synthetic: bool, models: list[str], records: list[str] ):
         self.root, self.include_synthetic, self.models = artifact_root, include_synthetic, set(models)
+        self.records = set(records)
 
     def contracts(self) -> list[Contract]:
-        out, skipped = [], 0
+        out, skipped, found = [], 0 , set()
         for marker in sorted((self.root / "optimized").glob("*/*/optimize.json")):
             opt = json.loads(marker.read_text())
-            if (opt["synthetic"] and not self.include_synthetic) or (self.models and opt["model_name"] not in self.models):
+            if ((opt["synthetic"] and not self.include_synthetic) 
+                    or (self.models and opt["model_name"] not in self.models)
+                    or (self.records and opt["record_key"] not in self.records)):
                 skipped += 1
                 continue
+            found.add(opt["record_key"])
             p = CompileParams.from_params({
                 "model_name": opt["model_name"],
                 "optimize_key": opt["record_key"],
@@ -53,9 +57,18 @@ class CompileScheduler(Scheduler):
             })
             label = f"{opt['model_name']}_L{opt['opt_level']}_r{opt['ratio_requested']:g}_compile"
             out.append((opt["opt_level"], opt["ratio_requested"], opt["model_name"],
-                        Contract("compile", COMPILE_STAGES, p.to_params(), label, COMPILE_REQUIRES)))
+                        Contract(
+                            "compile",
+                            COMPILE_STAGES,
+                            p.to_params(),
+                            label,
+                            COMPILE_REQUIRES,
+                            str(opt.get("tag" or "")) # information only, not in the key
+                        )))
+        if missing := self.records - found:
+            raise ValueError(f"[COMPILE-PLAN] no complete optimize record (or filtered out) for {sorted(missing)}")
         if skipped:
-            logger.info(f"[COMPILE-PLAN] skipped {skipped} record(s) (synthetic or model filter)")
+            logger.info(f"[COMPILE-PLAN] skipped {skipped} record(s) (synthetic, model, or record filter)")
         return [c for *_, c in sorted(out, key=lambda t: t[:3])]
 
 
@@ -68,6 +81,6 @@ class CompilePlanCommand(PlanCommand):
         parser.add_argument("--env", type=Path, required=True)
         parser.add_argument("--include-synthetic", action="store_true")
         parser.add_argument("--model", action="append", default=[], help="repeatable; default: all")
-
+        parser.add_argument("--record", action="append", default=[], help="repeatable; default: all (after the other filters)")
     def scheduler(self, args: argparse.Namespace) -> Scheduler:
-        return CompileScheduler(load_settings(args.env).artifact_root, args.include_synthetic, args.model)
+        return CompileScheduler(load_settings(args.env).artifact_root, args.include_synthetic, args.model, args.record)
