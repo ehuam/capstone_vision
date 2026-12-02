@@ -65,10 +65,6 @@ def main() -> None:
             assert "record key incomplete" in str(e)
     print(f"optimize key ok: {base.record_key}; worker, worker schema and TF each change it; "
           f"missing values refused")
-from pipekit.models.contract import Contract, HostInfo
-from pipekit.models.settings import HostSettings
-from pipekit.models.stage import StageContext    print("tag ok: copied into the record, not part of the record key")
-    
     print("all passed")
 
 
