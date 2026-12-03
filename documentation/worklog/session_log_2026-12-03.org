@@ -1,0 +1,181 @@
+#+TITLE: Session log 2026-12-02/03 (part 8): tags, RTMW E2, compiles, the max milestone, YOLO CPU sweep
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-12-03 Thu>
+#+FILETAGS: :pipekit:dfc:compile:rtmw:tags:monitoring:session:
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+Snapshot log: starts where [[file:claude/session_log_2026-12-02.org]] ends (kpt_probe v0.1.0 built;
+RTMPose series measured). Earlier logs are not edited.
+Host: VM 102 (=capstone-ws=); =torch-cuda= (=workon-torch=) for pipekit, =hailo-dfc= (=workon-hailo=)
+for DFC tools; working directory =~/scripts/capstone_vision/setup=. Times: VM clock.
+Related: [[file:claude/pipekit_execution_monitoring_runbook.org]] (how to run and watch jobs),
+[[file:claude/rtm_quantization_decisions_findings.org]] (what we did, why, what we found),
+[[file:claude/rtmw_quant_experiments.org]], [[file:claude/rtmpose_quant_experiments.org]],
+[[file:claude/kpt_probe_design.org]], [[file:claude/kpt_probe_runbook.org]].
+
+* 1. Summary
+- *Experiment tags* built end to end: YAML =overrides: tag:= -> =Contract.tag= -> =optimize.json= /
+  =compile.json= -> =kpt_probe='s first column. In no key. Older records named by a tags file.
+- *RTMW with the E2 recipe* (16-bit depthwise + L1): backbone SNR 10.76 / 11.10 dB (L1: 2.57 /
+  1.36), keypoint median 1.00 px against FP32 (L1: 2.69). The recipe transfers.
+- *Compiles* (default compiler settings): RTMPose L1 3 contexts, RTMPose E2 4 contexts, RTMW L1 5
+  contexts; *RTMW E2 failed* (mapping timeout).
+- *RTMW E2 at =compiler_optimization_level=max=*: pass 1 found a valid partition to *12 contexts*,
+  then the mapping timed out after 15 h 58 min; DFC started pass 2 at 90 % resource limits by
+  itself. Left running to completion on purpose, as a standardized milestone (section 6).
+- pipekit gained =compile-plan --record / --compiler-script / --tag=, =CompileParams.compiler_script=,
+  =reset --key=; compile accepts optimize schema 3.
+- *YOLO CPU sweep* (n, s, m x L0/L1 x 4-bit ratios 0 / 0.3 / 0.6): 15 contracts added; at 07:50
+  13 done, 0 failed.
+- Monitoring practice established (section 8) and written up as its own runbook.
+
+* 2. Experiment tags (2026-12-02)
+| Where | Change |
+|-------+--------|
+| =models/contract.py= | =Contract.tag: str = ""= after =requires=; in =to_dict= / =from_dict=; not in =key= |
+| =workflows/optimize/plan.py= | =tag= popped from =overrides= before =OptimizeParams= (else "unknown optimize params") |
+| =models/optimize.py= | =OptimizeRecord.tag: str = ""= (last field) |
+| =workflows/optimize/record.py= | =tag=ctx.contract.tag=; not in =inputs=, so not in the record key |
+| =capstone_tools/kpt_probe.py= (v0.2.0) | =tag= first column; =--tags FILE=; own tag wins, disagreement noted |
+| =pipekit/models/kpt_eval.py= | =KptProbeResult.tag= |
+| =pipekit/config/tags_rtm_2026-12-01.yaml= | 9 RTMPose records + 3 RTMW records |
+- Option A chosen over reusing =Contract.label=: =label= drives bundle selection (=--label=) and
+  reporting. Field and YAML key both named =tag=.
+- Tests: =test_contract_tag.py= (key unchanged with a tag; old ledger entries load),
+  =test_record_keys.py= now builds a real =StageContext= / =Contract= and checks the tag is copied
+  but not keyed (key =b410d7ca9168a7d1= unchanged), =test_kpt_eval.py= (tags), all pass.
+- Fixes on the way: VM still had kpt_probe 0.1.0 (copy missed); =test_record_keys= stand-in had no
+  =tag=; lint (E402, blank lines) in Edgar's rewrite; =HostSettings= now built with keywords.
+- Tagged rerun of the RTMPose series reproduced the 2026-12-01 numbers exactly.
+
+* 3. RTMW E2 (2026-12-02)
+Config =optimize_rtmw_e2.yaml= (copy of =optimize_calib01.yaml=; RTMW grid row L1 r0; =tag: "E2 dw16"=,
+=script_extra: quantization_param({dw*}, precision_mode=a16_w16)=). Ledger =rtm_quant_experiments.json=.
+| Record | Tag | Level | SNR (dB) | Median px | p90 | Feet | Hands | Face |
+|--------+-----+-------+----------+-----------+-----+------+-------+------|
+| =7af5353c72bb4cc9= | RTMW L0 | 0 | 0.92 / 0.63 | 8.56 | 142.45 | 14.96 | 33.48 | 4.03 |
+| =322a9ac0b16de51c= | RTMW L1 | 1 | 2.57 / 1.36 | 2.69 | 19.10 | 4.30 | 5.85 | 2.06 |
+| =0784d8736c7465c0= | E2 dw16 | 1 | 10.76 / 11.10 | 1.00 | 2.55 | 1.58 | 1.41 | 0.71 |
+- Optimize 08:41-09:14 (32.5 min). First tag carried YAML -> record (='E2 dw16'=).
+- Detail: [[file:claude/rtmw_quant_experiments.org]].
+
+* 4. Compiles at default settings (2026-12-02 09:49-13:43)
+** 4.1 pipekit changes first
+- =compile-plan --record KEY= (repeatable; unknown key is an error) and tag inheritance from the
+  optimize record. Without =--record=, compile-plan takes every complete optimize record (22 skipped).
+- *Blocker found*: =compile/stages.py= had =OPTIMIZE_SCHEMAS = (1,2)=; all current optimize records
+  are schema 3 -> every compile would have failed at resolve. Changed to =(1, 2, 3)= (schema 3 only
+  added key fields; nothing compile reads changed).
+- =CompileRecord.tag= (last field); =RecordCompile= copies =ctx.contract.tag=.
+** 4.2 Results (ledger =/data/ledgers/compile_rtm_e2.json=)
+| Contract | Model | Optimize record | Contexts | Compile | HEF | Outcome |
+|----------+-------+-----------------+----------+---------+-----+---------|
+| =11cf187bb456de10= | RTMPose | =ef476a2dd11b0065= (L1) | 3 | 423 s | 12.2 MB | done |
+| =8d047ae5b46dd27c= | RTMPose | =0bad58a7369457af= (E2 dw16) | 4 | 718 s | 12.3 MB | done |
+| =9642e8d76f777a96= | RTMW | =322a9ac0b16de51c= (L1) | 5 | 2,995 s | 45.5 MB | done |
+| =06075161fd3b0725= | RTMW | =0784d8736c7465c0= (E2 dw16) | - | - | - | *failed* |
+- Single context failed for all (=single_context_failed: True=).
+- RTMW E2 failure (=compile.log=): 7 contexts attempted; context 4: 3,362 iterations, 3,334 reverts
+  on cluster mapping; "Watchdog expired after 1h 0m 1s"; "Mapping Failed (Timeout, allocation time:
+  2h 43m 27s)"; hint: =performance_param(compiler_optimization_level=max)=.
+** 4.3 A bug in the tags of these four
+=compile-plan= wrote the literal string ="None"= as tag (=str(opt.get("tag"))= instead of
+=str(opt.get("tag") or "")=). Fixed in =plan.py=. The three written =compile.json= records keep
+="None"=: tags are information and records are not edited.
+
+* 5. compiler_script and reset --key (2026-12-02)
+** 5.1 compiler_script
+=hailo compiler= has =--model-script=. Design: the contract carries *lines*, never a path.
+| Where | Change |
+|-------+--------|
+| =CompileParams.compiler_script= | tuple of lines; *absent from =to_params()= when empty*, so default contract keys are unchanged; conflict with a =--model-script= in =compiler_extra= refused |
+| =RunCompile= | writes =dfc/compile_script.alls=, adds =--model-script <file>= |
+| =RecordCompile= | =inputs.compiler_script= only when non-empty (record keys of default compiles unchanged); file kept with the record |
+| =compile-plan= | =--compiler-script LINE= (repeatable), =--tag TEXT= (overrides the inherited tag) |
+=test_compile_params.py=: default key =06075161fd3b0725= equals the real failed contract's key
+(proof against the ledger); =max= gives =903686e56505168c=. Re-plan of the four: =added=0 already_present=4=.
+** 5.2 How run picks work, and reset --key
+- =Ledger.claim= takes the first =PENDING= contract only: =failed= never reruns by itself.
+- =reset= worked per status across the whole ledger. Added =--key= (repeatable): only those
+  contracts; a missing key or a key not in =--status= raises and resets nothing (the exception
+  inside =_locked= skips the write).
+- =test_ledger_reset.py= passes (one of two failed reset; three refusals leave the ledger unchanged;
+  old behaviour without keys; CLI path).
+- =run= help text corrected: it runs until no pending contract is left (or =--limit=).
+- =run --tag= is a *host* tag matched against =requires.tags=, not the experiment tag.
+
+* 6. The max milestone: RTMW E2 at compiler_optimization_level=max
+Contract =903686e56505168c=, tag ="E2 dw16 cmax"=, ledger =compile_rtm_e2.json=.
+=compile_script.alls=: =performance_param(compiler_optimization_level=max)=; log line 14:
+="ParsedPerformanceParam command, setting optimization_level(max=2)"= (applied).
+| Time (VM) | Event (=hailo_sdk.core.log=, =compile.log=) |
+|-----------+----------------------------------------------|
+| 12-02 ~14:25 | start; single context fails; multi-context flow, limits 100 % |
+| 12-02 14:32 | "Finding the best partition to contexts..." |
+| 12-03 02:31 | "Found valid partition to 12 contexts" (iteration 1,013) |
+| 12-03 02:42 / 02:45 | improved 0.5 % / 0.0 % |
+| 12-03 05:51 | "Partitioner finished after 1,178 iterations, Time it took: 15h 18m 32s" |
+| 12-03 ~06:28 | "Mapping Failed (Timeout, allocation time: 15h 57m 57s)" |
+| 12-03 06:32 | pass 2 starts by itself: limits 90 % (control, compute, 16-bit compute, aligner, APU); weights memory 85 % |
+| 12-03 07:58 | still running (pass 2; one core busy) |
+- Reading: RTMW E2 *can* be partitioned for the Hailo-8, at 12 contexts (RTMW L1: 5). The failure
+  is in the final mapping, by timeout, not in partitioning.
+- *Decision (Edgar)*: let it run to completion. The run is a standardized milestone: one fixed
+  configuration observed end to end, so the spotlight is on *how DFC runs* (its retry ladder, its
+  timeouts, where time goes), separate from the experiment's own change. If revisited, it is the
+  reference to improve on.
+- No HPC duplicate: the partition search is single-threaded; the contract is running locally (bundling
+  takes pending only); both runs would write the same compile record key.
+
+* 7. YOLO CPU sweep (started 2026-12-03 02:03)
+- Config =optimize_yolo_sweep_cpu.yaml= (copy of =optimize_calib01.yaml=): grid
+  ={ models: [yolov8n, yolov8s, yolov8m], levels: [0, 1], ratios: [0, 0.3, 0.6] }= (18 contracts).
+- Real ledger =optimize_calib01.json=: =added=15 already_present=3= (the L0 r0 controls).
+- Run with =taskset -c 2-15= (cores 0-1 left to the compile).
+- 07:50: ledger =pending 1, running 1, done 22, failed 0= (13 of 15 sweep contracts done). Running:
+  =aa2a687e688f2791= (yolov8m, L1, judging by size), 9.8 GB resident.
+- Scope note: the proposal's primary sweep is YOLOv8s only; all three were run to see what fails.
+
+* 8. Process health observed (12-03 morning)
+** 8.1 Process tree of a compile
+| PID | Process | CPU | Role |
+|-----+---------+-----+------|
+| 648202 | =python -m pipekit run= | 0 % | waits for its subprocess |
+| 648206 | =hailo compiler ...= (DFC Python front end) | 0 % | waits |
+| 648258 | =hailo_tools/build/compiler= (native) | 100-560 % | the allocator: partitioning and mapping |
+Not GIL-bound: pipekit and DFC's front end only wait; the work is a native executable.
+** 8.2 CPU over time
+- Lifetime average (=ps= =pcpu=): compiler 262 % (2,703 CPU-min over 17 h 20 min).
+- Snapshots: 07:33 87.5 %; 07:5x 561 %; 07:58 100.2 % (=pidstat= over 5 s: 86.8 % user, 13.4 % system;
+  one busy thread). The compiler alternates between parallel phases (building options, mapping
+  contexts) and a single-threaded partition search.
+- Optimize worker (TensorFlow, bias correction): 875 % / 414 % snapshots, 603 % lifetime average.
+- Correction made in the session: =top -b -n1='s first sample is unreliable; use two samples
+  (=-d 5 -n 2=) or =pidstat=. A first thread-count filter also counted =top='s swap line; fixed.
+** 8.3 Memory, disk, host
+- Swap 5.4 GB used (was 1.5 MB), but =vmstat= =si= / =so= = 0: idle pages, no thrashing.
+- Free memory 13-27 GB, available ~35 GB; =/data= 667 GB free; bias-correction writes up to ~27 MB/s,
+  =wa= 0.
+- =st= (steal) 8.3 %: the Proxmox host gave CPU elsewhere; adds noise to timings.
+** 8.4 Telemetry constraint (agreed)
+A future sampler must not slow the jobs: outside the DFC process, =/proc= and =stat= only, last
+64 KB of a log for progress, one sample per 30-60 s, buffered appends without =fsync=, overhead
+measured (target < 0.1 % of one core). Detail: the monitoring runbook, section 9.
+
+* 9. Open items
+- [ ] The max milestone: record its final outcome (pass 2 result, total time, contexts) when it ends.
+- [ ] YOLO sweep: failure list when it ends; then YOLO decoding in =kpt_probe= (SNR only until then).
+- [ ] Confirm all code and configs are committed (=optimize_rtmw_e2.yaml=, =optimize_yolo_sweep_cpu.yaml=,
+      tags file, compile changes, =reset --key=, tests); no =git pull= on VM 102 while jobs run.
+- [ ] VM 103: =hailortcli --version=, =scan=, =fw-control identify=; then a throughput screen for the
+      three compiled HEFs.
+- [ ] HPC: =pipekit bundle --help=; then L2-L4 for YOLO and L2 for RTMPose E2.
+- [ ] Fix four-quote module docstrings (=executor.py=, =models/compile.py=).
+- [ ] (decide) Telemetry sampler design.
+
+* Activity Log
+| Date       | Entry |
+|------------+-------|
+| 2026-12-02 | Tags end to end; RTMW E2 (1 px median); four compiles (RTMW E2 default failed); compile schema fix; compiler_script; reset --key |
+| 2026-12-03 | max milestone: 12-context partition, mapping timeout, pass 2 left running; YOLO CPU sweep 13/15 done; monitoring practice |
