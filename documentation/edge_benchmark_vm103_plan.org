@@ -33,9 +33,11 @@ model script). The host tail runs exactly as in =kpt_probe=.
   UP Squared Pro's instruction set (=custom-edge-goldmont=: no AVX), 4 cores, 8 GB.
 - The board is being assembled now; VM 103 lets the package, the runner and the telemetry be built and
   debugged before the board is ready, with the same HailoRT and the same HEFs.
-- *There is one Hailo-8 module.* It is in the Proxmox host for VM 103. Running on the board means moving
-  the module (or buying the second Hailo-8 that =proxmox_setup.org= lists as an open decision). The two
-  cannot run at the same time with one module.
+- *There are two Hailo-8 modules* (same part, HM218B1C2LA): one passed through to VM 103, the second for the
+  board. VM 103 and the board can run at the same time, and the same =.hef= runs on both (Hailo-8, not
+  8L). Two physical chips also mean chip-to-chip variation (power, temperature) between platforms:
+  every result records the module's serial number, and a short cross-check runs one HEF on each module
+  in the same host before comparing platforms.
 
 * 3. What we measure
 ** 3.1 Three layers of a run
@@ -56,7 +58,7 @@ model script). The host tail runs exactly as in =kpt_probe=.
 | context count, HEF size, utilization | the compile record | exact |
 | PCIe link speed / width | =lspci -vv= (=LnkSta=) | exact for the VM: Gen3 x2 |
 | steal time and load during the run | =/proc/stat= | needed to qualify every timing |
-| HailoRT / driver / firmware versions | =hailortcli fw-control identify=, package versions | exact |
+| HailoRT / driver / firmware versions, module serial | =hailortcli fw-control identify=, package versions | exact |
 | keypoints per frame (for later 3D and jitter analysis on VM 102) | the runner, saved as =.npz= | exact |
 ** 3.3 What only the board gives
 | Quantity | Why not on VM 103 |
@@ -87,6 +89,7 @@ is reported as "edge proxy" and paired with board numbers once they exist.
 | idle baseline | chip power and CPU idle before each HEF |
 | environment snapshot | versions, link speed, CPU flags, =cpulimit=, steal time recorded with every result |
 | platform in the identity | a result names its platform (=edgesim= or =upboard=), so a VM result is never mistaken for a board result |
+| module in the record | the Hailo-8 serial number (=hailortcli fw-control identify=) is recorded with every result; VM 103's module: =HLLWMB0214600100= |
 
 * 5. Packaging: a bundle, like the HPC
 ** 5.1 Why
@@ -127,8 +130,10 @@ Open design points:
    (verify: if the ONNX Runtime wheel needs AVX, the tail needs another build or runtime).
 3. Design review of section 5.3; then code with tests (fake device sessions, as for =kpt_probe=).
 4. First bundle to VM 103; ingest; compare against the hand numbers from step 1.
-5. Board: assemble, then the =proxmox_setup.org= checklist (=lspci= link, cpuinfo diff, CPU and =fio=
-   benchmarks, =hailortcli=); move the module (or second module); same bundles with =--platform upboard=.
+5. Board: assemble with the second Hailo-8, then the =proxmox_setup.org= checklist (=lspci= link, cpuinfo
+   diff, CPU and =fio= benchmarks, =hailortcli=); same bundles with =--platform upboard=.
+6. Module cross-check: one HEF on each module (both in the same host if practical, or each in its own
+   platform with the chip-only benchmark) to bound chip-to-chip differences before VM-vs-board comparisons.
 
 * 7. Dependencies
 ** 7.1 System (edge host)
@@ -199,9 +204,12 @@ inside the function that needs it.
 - [ ] Hand benchmark of the three existing HEFs (RTMPose L1 / E2, RTMW L1).
 - [ ] Compile the YOLO records from the sweep (L0-L4) so they can be benchmarked.
 - [ ] Design review of 5.3; then code and tests.
-- [ ] Board: assembly, M.2 slot type and length, cooling for the Hailo-8 (8.65 W TDP), inline power meter,
-      PCIe link check; decide on a second Hailo-8 module.
+- [ ] Board: assembly with the second Hailo-8, M.2 slot type and length, cooling (8.65 W TDP), inline power
+      meter, PCIe link check; record the second module's serial number.
+- [ ] Module cross-check (order of work, step 6).
+- [ ] =proxmox_setup.org=: close "Decide on 2nd Hailo-8" (bought).
 - [ ] Calibrate VM 103 =cpulimit= and disk throttles against the board (=proxmox_setup.org=).
 
 * Change Log
 - 2026-12-03: first version (plan).
+- 2026-12-03: two Hailo-8 modules (one per platform); module serial recorded; cross-check added.
