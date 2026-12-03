@@ -1,0 +1,220 @@
+#+TITLE: pipekit: running and monitoring long jobs (runbook)
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-12-03 Thu>
+#+FILETAGS: :pipekit:dfc:runbook:monitoring:
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+How to plan, run, watch, stop and rerun pipekit workflows (optimize, compile) on VM 102, and how
+to read what the machine says while a multi-hour DFC job runs. Independent of any one experiment.
+Commands run from =~/scripts/capstone_vision/setup=. pipekit in =torch-cuda= (=workon-torch=); DFC
+command-line tools in =hailo-dfc= (=workon-hailo=).
+Related: [[file:claude/session_log_2026-12-03.org]] (where these practices came from),
+[[file:claude/hpc_cluster.org]] (HPC bundles), [[file:claude/kpt_probe_runbook.org]] (keypoint screen).
+
+* 1. Concepts in one table
+| Term | Meaning |
+|------+---------|
+| contract | one unit of work (workflow, stages, params); its *key* is a hash of those, nothing else |
+| ledger | one JSON file: contract key -> status (=pending=, =running=, =done=, =failed=), attempts, host |
+| record | the result on disk: =/data/optimized/<model>/<record_key>/= or =/data/compiled/<model>/<record_key>/=; key = hash of the inputs that decide it |
+| label | =Contract.label=, e.g. =yolov8s_pose_640_L1_r0.3=; used by bundle selection; not in any key |
+| tag | =Contract.tag=, the experiment's name, e.g. ="E2 dw16"=; from the YAML (=overrides: tag:=) or =compile-plan --tag=; copied into the record; not in any key |
+| attempt | one execution of a contract: =/data/work/<contract_key>/attempt-<n>/= |
+
+* 2. Plan
+** 2.1 Optimize
+#+begin_src sh
+python -m pipekit optimize-plan --ledger /data/ledgers/<ledger>.json --config pipekit/config/<config>.yaml
+#+end_src
+- The YAML's =grid:= rows (models x levels x ratios) become contracts; a model's =overrides:= adds
+  =script_extra= lines and a =tag=.
+- Output =added=N already_present=M=: a contract with the same key is never added twice.
+- Adding or changing a =tag= in a YAML does not change keys: an already planned contract stays as it
+  was (its record has no tag; name it in a tags file).
+** 2.2 Compile
+#+begin_src sh
+python -m pipekit compile-plan --ledger /data/ledgers/<ledger>.json --env pipekit/envs/ws.env \
+  --record <optimize_record_key> [--record ...] \
+  [--compiler-script "performance_param(compiler_optimization_level=max)"] [--tag "E2 dw16 cmax"]
+#+end_src
+- Without =--record= it plans *every* complete optimize record (filtered only by =--model=). Always
+  give =--record= unless a full compile sweep is intended. An unknown key is an error.
+- =--compiler-script= lines go to =dfc/compile_script.alls= and =--model-script=; they are in the
+  contract and the record key, so a non-default compile never collides with a default one.
+- Default compiles keep their keys (an empty =compiler_script= is left out of params and inputs).
+** 2.3 Ledgers in use
+| Ledger | Holds |
+|--------+-------|
+| =optimize_calib01.json= | the real optimize records: L0 r0 controls, RTM L1 baselines, YOLO CPU sweep |
+| =rtm_quant_experiments.json= | RTM experiments E1-E5, L0 pair, RTMW E2 |
+| =compile_rtm_e2.json= | RTM compiles (default and max) |
+| =split_schema3_2026-12-01.json= | splits |
+
+* 3. Run
+** 3.1 Start in tmux
+#+begin_src sh
+tmux new -s <name>                 # detach Ctrl-b d; reattach: tmux attach -t <name>; list: tmux ls
+cd ~/scripts/capstone_vision/setup && workon-torch
+python -m pipekit run --ledger /data/ledgers/<ledger>.json --work-root /data/work --env pipekit/envs/ws.env \
+  2>&1 | tee /tmp/<name>.log
+#+end_src
+- =run= claims the first =pending= contract, runs it, records =done= / =failed=, and repeats until
+  none is pending (=--limit N= stops after N). =failed= contracts are never retried by themselves.
+- =run --tag= is a *host* tag (matched against =requires.tags=), not the experiment tag.
+- One ledger per =run= process; several =run= processes on different ledgers are fine (they share
+  =--work-root=; each attempt has its own folder).
+** 3.2 Two jobs at once
+Pin the bigger one away from the other's cores:
+#+begin_src sh
+taskset -c 2-15 python -m pipekit run --ledger ... --work-root /data/work --env pipekit/envs/ws.env
+#+end_src
+Before starting a second job: =free -g= (bias correction: ~10 GB resident for yolov8m), =df -h /data /tmp=
+(bias correction writes tens of GB of scratch).
+** 3.3 Rules while jobs run
+- *No =git pull= and no edits to pipekit on VM 102*: some modules are imported late, inside functions;
+  a pull mid-run could mix code versions under a record whose =worker_sha256= was taken at the start.
+- Read-only commands are safe at any time: =pipekit status=, reading logs, =top=, =ps=. The ledger is
+  replaced atomically, so a reader never sees a half-written file.
+- Commit on the Mac, pull on the VM only when nothing runs.
+
+* 4. Where things are
+| What | Path |
+|------+------|
+| attempt folder | =/data/work/<contract_key>/attempt-<n>/= |
+| outcome of an attempt | =attempt.json= (written at the end), =error.txt= (full traceback on failure) |
+| DFC working directory | =.../attempt-<n>/dfc/= |
+| optimize logs | =dfc/worker.log= (worker), =dfc/hailo_sdk.client.log= (DFC algorithms: "Starting ...", "... skipped") |
+| compile logs | =dfc/compile.log= (CLI output), =dfc/hailo_sdk.core.log= (allocator detail: iterations, partitions), =dfc/allocator.log= |
+| compile script | =dfc/compile_script.alls= (only with =--compiler-script=) |
+| records | =/data/optimized/<model>/<key>/optimize.json=, =/data/compiled/<model>/<key>/compile.json= |
+
+Find the newest attempts:
+#+begin_src sh
+ls -td /data/work/*/attempt-*/ | head -3
+#+end_src
+
+* 5. Monitor
+** 5.1 Quick health check (any time, safe)
+#+begin_src sh
+tmux ls
+python -m pipekit status --ledger /data/ledgers/<ledger>.json
+ps -eo pid,etime,pcpu,rss,nlwp,args --sort=-pcpu | grep -E "compiler|optimize_worker|pipekit" | grep -v grep | head
+for d in $(ls -td /data/work/*/attempt-*/ | head -2); do echo "== $d"; ls -l --time-style=+%m-%d_%H:%M $d/dfc/*.log 2>/dev/null; done
+free -g | head -2; df -h /data | tail -1
+#+end_src
+| Output | Healthy | Worry |
+|--------+---------+-------|
+| =status= | counts move over hours | a =running= contract with no live process (crash or reboot) |
+| =ps= | the worker or =compiler= present | the =run= process present but no worker / compiler |
+| log times | written in the last minutes, or a known long silent phase (section 6) | silent for hours *and* no CPU |
+| =free= / =df= | available memory, free disk | available memory near 0; disk near full |
+
+** 5.2 CPU: measure over an interval, not a snapshot
+=top -b -n1='s first sample covers a short, irregular interval; =ps='s =pcpu= is a lifetime average.
+Over 5 seconds, both workers:
+#+begin_src sh
+P="$(pgrep -f hailo_tools/build/compiler | head -1),$(pgrep -f optimize_worker.py | head -1)"
+top -b -d 5 -n 2 -p "$P" | awk '/^top -/{n++} n==2' | tail -n +7
+#+end_src
+(If one job is not running, =pgrep= returns nothing; give =-p= only the live PID.)
+Or, one process, cleanly:
+#+begin_src sh
+pidstat -u -p "$(pgrep -f hailo_tools/build/compiler | head -1)" 5 1
+#+end_src
+Busy threads (over half a core) of the compiler:
+#+begin_src sh
+top -H -b -d 5 -n 2 -p "$(pgrep -f hailo_tools/build/compiler | head -1)" \
+  | awk '/^top -/{n++} n==2 && $1 ~ /^[0-9]+$/ && $9+0 > 50' | wc -l
+#+end_src
+Reading: per-process %CPU is a share of *one core* (100 % = one core, 560 % = 5.6 cores); the =%Cpu(s)=
+line is the whole machine (16 cores). =nlwp= counts threads, not busy cores.
+
+** 5.3 Memory pressure
+#+begin_src sh
+vmstat 5 4
+#+end_src
+Ignore the first line (average since boot). =si= / =so= (pages swapped in / out per second) near 0:
+fine, even with GB in swap (idle pages). Steady values in the hundreds or more: the jobs slow each
+other; let the smaller job finish its contract and pause it.
+
+** 5.4 The =%Cpu(s)= fields
+| Field | Meaning | Note |
+|-------+---------+------|
+| =us= / =sy= | user / kernel CPU | =sy= rises with disk writeback (=kworker ... flush=) |
+| =id= | idle | |
+| =wa= | waiting for I/O | near 0 = the disk keeps up |
+| =st= | steal: the Proxmox host gave the CPU to something else | adds noise to timings; note it next to any duration |
+
+* 6. Progress: what each job prints, and its silent phases
+** 6.1 Optimize
+#+begin_src sh
+grep -E "algorithm_base.py" /data/work/<key>/attempt-1/dfc/hailo_sdk.client.log | sed -E 's/^.*algorithm_base.py:[0-9]+ - //'
+tail -5 /data/work/<key>/attempt-1/dfc/worker.log
+#+end_src
+Algorithms start and finish in order (Statistics Collector, Bias Correction, Layer Noise Analysis,
+...). Bias correction is the long one at L1 (minutes for yolov8n, tens of minutes for larger models).
+** 6.2 Compile
+#+begin_src sh
+W=/data/work/<contract_key>/attempt-1/dfc
+tail -5 $W/compile.log
+grep -nE "Iteration #|Found valid partition|Partitioner finished|Mapping Failed|Watchdog" $W/hailo_sdk.core.log | tail -15
+#+end_src
+| Phase (in order) | Log sign | CPU |
+|------------------+----------+-----|
+| build optimization options | "Successfully built optimization options - Nm" | several cores |
+| single-context attempt | "Single context flow failed: Recoverable single context error" (normal for these models) | |
+| partition search | =compile.log=: "Finding the best partition to contexts..." then *silence*; =core.log=: "Iteration #N - K contexts", "Found valid partition to K contexts" | *one core*, for hours |
+| mapping contexts | per-context iterations and reverts | several cores |
+| failure | "Mapping Failed (Timeout, allocation time: ...)", "Watchdog expired" | |
+| retry ladder | DFC restarts by itself with lower resource limits (100 % -> 90 %) | |
+| success | HEF written; pipekit writes =compile.json= | |
+=compile.log= is silent during the partition search; =hailo_sdk.core.log= is the place to look. Once
+"Found valid partition to K contexts" appears, the model *can* be placed in K contexts; the rest is
+the search for a faster placement and the final mapping.
+
+* 7. Timeouts: three layers
+| Layer | Set by | Value now | On expiry |
+|-------+--------+-----------+-----------|
+| DFC allocator | DFC defaults; model script =allocator_param(timeout=...)= (not yet used by us) | default flow: 1 h watchdog per context, overall timeouts seen 2 h 43 min and 15 h 58 min | =hailo compiler= rc=1 -> =compile_run= fails; DFC may first retry with lower limits |
+| pipekit =compile_run= | =RunCompile._timeout=: host profile =seconds_left()= - 300 s | none on VM 102 | stage kills DFC in time to record the attempt |
+| Slurm (HPC) | QoS max wall: =normal= 1 h, =long= 7 days | per job | job killed; the 300 s margin lets pipekit record first |
+A timeout means "no placement found within budget X", not "cannot fit".
+
+* 8. Stop, rerun
+** 8.1 Stop a run
+=Ctrl-c= in its tmux window. The executor writes =attempt.json= and marks the contract =failed=
+(error ="interrupted"=); the stage removes DFC scratch. The child DFC process gets the same interrupt.
+Check: =ps ... | grep compiler= shows nothing left.
+** 8.2 Rerun one contract
+#+begin_src sh
+python -m pipekit reset --ledger /data/ledgers/<ledger>.json --key <contract_key>
+python -m pipekit run   --ledger /data/ledgers/<ledger>.json --work-root /data/work --env pipekit/envs/ws.env
+#+end_src
+=reset= without =--key= sends *every* contract in the status (default =failed=) back to pending.
+With =--key=, a missing key or one in another status is an error and nothing is reset. =--status done=
+with a key redoes a finished contract on purpose. Each rerun is a new =attempt-<n>=; earlier attempts stay.
+** 8.3 A failed contract
+#+begin_src sh
+python -c "
+import json
+for k, r in json.load(open('/data/ledgers/<ledger>.json')).items():
+    if r['status'] != 'done':
+        c = r['contract']; print(k, c['label'], repr(c.get('tag')), r['status'], r.get('failed_stage') or '', (r.get('error') or '')[:150])
+"
+cat /data/work/<key>/attempt-<n>/error.txt
+tail -40 /data/work/<key>/attempt-<n>/dfc/compile.log      # or worker.log for optimize
+#+end_src
+
+* 9. Telemetry (planned; constraint agreed)
+Goal: a record of each long job's health over time, so "is it stuck?" is a file to read.
+- Outside the DFC process: a thread in the waiting pipekit process (the GIL does not matter; DFC is a
+  separate process) or a separate process under =nice -n 19 ionice -c3=.
+- Reads only =/proc/<pid>/stat=, =/proc/<pid>/status= (no disk I/O) and =stat()= of log files
+  (metadata); progress from the last 64 KB of =hailo_sdk.core.log= / =hailo_sdk.client.log=.
+- One sample per 30-60 s; one JSON line (~200 bytes) appended to =attempt-<n>/telemetry/=; no =fsync=.
+- Overhead measured once (1 s sampling for a minute), target < 0.1 % of one core at the 60 s setting.
+- Not: =ps= / =top= / =py-spy= in a loop, whole-log parsing, sub-second sampling.
+
+* Change Log
+- 2026-12-03: first version.
