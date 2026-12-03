@@ -3,30 +3,23 @@
 #+DATE: <2026-11-30 Mon>
 #+VERSION: DRAFT
 
-Real-time human pose estimation provides feedback and recognition of human movements, this project
-focuses its attention on dance. Available architectures assume power-intensive, server-class GPUs with features not
-usually included in edge processing units.
+Real-time human pose estimation can give dancers immediate feedback on their movement, but accurate pose models are
+designed for power-hungry server GPUs, and streaming video of a person's body to the cloud adds latency and privacy
+risk. Running these models on a small edge device requires compressing them to low-precision integer arithmetic. That
+compression costs accuracy in ways standard benchmarks miss: a model can score well frame by frame while its keypoints
+jitter from one frame to the next, the failure that matters most for movement feedback.
 
-This project investigates the relationships between spatial tracking fidelity, inference throughput, and power
-efficiency when compressing pretrained 2D human pose models (YOLOv8-pose variants and RTMPose/RTMW whole-body
-architectures) onto a 26-TOPS Hailo-8 edge accelerator.
+This project measures that trade-off. Pretrained 2D pose models (YOLOv8-pose and the RTMPose/RTMW whole-body family) are
+compressed for a 26-TOPS Hailo-8 accelerator on a low-power x86 edge board. Because the vendor's compiler cannot map
+RTMPose's coordinate-classification (SimCC) heads, each model is partitioned at a tensor boundary into an accelerator
+backbone and a small CPU tail, verified numerically equivalent to the original. Models are swept across compiler
+optimization levels 0–4 and 4-bit weight-compression ratios (0, 0.3, 0.6), using CPU post-training quantization and
+university A100 GPU nodes for the fine-tuning levels, all driven by a reproducible, atomic pipeline.
 
-Using a purpose-built sequential and atomic pipeline alongside a dual-camera Luxonis OAK-D S2 PoE stereo-depth rig, we
-capture a domain-specific corpus of Latin dance movements (Bachata and Salsa) involving rapid footwork and rotational
-self-occlusion.
-
-The NPU Vendor provides a Hailo Dataflow Compiler (DFC) which cannot natively map transformer-style coordinate
-classification (SimCC) heads. We partition RTMPose architectures at exact tensor boundaries into a Hailo-8 convolutional
-backbone and a lightweight host CPU tail with zero numerical divergence.
-
-Models are systematically swept across DFC optimization levels (0–4, utilizing CPU for baseline PTQ and NVIDIA A100 HPC
-nodes for Quantization-Aware Fine-Tuning and AdaRound) and 4-bit weight compression ratios (0.0, 0.3, 0.6).
-
-Finally, 2D keypoints from the edge-deployed `.hef` binaries are projected into aligned stereo-depth maps to evaluate 3D
-millimeter deviation, frame-to-frame temporal jitter, latency percentiles, and power consumption against FP32 and
-edge-CPU baselines.
-
-
+Evaluation uses a purpose-recorded corpus of Bachata, showcasing its footwork and turns to hide limbs, captured with two
+Luxonis OAK-D S2 PoE stereo-depth cameras. Keypoints from the deployed models are projected into aligned depth maps and
+compared with the full-precision reference: 3D error in millimeters, frame-to-frame jitter, latency (p50/p95), and
+energy per frame, against FP32 and edge-CPU baselines.
 
 
 
