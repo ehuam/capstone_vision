@@ -205,6 +205,7 @@ class GateOptimize(Stage):
         tf32 = data.result.get("emulation", {}).get("tf32")       # None = old worker        
         gates = {
             "normalization": bool(rels) and not identical and max(rels) <= p.native_fp_tol,
+            "emulation": tf32 is False,                               # TF32 (A100 default) changes numerics; worker must disable and record it
             "level": lvl_ok,
             "ratio": p.ratio == 0 or facts["ratio_achieved"] is not None,
             "gpu": ctx.contract.requires.gpus == 0 or bool(data.result.get("tf_gpus")),
