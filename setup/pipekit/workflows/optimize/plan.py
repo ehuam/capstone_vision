@@ -28,15 +28,33 @@ OPTIMIZE_STAGES= (
 @register_inputs("optimize")
 def optimize_inputs(c: Contract, artifact_root: Path) -> list[str]:
     """
-    exactly what optimize_resolve reads (ARTIFACT_ROOT-relative)
+    exactly what optimize_resolve reads (ARTIFACT_ROOT-relative), including the calib-check records
+    its gate (require_checks) reads for real sets. A missing check fails here, at bundle time,
+    not on the remote host.    
     """
+    import json
+    from pipekit.models.calib import CalibSet
+    from pipekit.workflows.calib.check_store import check_path
+    
     p = c.params
     split = f"splits/{p['model_name']}/{p['split_key']}"
     cal = f"{ROLE_DIRS['calibration']}/{p['calib_set']}"
     prb = f"{ROLE_DIRS['probe']}/{p['probe_set']}"
-    return [f"{split}/split.json", f"{split}/backbone.har",
-            f"{cal}/frames.npy", f"{cal}/calib.json",
-            f"{prb}/frames.npy", f"{prb}/calib.json"]
+
+    out = [f"{split}/split.json", f"{split}/backbone.har",
+           f"{cal}/frames.npy", f"{cal}/calib.json",
+           f"{prb}/frames.npy", f"{prb}/calib.json"]
+    source = json.loads((artifact_root / split / "split.json").read_text())["source_sha256"]
+    for d, key in ((cal, p["calib_set"]), (prb, p["probe_set"])):
+        cs = CalibSet.from_dict(json.loads((artifact_root / d / "calib.json").read_text()))
+        if cs.synthetic:                                   # the gate exempts synthetic sets too
+            continue
+        check = check_path(artifact_root, key, source)     # same path require_checks reads
+        if not check.exists():
+            raise ValueError(f"{d}: no calib-check for {p['model_name']} (onnx {source[:16]}) at {check}; "
+                             f"run calib-check before bundling")
+        out.append(str(check.relative_to(artifact_root)))
+    return out
 
 class OptimizeScheduler(Scheduler):
     def __init__(self, config: Path):
