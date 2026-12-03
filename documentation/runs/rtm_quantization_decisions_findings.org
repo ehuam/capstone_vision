@@ -1,0 +1,138 @@
+#+TITLE: RTM models on the Hailo-8: what we did, why, and what we found
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-12-03 Thu>
+#+FILETAGS: :rtmpose:rtmw:dfc:quantization:compile:findings:decisions:
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+A distillation of 2026-11-24 to 2026-12-03 for RTMPose-m (Halpe-26) and RTMW-l (whole-body): the
+questions, the decisions and their reasons, the findings, and what is still open. Numbers and
+procedures live in the linked documents; this one keeps the argument.
+
+| For | Read |
+|-----+------|
+| the RTMPose series E1-E5, record lookup | [[file:claude/rtmpose_quant_experiments.org]] |
+| RTMW, obstacles, getting the data | [[file:claude/rtmw_quant_experiments.org]] |
+| the keypoint screen and tags | [[file:claude/kpt_probe_design.org]], [[file:claude/kpt_probe_runbook.org]] |
+| running and watching jobs | [[file:claude/pipekit_execution_monitoring_runbook.org]] |
+| the timeline | session logs 2026-12-01_06, 2026-12-02, 2026-12-03 |
+
+* 1. The question
+Can top-down whole-body pose models built for server GPUs (RTMPose, RTMW: CSPNeXt backbone, SimCC
+head) run on a 26-TOPS Hailo-8, and what does that cost in keypoint fidelity, chip resources and
+throughput? The proposal treated RTMPose as "if schedule permits" because its export was reported
+not to compile; the YOLOv8-pose sweep is the primary experiment.
+
+* 2. Decisions and why
+** 2.1 Making the models compile at all
+| Decision | Why |
+|----------+-----|
+| Split each model at exact tensor boundaries: CSPNeXt backbone on the chip, SimCC tail on the host CPU | DFC cannot map the SimCC head; a split with zero numerical divergence (1e-6) keeps the model's maths unchanged |
+| Move the head's ScaleNorm to the host | it was quantized on the chip; the host side is exact (it was not the cause of the collapse, but it removed one suspect) |
+
+** 2.2 Finding why quantization destroyed the backbone
+| Decision | Why |
+|----------+-----|
+| Prove the DFC output layout against onnxruntime before blaming quantization | negative SNR looked like a measurement error; it was not |
+| Run L1 (bias correction) and DFC's per-layer noise analysis | L0 gives no per-layer information; L1 adds both |
+| Change one thing per experiment (E1-E5), on one ledger, against fixed L0 / L1 controls | to attribute each change in output to one cause |
+| Add level-0 versions of the two key experiments (E2-L0, E4-L0) | to test whether bias correction, not precision, was the mechanism |
+| Rank runs by the *output*, use per-layer SNR only to locate | simple-mode per-layer SNR misled once (E1); E5 showed it cannot predict the output |
+
+** 2.3 Judging the result by the right metric
+| Decision | Why |
+|----------+-----|
+| Build =kpt_probe=: keypoint error in pixels against FP32, per body group | backbone SNR ranks configurations but is not the thesis metric; a SimCC keypoint is a peak, which noise may not move |
+| Driver in =capstone_tools=, metrics and result schema in pipekit's library | exploratory today; the same metrics will score =.hef= outputs on VM 103 later |
+| Gate every comparison on native vs FP32 | a layout or input mistake must not pass as a quantization result |
+
+** 2.4 Making results readable
+| Decision | Why |
+|----------+-----|
+| Tags: =overrides: tag:= -> contract -> record -> =kpt_probe= | record hashes are correct but unreadable ("which one was E3?") |
+| Tags in no key | renaming an experiment must never rerun it |
+| A tags file for records made before tags | records are not edited after the fact |
+
+** 2.5 Testing transfer, then cost
+| Decision | Why |
+|----------+-----|
+| Apply the RTMPose fix (E2) unchanged to RTMW | same backbone design; tests whether E2 is a recipe or a one-model result |
+| Compile E2 *and* its L1 baseline for each model, at default compiler settings | the difference isolates the resource cost of the 16-bit depthwise layers; default settings keep compiles comparable (Phase 0 rule) |
+| Retry the failed RTMW E2 compile at =compiler_optimization_level=max=, tagged ="E2 dw16 cmax"= | the default failure was a timeout, which says "not found in time", not "does not fit"; =max= asks whether it can fit at all. The tag and =compiler_script= mark it as not comparable with default compiles |
+| Pass the compiler setting as lines in the contract (=compiler_script=), not as a file path | contracts carry no host paths; the setting is part of the compile's identity and record |
+
+** 2.6 The max run as a milestone (Edgar's decision, 2026-12-03)
+The max compile is left to run to completion even after its main answer (12 contexts) was in the
+log. Reason: it is one fixed configuration observed end to end, a *standardized milestone*. It moves
+the spotlight from our change (16-bit depthwise layers) to *how DFC runs*: its retry ladder (100 % ->
+90 % limits), where its time goes (a single-threaded partition search, then mapping), how its
+timeouts behave. If the problem is revisited, this run is the reference to improve on and to
+explain the failure from.
+
+** 2.7 Not duplicating it on the HPC
+The partition search is single-threaded, so more cores do not help; the contract was =running=
+(bundles take =pending= only); two copies would write the same compile record key. The HPC's GPUs are
+for the levels that need them (L2-L4).
+
+* 3. Findings
+** 3.1 Quantization
+1. *Plain quantization breaks both RTM backbones*; RTMPose worst (102 px median keypoint error at L0,
+   in a 192 x 256 crop), RTMW less (8.6 px median at L0 but 142 px p90: a minority of keypoints lost).
+2. *The damage is at the pointwise convolution after each depthwise convolution*: small-range
+   depthwise channels lose precision at 8 bits, and the following pointwise kernels amplify exactly
+   those channels.
+3. *16-bit depthwise layers plus bias correction (E2) fixes most of it*: RTMPose 102 -> 5 px median
+   (feet 8.6 px); RTMW 2.69 -> 1.00 px (feet 1.58, hands 1.41; within one or two SimCC bins of FP32).
+4. *Bias correction is necessary*: E2 without it is as bad as plain L0.
+5. *16-bit regular convolutions make it worse* in every combination tried, with or without bias
+   correction. Why is not known.
+6. *DFC's equalization is a silent no-op* on these models (output bit-identical to L1, nothing in
+   the log).
+7. *Quantized confidence scores are not calibrated*: thresholds must be set per quantized model.
+8. *Backbone SNR is a screen only*: it ranks roughly; keypoint error decides.
+
+** 3.2 Compilation cost
+| Model | L1 contexts | E2 contexts | E2 compile |
+|-------+-------------+-------------+------------|
+| RTMPose-m | 3 | 4 | done (12 min vs 7) |
+| RTMW-l | 5 | 12 (partition found at =max=) | default: mapping timeout after 2 h 43 min; =max=: partition after 15 h 18 min, mapping timeout at 15 h 58 min, pass 2 running |
+- No model fits a single context, not even at L1.
+- *The fidelity of E2 has a resource price that grows with the model*: one extra context for
+  RTMPose; more than double the contexts for RTMW, and no completed compile yet. More contexts mean
+  more context switches per frame, so lower throughput is expected; VM 103 will measure it.
+
+** 3.3 How DFC runs (from the milestone)
+- =hailo compiler= is a Python front end that starts a native allocator (=hailo_tools/build/compiler=);
+  pipekit and the front end only wait. The GIL plays no part.
+- The allocator alternates parallel phases (building options, mapping contexts: up to ~5.6 cores
+  observed) with a single-threaded partition search that runs for hours (one core, 100 %).
+- The partition search reports progress only in =hailo_sdk.core.log=; =compile.log= is silent.
+- After a mapping timeout, DFC restarts by itself with lower resource limits (100 % -> 90 %).
+- A timeout means "no placement found within budget", not "does not fit": RTMW E2 had a valid
+  12-context partition and still failed on time.
+
+* 4. What this means for the thesis
+- A recipe found on one model (RTMPose) and confirmed on another (RTMW): 16-bit depthwise layers with
+  bias correction restore near-FP32 keypoints on CSPNeXt backbones.
+- A clear trade-off on the fidelity / resources axis: the same recipe that makes RTMW nearly lossless
+  makes it hard or impossible to place on the chip within practical time.
+- Methodological contributions: an exact backbone / tail split; a keypoint screen against FP32 with a
+  layout gate; experiment tags outside all keys; a documented, reproducible compile milestone.
+
+* 5. Limits
+- Keypoint errors are relative to FP32, on DFC's emulator, over 32 probe crops; accuracy against
+  ground truth comes from the evaluation session, hardware behaviour from VM 103.
+- E5's layer cut was chosen on the probe set (optimistic).
+- Compile timings carry noise from host CPU steal (~8 % observed) and from a concurrent job.
+
+* 6. Open
+- [ ] The max milestone's final outcome (pass 2), total time, contexts.
+- [ ] Throughput on VM 103: RTMPose L1 vs E2 (3 vs 4 contexts), RTMW L1.
+- [ ] RTMPose E2 at L2 (QFT) on the HPC: does fine-tuning close the remaining 5 px, especially the feet?
+- [ ] RTMW: a subset of 16-bit depthwise layers that keeps most of the fidelity and compiles.
+- [ ] Why 16-bit regular convolutions hurt.
+- [ ] Optional: RTMW E2 with "first valid partition" (=performance_param(optimization_level=0)=) and a
+      longer allocator timeout, to get a frame rate for the 12-context placement.
+
+* Change Log
+- 2026-12-03: first version.
