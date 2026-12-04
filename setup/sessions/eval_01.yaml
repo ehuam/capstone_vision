@@ -51,6 +51,9 @@ takes:
     orientation: F
     moves: &turns [still, sway, basic_half, basic_half, still, turn_left, still, turn_right,
                    basic_half, turn_left, basic_half, turn_right]
+    moves: &turns [still, sway, basic_half, basic_half, still, turn_right, still, turn_left,
+                   basic_half, turn_right, basic_half, turn_left]   # right first: after a left half basic the right turn is the natural one; lead timing
+                   
     outfit: *outfit
   - take: 3
     block: A
