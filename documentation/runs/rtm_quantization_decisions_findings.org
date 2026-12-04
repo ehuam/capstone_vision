@@ -91,15 +91,20 @@ for the levels that need them (L2-L4).
 7. *Quantized confidence scores are not calibrated*: thresholds must be set per quantized model.
 8. *Backbone SNR is a screen only*: it ranks roughly; keypoint error decides.
 
+9. *Fine-tuning (L2, QFT) does not improve RTMPose E2's keypoints* (6.52 vs 5.06 px median), although
+   the backbone output gets closer to FP32 (cosine 0.88 vs 0.77): feature and keypoint fidelity differ.
+   E2 at L1 stays RTMPose's configuration.
+
 ** 3.2 Compilation cost
 | Model | L1 contexts | E2 contexts | E2 compile |
 |-------+-------------+-------------+------------|
 | RTMPose-m | 3 | 4 | done (12 min vs 7) |
-| RTMW-l | 5 | 12 (partition found at =max=) | default: mapping timeout after 2 h 43 min; =max=: partition after 15 h 18 min, mapping timeout at 15 h 58 min, pass 2 running |
+| RTMW-l | 5 | *8* (compiled at =max=) | default: mapping timeout after 2 h 43 min; =max=: done after 30 h 10 min, five selected partitions (12, 8, 6, 6, 7), built with 8 |
 - No model fits a single context, not even at L1.
 - *The fidelity of E2 has a resource price that grows with the model*: one extra context for
-  RTMPose; more than double the contexts for RTMW, and no completed compile yet. More contexts mean
-  more context switches per frame, so lower throughput is expected; VM 103 will measure it.
+  RTMPose (3 -> 4); for RTMW 5 -> 8 contexts and 30 h of compiling at =max= (the default compile failed).
+  More contexts mean more context switches per frame, so lower throughput is expected; VM 103 will
+  measure it. RTMW's comparison mixes the 16-bit layers with the =max= compiler level.
 
 ** 3.3 How DFC runs (from the milestone)
 - =hailo compiler= is a Python front end that starts a native allocator (=hailo_tools/build/compiler=);
@@ -109,7 +114,10 @@ for the levels that need them (L2-L4).
 - The partition search reports progress only in =hailo_sdk.core.log=; =compile.log= is silent.
 - After a mapping timeout, DFC restarts by itself with lower resource limits (100 % -> 90 %).
 - A timeout means "no placement found within budget", not "does not fit": RTMW E2 had a valid
-  12-context partition and still failed on time.
+  12-context partition and still failed on time; three passes later it compiled at 8.
+- Lower resource limits gave *fewer* contexts (pass 2: 8 vs 12) and found them in half the time.
+- Mapping can split a context: the last selected partition was 7, the HEF has 8. (The compile-log
+  parser now counts the built HEF's contexts.)
 
 * 4. What this means for the thesis
 - A recipe found on one model (RTMPose) and confirmed on another (RTMW): 16-bit depthwise layers with
@@ -126,9 +134,11 @@ for the levels that need them (L2-L4).
 - Compile timings carry noise from host CPU steal (~8 % observed) and from a concurrent job.
 
 * 6. Open
-- [ ] The max milestone's final outcome (pass 2), total time, contexts.
-- [ ] Throughput on VM 103: RTMPose L1 vs E2 (3 vs 4 contexts), RTMW L1.
-- [ ] RTMPose E2 at L2 (QFT) on the HPC: does fine-tuning close the remaining 5 px, especially the feet?
+- [X] The max milestone's final outcome: compiled, 8 contexts, 30 h 10 min (2026-12-03).
+- [X] RTMPose E2 at L2 (QFT): no keypoint gain (2026-12-03).
+- [ ] Throughput on VM 103: RTMPose L1 vs E2 (3 vs 4 contexts), RTMW L1 vs E2 cmax (5 vs 8).
+- [ ] (optional) RTMW L1 at =max=, to separate compiler level from precision.
+- [ ] Temporal jitter and 3D error need contiguous eval sequences (none recorded yet).
 - [ ] RTMW: a subset of 16-bit depthwise layers that keeps most of the fidelity and compiles.
 - [ ] Why 16-bit regular convolutions hurt.
 - [ ] Optional: RTMW E2 with "first valid partition" (=performance_param(optimization_level=0)=) and a
@@ -136,3 +146,4 @@ for the levels that need them (L2-L4).
 
 * Change Log
 - 2026-12-03: first version.
+- 2026-12-03: RTMW E2 compiled (8 contexts, 30 h); RTMPose L2 finding; open items updated.
