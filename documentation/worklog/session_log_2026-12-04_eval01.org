@@ -24,6 +24,7 @@ Host: VM 102 (=capstone-ws=), env =capture=. Times are UTC (folder names).
 | Check | Result |
 |-------+--------|
 | Session file (=sessions/eval_01.yaml=) | built from =calib_01.yaml=; capture settings identical (cw/cw, 5,000 us, ISO 150, focus 116, 5,600 K, 20 Mbps); song typo fixed (Prince Royce) |
+| Lux | 1,300 at the mark, meter facing the front camera (calib_01: 1,600, meter angled to the light); different meter direction, so not evidence of a lighting change |
 | Loader | 12 takes, 60 s, 135 BPM, role =evaluation=, blocks A-D, repeats 1-2 |
 | =tests/test_take_status.py= | 11 passed |
 | Probe | front .103, side .102 online, ARP MACs match; S1 parked |
@@ -116,7 +117,10 @@ Reasons per folder in =/data/corpus/evaluation/eval_01_excluded.txt=. All exclud
 - *Nested tmux*: =Ctrl-b Ctrl-b [= scrolls the inner session; long output goes to a file and =less=.
 
 * 9. Open items
-- [ ] Commit =sessions/eval_01.yaml= on VM 102; copy into the project.
+- [ ] Commit =sessions/eval_01.yaml= on VM 102 (copied into the project as =claude/eval_01_session.yaml=).
+- [ ] =eval_01.yaml= header comment still describes the planned routine (still ~5 s, M4/M5 as half + move);
+      the labels are right. Update the comment before copying it for the next session.
+- [X] Eval recording runbook: =claude/eval_recording_runbook.org=.
 - [ ] Protocol: note that eval_01's sequences differ from section 3.2 (pointer to this log), or a revised
       plan for later sessions.
 - [ ] =clip-build= on the 12 kept takes (edge plan section 8): FP32 detector crops, shared by all variants.
