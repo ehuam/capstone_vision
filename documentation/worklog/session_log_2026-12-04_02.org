@@ -62,8 +62,17 @@ One ledger per model so several =run= processes work side by side.
 | =compile_rtm_e2.json= | =--record 29f44f21f3a6a58b --tag "E2 dw16 L2"= | 1 (others in it already done) |
 Synthetic records and other models skipped as intended (48 / 42 / 48 / 56). Default compiler settings.
 ** 5.2 Running
-tmux sessions =c_n=, =c_s=, =c_m=, =c_rtm=; logs =/tmp/c_{n,s,m,rtm}.log=. Expected: YOLO 2 contexts each;
-RTMPose E2 L2 4 contexts (QFT changes values, not the graph). Estimate: 1.5-2 h in total.
+tmux sessions =c_n=, =c_m=, =c_rtm=; logs =/tmp/c_{n,m,rtm,s}.log=. Expected: YOLO 2 contexts each;
+RTMPose E2 L2 4 contexts (QFT changes values, not the graph).
+| Time | Event |
+|------+-------|
+| 07:05-07:07 | =c_n=, =c_m=, =c_rtm= started; *=c_s= was never created* (yolov8s not running) |
+| 07:26 | RTMPose E2 L2 compiled (contract =8c3f9736210eaf72=, 18 min 38 s); =compile_rtm_e2.json=: 5 done, 1 failed (the old RTMW E2 default compile =06075161fd3b0725=, 12-02, expected) |
+| ~08:1x | yolov8n 5 done (about 10-12 min per compile); yolov8m 0 done (first compile still running) |
+| ~08:2x | yolov8s started in the idle =c_rtm= session (log =/tmp/c_s.log=); 1 running, 14 pending |
+| ~08:2x | HPC 141065_0 (yolov8n L3 r0) at 36 min; 11 tasks queued |
+Revised estimate: the compiles finish by morning (yolov8s 15 x 10-12 min alone is 2.5-3 h), not in 1.5-2 h.
+Lesson: after starting several tmux runs, check every ledger shows =running: 1= (=tmux ls= plus =status=).
 
 * 6. Commands used (for next time)
 #+begin_src sh
