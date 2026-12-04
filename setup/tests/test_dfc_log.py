@@ -62,3 +62,7 @@ def main():
     failed = "\n".join([limits(100), "[info] Applying selected partition to 7 contexts...",
                         "[info] Mapping Failed (Timeout, allocation time: 2h 43m 27s)"])
     f = parse_compile_log(failed)
+    
+    
+if __name__ == "__main__":
+    main()
