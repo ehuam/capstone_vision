@@ -77,6 +77,21 @@ compiles, =done: 5= as 2 + 3).
 *Finding*: all 14 yolov8n compiles (9 real: L0-L2 x r0 / 0.3 / 0.6; 5 synthetic from 11-28) have *2 contexts*.
 Neither the level nor the 4-bit ratio (0.6 included) changes yolov8n's context count; differences between
 yolov8n variants on the chip come from values, not from the number of contexts.
+| end | *all 34 done, 0 failed*: yolov8n 9, yolov8s 15, yolov8m 9, RTMPose E2 L2 1 |
+| HPC | 141065_0 (yolov8n L3 r0) =COMPLETED= in 38:55; Slurm then started 141067_0 (yolov8n L4 r0) before the other L3 tasks (both arrays eligible, same priority); order does not change the total |
+*Finding: context count is set by the model, not by the quantization configuration.*
+| Model | Compiles (real calib_01 records) | Contexts |
+|-------+----------------------------------+----------|
+| yolov8n | 9 (L0-L2 x r0 / 0.3 / 0.6) + 5 synthetic | 2 in every one |
+| yolov8s | 15 (L0-L4 x r0 / 0.3 / 0.6) | 2 in every one |
+| yolov8m | 9 (L0-L2 x r0 / 0.3 / 0.6) | 3 in every one |
+| RTMPose-m E2 L2 | 1 (record =2b9e3998d61d4820=, tag =E2 dw16 L2=) | 4, as E2 at L1 (=65bdea7f654b45ff=); L0/L1 without 16-bit layers: 3 |
+- Neither the optimization level nor the 4-bit ratio changes the placement of any YOLO model. Ratio 0.6
+  does not take yolov8m from 3 contexts to 2.
+- So the throughput differences between a model's variants on the chip will come from values and per-context
+  load, not from the number of contexts; between models, the context count differs (n, s: 2; m: 3).
+- External note: a Hailo community thread reports a custom YOLOv8m-pose at 3 contexts by default (DFC 3.30)
+  and lower FPS when forced into 2; context count alone does not predict throughput. To measure on VM 103.
 Revised estimate: the compiles finish by morning (yolov8s 15 x 10-12 min alone is 2.5-3 h), not in 1.5-2 h.
 Lesson: after starting several tmux runs, check every ledger shows =running: 1= (=tmux ls= plus =status=).
 
