@@ -38,7 +38,8 @@ takes:
     move: basic
     orientation: F
     moves: &basic [still, sway, basic_half, basic_half, still, basic_half, still, basic_half,
-                   basic_half, basic_half, basic_half, basic_half]
+                   still, basic_half, basic_half, basic_half, basic_half]   # still (4 counts) between isolated and natural runs
+                   
     outfit: &outfit
       top: "white_tshirt_graphic"
       bottom: "maroon_chinos"
@@ -50,8 +51,8 @@ takes:
     move: turns
     orientation: F
     moves: &turns [still, sway, basic_half, basic_half, still, turn_right, still, turn_left,
-                   basic_half, turn_right, turn_left, basic_half]   # natural run follows the travel: left half, right turn, left turn, right half; left/right = lead.
-                   
+                   still, basic_half, turn_right, turn_left, basic_half]   # natural run follows the travel: left half, right turn, left turn, right half; left/right = lead. Still (4 counts) before the natural run
+                       
     outfit: *outfit
   - take: 3
     block: A
@@ -60,8 +61,8 @@ takes:
     move: grapevine
     orientation: F
     moves: &grapevine [still, sway, basic_half, basic_half, still, grapevine_right_drop, still,
-                       grapevine_left_drop, basic_half, grapevine_right_drop, basic_half, basic_half,
-                       grapevine_left_drop]   # natural: L half, grapevine R, L half, R half, grapevine L (a half basic between the drops)                       
+                       grapevine_left_drop, still, basic_half, grapevine_right_drop, basic_half, basic_half,
+                       grapevine_left_drop]   # natural: L half, grapevine R, L half, R half, grapevine L (a half basic between the drops). Still (4 counts) before the natural run    
     outfit: *outfit
   # block B: facing D, repeat 1 (reverse order)
   - {take: 4,  block: B, repeat: 1, role: evaluation, move: grapevine, orientation: D, moves: *grapevine, outfit: *outfit}
