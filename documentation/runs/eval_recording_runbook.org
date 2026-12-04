@@ -1,0 +1,265 @@
+#+TITLE: Runbook: recording an evaluation session (eval_NN)
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-12-04 Fri>
+#+FILETAGS: :capture:evaluation:runbook:
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+The procedure actually used for eval_01 (2026-12-04), written so the next session (eval_02, the S facing
+after fsync, a new subject) can be run from it. The plan is [[file:claude/recording_protocol_calib_eval.org]];
+where the two differ, this runbook is what was done and works.
+Related: [[file:claude/session_log_2026-12-04_eval01.org]] (eval_01: takes, exclusions, why the sequences
+changed), [[file:claude/session_log_2026-12-01.org]] (calib_01, recorder timing), [[file:claude/capture_setup_2026-11-24.org]]
+(locked settings, link incident).
+Host: VM 102 (=capstone-ws=). Recording: =~/scripts=, env =capture= (=workon-capture=). Corpus:
+=/data/corpus/evaluation/=. Set =S=eval_01= (or the new session name) in the shell before section 5.
+Conventions: "(decide)" a choice still open.
+
+* 1. What an eval session must deliver
+| Requirement | Why |
+|-------------+-----|
+| Every take continuous, 60 s, 30 fps, both cameras, 0 gaps | temporal jitter needs contiguous frames |
+| A long end still in every take (~15-20 s, no movement) | the zero-motion jitter reference |
+| Labels (=moves=) in the manifest that match what was danced | per-move results come from them; manifests are never edited |
+| A different day from calibration, same outfit, shoes, lights, camera settings | the sets never share sessions; appearance held fixed |
+| A takes list and an exclusion list that account for every folder | the lists decide what is used, not the folders |
+
+* 2. The take, as danced
+The recorder starts writing about *12-13 s after Enter* (start-up), so the walk and opening still are
+never in the file. The song is the dancer's clock.
+1. Enter on the laptop, play the song (earphones), walk to the mark, face the take's direction.
+2. Stand still until about 0:15 in the song; sway to the beat drop.
+3. M1: full basic.
+4. Isolated run: still (4 counts) + move A; still (4 counts) + move B.
+5. Still, 4 counts (settle within 2, restart on the one).
+6. Natural run (follows the direction of travel):
+   | Move | Natural run |
+   |------+-------------|
+   | basic | four half basics (two full) |
+   | turns | L half, R turn, L turn, R half |
+   | grapevine | L half, R drop, L half, R half, L drop, R half (back to the mark) |
+7. End still until the note prompt: hands relaxed at the sides, feet together, no touching the face.
+Move A / B are right then left (turns, grapevines); every grapevine has the level drop.
+Labels (one per half measure after =sway=; basic 13, turns 13, grapevine 15):
+#+begin_example
+basic:     still, sway, basic_half, basic_half, still, basic_half, still, basic_half, still,
+           basic_half, basic_half, basic_half, basic_half
+turns:     still, sway, basic_half, basic_half, still, turn_right, still, turn_left, still,
+           basic_half, turn_right, turn_left, basic_half
+grapevine: still, sway, basic_half, basic_half, still, grapevine_right_drop, still, grapevine_left_drop,
+           still, basic_half, grapevine_right_drop, basic_half, basic_half, grapevine_left_drop, basic_half
+#+end_example
+If a move is danced differently on the day, change the labels in the session file *before* the next take
+(section 6), never after.
+
+* 3. Session file
+Copy the last eval file and change only the session-specific values:
+#+begin_src sh
+cd ~/scripts && cp sessions/eval_01.yaml sessions/$S.yaml
+#+end_src
+| Field | Change? |
+|-------+---------|
+| =session=, header comment | yes |
+| =kind: evaluation=, =role: evaluation= | no |
+| =lux= | re-read on the day (section 4.4) and record how it was taken |
+| =cameras=, =exposure_us=, =iso=, =focus=, =wb=, =kbps= | *no*: must equal calibration |
+| =rig= (lights, mark, song, start) | only if the rig changed; then re-run the flicker probe and fill =probe= |
+| =outfit= anchor | no (same clothes and shoes) |
+| =takes= (blocks, facings, repeats) | per the protocol; the =&basic= / =&turns= / =&grapevine= anchors are defined in the first take of each move and reused |
+Facings are F (front camera) and D (diagonal). S is not used until fsync is in place.
+
+* 4. Before recording
+** 4.1 Loader check
+#+begin_src sh
+cd ~/scripts && workon-capture
+python -c "
+from pathlib import Path
+from capstone_tools import session as s
+cfg, _ = s.load(Path('sessions/$S.yaml'))
+for t in cfg.takes:
+    ts, e = s.resolve({}, cfg, t.take)
+    print(ts.take, ts.move, ts.orientation, ts.seconds, ts.bpm, e.role, e.block, e.repeat, len(e.moves))
+"
+#+end_src
+Pass: every take 60 / 135 / =evaluation=; facings and blocks as planned; label counts 13 / 13 / 15.
+** 4.2 Rig
+#+begin_src sh
+python tests/test_take_status.py                                  # 11 passed
+python cli.py probe                                               # front .103, side .102 ONLINE, MACs match
+python cli.py stream --cam front,side --seconds 10 --encoded      # 30 fps, 0 dropped, ~128 Mbps each
+#+end_src
+- Re-run the stream test after any camera reconnect (a camera can come back at 100 Mbit/s).
+- The recorder also runs its own 3 s link check before every take (=summary.<cam>.link_check=).
+- Ignore the bootloader 0.0.29 warning and the encoder "coherency check" warning; flash nothing.
+- No heavy jobs on VM 102 while recording if the stream test drops frames with them running.
+** 4.3 Framing (contact sheets)
+Once per rig position, or when a new move is added: one frame per second of a recorded take, upright,
+10 x 6 tiles. The takes list holds bare folder names; =rgb.csv= sits next to the video, so match the
+video by extension.
+#+begin_src sh
+root=/data/corpus/calibration          # or /data/corpus/evaluation
+for t in T03 T04; do
+  d=$root/$(grep "_${t}_" $root/calib_01_takes.txt)
+  for c in front side; do
+    f=$(ls $d/$c/ | grep -iE '^rgb.*\.(h265|hevc|265|mp4|mkv)$' | head -1)
+    [ -n "$f" ] || { echo "no rgb video in $d/$c:"; ls $d/$c; continue; }
+    ffmpeg -loglevel error -y -i "$d/$c/$f" \
+      -vf "select=not(mod(n\,30)),transpose=1,scale=144:-1,tile=10x6" \
+      -frames:v 1 /tmp/sheet_${t}_${c}.png
+  done
+done
+# Mac:  scp capstone-ws:/tmp/sheet_*.png ~/Downloads/ && open ~/Downloads/sheet_*.png
+#+end_src
+Look for feet and head touching an edge (grapevine drops most of all). =transpose=1= matches rotation =cw=.
+For a closer look at one take's dance: =select=not(mod(n\,15))=, =scale=120:-1=, =tile=12x10=.
+** 4.4 Light
+- Lights as in =rig.lights=; room lights off. Any light move: flicker probe, fill =rig.probe=.
+- Lux (Sekonic L-308X-U): HD Cine mode, lux selected, Lumidisc fitted. The ambient shutter-priority
+  display (=F 4.0 3=) is an aperture suggestion, not lux. Record which way the meter faced:
+  calib_01 read 1,600 lux angled to the light; eval_01 read 1,300 lux facing the front camera.
+** 4.5 Scratch take
+#+begin_src sh
+python record.py --config sessions/$S.yaml --take 1 --seconds 10 --root /data/scratch
+d=$(ls -dt /data/scratch/evaluation/${S}_T01_* | head -1)
+jq '{status, reasons, summary: (.summary | map_values({rgb_span_s, depth_span_s, rgb_fps, depth_fps, rgb_gaps, depth_gaps}))}' $d/manifest.json
+#+end_src
+Pass: =status ok=, spans about 9.4-10 s on both streams and cameras, 0 gaps.
+
+* 5. Each take
+** 5.1 Record
+#+begin_src sh
+python record.py --config sessions/$S.yaml --take N
+#+end_src
+- Check the facing before Enter (eval_01: F F F, D D D, F F F, D D D).
+- Never Ctrl-C a take that has started writing (=take_status= marks it failed). Ctrl-C at the recorder's
+  start-up, before frames are written, loses nothing.
+** 5.2 Note (at the prompt; stored as =post_note= in the manifest)
+Write the moves by part, as danced, and the end-still pose:
+#+begin_example
+forward; still, full basic; iso: still R turn, still L turn; still; nat: L half, R turn, L turn, R half; end still; hands at sides, feet together
+#+end_example
+For grapevines write "drop" for each one. Long notes get cut off at the prompt; keep them short.
+** 5.3 Read the result
+The recorder prints per camera: RGB frames, gaps, frames skipped to the first keyframe, depth frames,
+status and start offset. Normal: =status: ok=, gaps 0, RGB + skipped = 1,800 (1,784 + 16 or 1,794 + 6),
+depth 1,800 (1,801 within tolerance), start offset about 310-340 ms. Exit 0 ok, 2 degraded, 1 failed.
+** 5.4 Check the labels the take was recorded with
+#+begin_src sh
+jq -c '.. | .moves? // empty' $(ls -dt /data/corpus/evaluation/${S}_TNN_* | head -1)/manifest.json | head -1
+#+end_src
+(=TNN= = =T01= ... =T12=.) The list must be the sequence of section 2 for that move. If the session file was
+edited since the last take, it is the only proof the edit was saved.
+** 5.5 Keep or re-record
+| Situation | Action |
+|-----------+--------|
+| status 1 or 2, or gaps | re-record |
+| wrong facing | re-record |
+| a move missing, extra, or in another order than the labels | re-record |
+| a grapevine without the drop | re-record |
+| labels in the manifest differ from what was danced (YAML not saved, or the dance changed) | fix the YAML, check (5.6), re-record |
+| stepped off or moved during the end still | re-record |
+| sloppy form, a still a count long, the end-still stance slightly different | keep; say so in the note |
+Re-recording never overwrites: each run writes a new folder (=<session>_T<NN>_<move>_<UTC start>=). List
+the rejected folder at once:
+#+begin_src sh
+echo "<folder>  # <reason>" >> /data/corpus/evaluation/${S}_excluded.txt
+#+end_src
+** 5.6 After any change to the session file
+Before the next Enter, resolve the changed takes and read the labels:
+#+begin_src sh
+python -c "
+from pathlib import Path
+from capstone_tools import session as s
+cfg, _ = s.load(Path('sessions/$S.yaml'))
+for n in (2, 5, 7, 12):                       # the takes that use the changed anchor
+    ts, e = s.resolve({}, cfg, n); print(n, ts.move, ts.orientation, len(e.moves), e.moves[5:])
+"
+grep -n -A2 -E "&(basic|turns|grapevine)" sessions/$S.yaml
+#+end_src
+In eval_01 two takes were lost to edits made in an editor but not saved; this check catches that.
+
+* 6. After the session
+** 6.1 Takes list
+Bare folder names, one per take, in take order (=calib-select= / =clip-build= read it):
+#+begin_src sh
+cd /data/corpus/evaluation
+ls -d ${S}_T*/ | sed 's#/$##'          # pick the kept folder per take, then:
+cat > ${S}_takes.txt <<'EOF'
+<kept folder take 1>
+...
+EOF
+#+end_src
+** 6.2 Notes report
+All folders' status, label count and note in one file:
+#+begin_src sh
+cd /data/corpus/evaluation
+for f in $(ls -d ${S}_T*/ | sed 's#/$##'); do
+  jq -r --arg f "$f" '"== \($f)",
+    "status: \(.status)  interrupted: \(.interrupted)  reasons: \((.reasons // []) | join(","))",
+    "labels: \(([.. | .moves? // empty][0] // []) | length)",
+    "note: \(.post_note // "-")", ""' $f/manifest.json
+done > /tmp/${S}_report.txt
+less /tmp/${S}_report.txt
+#+end_src
+Use it to give every rejected folder a reason (attempts that were not reviewed during the session show up
+here).
+** 6.3 Accounting: every folder kept or excluded, once
+#+begin_src sh
+cd /data/corpus/evaluation
+ls -d ${S}_T*/ | sed 's#/$##' | sort > /tmp/all.txt
+sort -u ${S}_takes.txt <(cut -d' ' -f1 ${S}_excluded.txt) > /tmp/listed.txt
+echo "folders $(wc -l < /tmp/all.txt)  kept $(wc -l < ${S}_takes.txt)  excluded $(wc -l < ${S}_excluded.txt)"
+echo "--- unaccounted:";      comm -23 /tmp/all.txt /tmp/listed.txt
+echo "--- missing on disk:";  comm -13 /tmp/all.txt /tmp/listed.txt
+echo "--- in both:";          comm -12 <(sort ${S}_takes.txt) <(cut -d' ' -f1 ${S}_excluded.txt | sort)
+echo "--- duplicate exclusions:"; cut -d' ' -f1 ${S}_excluded.txt | sort | uniq -d
+#+end_src
+Pass: folders = kept + excluded, all four sections empty. Duplicates: =awk '!seen[$1]++'= into a new file.
+** 6.4 Frames: decoded = =rgb.csv= rows = manifest, per stream
+#+begin_src sh
+cd /data/corpus/evaluation
+while read t; do
+  for c in front side; do
+    v=$(ls $t/$c/ | grep -iE '^rgb.*\.(h265|hevc|265|mp4|mkv)$' | head -1)
+    dec=$(ffprobe -v error -count_frames -select_streams v:0 \
+          -show_entries stream=nb_read_frames -of csv=p=0 "$t/$c/$v")
+    rows=$(( $(wc -l < $t/$c/rgb.csv) - 1 ))
+    man=$(jq -r ".summary.$c.rgb_frames" $t/manifest.json)
+    lc=$(jq -r ".summary.$c.link_check.passed" $t/manifest.json)
+    printf "%-42s %-5s decoded %5s  csv %5s  manifest %5s  link %s  %s\n" "$t" "$c" "$dec" "$rows" "$man" "$lc" \
+      "$([ "$dec" = "$rows" ] && [ "$rows" = "$man" ] && echo ok || echo MISMATCH)"
+  done
+done < ${S}_takes.txt > /tmp/${S}_frames.txt
+grep -c " ok$" /tmp/${S}_frames.txt; grep MISMATCH /tmp/${S}_frames.txt
+#+end_src
+Pass: 2 x takes lines =ok=, =link true= everywhere. =rgb.csv= has one header row (hence =- 1=). Takes a minute
+or two (H.265 decode).
+Manifest fields worth knowing: =post_note= (the note), =summary.<cam>.rgb_frames=, =rgb_gaps=,
+=rgb_skipped_to_I=, =rgb_span_s=, =link_check=, =start_offset_ms=, =moves= (nested; found with =.. | .moves?=).
+** 6.5 Commit and record
+#+begin_src sh
+cd ~/scripts && git add sessions/$S.yaml && git commit -m "$S session file"
+#+end_src
+- Only when nothing runs on VM 102 (no pulls or edits under running jobs).
+- Session log: kept takes, exclusions with reasons, any sequence change and why, decisions, verification.
+- Copy the session file into the project.
+
+* 7. Troubleshooting
+| Symptom | Cause | Fix |
+|---------+-------+-----|
+| =<folder>/front/rgb.h265: No such file= | the takes list holds bare names | prefix =/data/corpus/<kind>/= |
+| ffmpeg "Invalid data" on =rgb.csv= | =rgb.*= glob matched the CSV | match the video by extension (6.4) |
+| manifest labels differ from the YAML just edited | the editor did not save, or another copy was edited | =grep -n -A2 "&<anchor>"=, save, 5.6 |
+| =note: -= in reports | the note is =post_note=, not =note= | =jq 'keys' manifest.json= |
+| cannot scroll in tmux on the VM inside tmux on the Mac | the outer tmux takes the prefix | =Ctrl-b Ctrl-b [= (copy mode in the inner session); or write to a file and =less= |
+| a camera at 100 Mbit/s, gaps | link renegotiated after a reconnect | stream test (4.2); reconnect |
+
+* 8. Open
+- [ ] (decide) Collect 4.1, 5.4, 5.6, 6.2, 6.3 and 6.4 into one script (=capstone_tools= or
+      =scripts/tools/session_check.sh=: subcommands =labels=, =report=, =account=, =frames=, =sheet=) so they
+      are run from a file, not pasted.
+- [ ] Protocol section 3.2: carry the danced sequences into the plan for later sessions.
+- [ ] S facing session after fsync: the same runbook, facing S, both cameras as equal sources.
+
+* Change Log
+- 2026-12-04: first version, from eval_01.
