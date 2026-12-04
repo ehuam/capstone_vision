@@ -11,7 +11,7 @@ session: eval_01             # calib_NN / eval_NN / pilot label (letters, digits
 kind: evaluation             # pilot | calibration | evaluation
 subject: P01                 # subject code(s) only, e.g. P01 or P01,P02; names live outside git
 lighting: halo100_5600       # lighting preset label
-lux: 1600                    # Sekonic reading at the mark; re-read on the day and update if different
+lux: 1300                    # Sekonic reading at the mark; reading was done facing front cam; before it was angled to light.
 seconds: 60
 bpm: 135                     # specific to song listed below, "Dancing in the Moonlight - Prince Royce (2025)"
 cameras:                     # camera key -> rotation that makes the raw frame upright
