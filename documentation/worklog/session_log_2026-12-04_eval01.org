@@ -1,0 +1,130 @@
+#+TITLE: Session log 2026-12-04: eval_01 recording
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-12-04 Fri>
+#+FILETAGS: :capture:evaluation:session:
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+Related: [[file:claude/recording_protocol_calib_eval.org]] (the plan; sequences changed here, section 4),
+[[file:claude/session_log_2026-12-01.org]] (calib_01 recording), [[file:claude/edge_benchmark_vm103_plan.org]]
+(section 8, evaluation clips), [[file:claude/session_log_2026-12-03_02.org]] (why eval needs contiguous takes).
+Host: VM 102 (=capstone-ws=), env =capture=. Times are UTC (folder names).
+
+* 1. Summary
+- eval_01 recorded: 12 takes (facings F, D; blocks A-D; repeats 1-2), every take =ok=, 0 RGB and depth
+  gaps, the per-take link check passed, decoded frames = =rgb.csv= rows = manifest on all 24 streams.
+- 26 folders on disk: 12 kept (=eval_01_takes.txt=), 14 excluded with reasons (=eval_01_excluded.txt=);
+  none unaccounted for.
+- The move sequences changed during the session to match how the moves are actually danced (section 4).
+  Kept takes all carry the final sequences in their manifests; no label corrections are needed.
+- Decisions: no S facing in eval_01 (until fsync); recordings are continuous, so no extra takes were needed
+  for jitter.
+
+* 2. Before recording
+| Check | Result |
+|-------+--------|
+| Session file (=sessions/eval_01.yaml=) | built from =calib_01.yaml=; capture settings identical (cw/cw, 5,000 us, ISO 150, focus 116, 5,600 K, 20 Mbps); song typo fixed (Prince Royce) |
+| Loader | 12 takes, 60 s, 135 BPM, role =evaluation=, blocks A-D, repeats 1-2 |
+| =tests/test_take_status.py= | 11 passed |
+| Probe | front .103, side .102 online, ARP MACs match; S1 parked |
+| Stream test | 30.0 fps, 0 dropped; 128 / 126 Mbps (255 aggregate) |
+| Grapevine framing (calib_01 takes 3, 4; contact sheets, 1 frame/s) | feet and head inside both frames; side camera: one hand near the left edge in T03, body clear. Closes the calib_01 open item |
+Review of calib_01 notes before recording: recording starts ~12-13 s after Enter (song clock: still until
+~0:15, sway, M1-M5, still until the prompt); the end still is the jitter reference; eval follows the script
+exactly (wrong facing, swapped order or extra move = re-record).
+
+* 3. Takes kept
+| Take | Facing | Block / repeat | Move | Folder | Front / side RGB |
+|------+--------+----------------+------+--------+------------------|
+| 1 | F | A / 1 | basic | =eval_01_T01_basic_20261204T052130Z= | 1,794 / 1,784 |
+| 2 | F | A / 1 | turns | =eval_01_T02_turns_20261204T052437Z= | 1,794 / 1,784 |
+| 3 | F | A / 1 | grapevine | =eval_01_T03_grapevine_20261204T054046Z= | 1,794 / 1,784 |
+| 4 | D | B / 1 | grapevine | =eval_01_T04_grapevine_20261204T054400Z= | 1,784 / 1,794 |
+| 5 | D | B / 1 | turns | =eval_01_T05_turns_20261204T054700Z= | 1,784 / 1,794 |
+| 6 | D | B / 1 | basic | =eval_01_T06_basic_20261204T054945Z= | 1,784 / 1,794 |
+| 7 | F | C / 2 | turns | =eval_01_T07_turns_20261204T055406Z= | 1,794 / 1,784 |
+| 8 | F | C / 2 | grapevine | =eval_01_T08_grapevine_20261204T055654Z= | 1,784 / 1,794 |
+| 9 | F | C / 2 | basic | =eval_01_T09_basic_20261204T060004Z= | 1,794 / 1,784 |
+| 10 | D | D / 2 | basic | =eval_01_T10_basic_20261204T060719Z= | 1,784 / 1,794 |
+| 11 | D | D / 2 | grapevine | =eval_01_T11_grapevine_20261204T061006Z= | 1,794 / 1,784 |
+| 12 | D | D / 2 | turns | =eval_01_T12_turns_20261204T061310Z= | 1,794 / 1,784 |
+- RGB + frames skipped to the first keyframe (6 or 16) = 1,800 on every stream; depth 1,800. Start offsets
+  313-337 ms, as in calib_01.
+- End still: hands relaxed at the sides, feet together (T03 at 053013 used a slightly wider stance; excluded
+  for another reason). Notes in =post_note=.
+- T04's note is truncated at the prompt ("r ba..."); the dance matches T03. T07's note ends "l basic" where
+  the routine has the right half; the label is =basic_half= either way. T10's "two full basics x 2" was
+  confirmed as two full basics.
+
+* 4. Sequences: plan vs danced
+The protocol's sequences (section 3.2) assumed move A then move B in both runs, with the natural run
+starting right after move B. Dancing them showed three differences. The labels were changed in
+=eval_01.yaml= to what is danced; every kept take was recorded with the final file.
+| Change | Why |
+|--------+-----|
+| Turns and grapevines: *right first* | after a left half basic, the right move is the one available (moves travel); left/right symmetric, so nothing is lost |
+| Turns natural run: L half, R turn, *L turn, R half* | after a right turn the weight is set to go left; a half basic before the left turn broke the flow |
+| Grapevine natural run: L half, R drop, L half, R half, L drop, *R half* | back-to-back drops were too tight (T03 044919); a half basic between them, and a right half to return to the mark |
+| A 4-count *still* between the isolated and natural runs | danced consistently (settle within 2 counts, restart on the one); added as a label rather than suppressed |
+Final sequences (13 / 13 / 15 labels):
+#+begin_example
+basic:     still, sway, basic_half, basic_half, still, basic_half, still, basic_half, still,
+           basic_half, basic_half, basic_half, basic_half
+turns:     still, sway, basic_half, basic_half, still, turn_right, still, turn_left, still,
+           basic_half, turn_right, turn_left, basic_half
+grapevine: still, sway, basic_half, basic_half, still, grapevine_right_drop, still, grapevine_left_drop,
+           still, basic_half, grapevine_right_drop, basic_half, basic_half, grapevine_left_drop, basic_half
+#+end_example
+Consequences:
+- *calib_01's labels* are the old plan (12 labels, left first). Its takes were very likely danced like
+  these (right first, with the still). Harmless today: calib-select picks frames by motion, not labels. Do
+  not use calib_01 labels for per-move analysis without checking the notes.
+- The protocol stays the plan; this log is the record of what was done. Segmentation (protocol section 10)
+  uses the manifest's =moves=, which are now correct for all eval takes.
+
+* 5. Excluded takes (14)
+| Take | Folders | Reasons |
+|------+---------+---------|
+| 1 | 035902, 040330 | incomplete natural run; still before the natural run not labeled |
+| 2 | 040631, 041817, 042556, 042732, 043529, 044600 | old left-first labels; extra basic; aborted; M5 labels not saved; sloppy, missing half; still not labeled |
+| 3 | 044919, 045240, 045624, 052722, 053013, 053655 | too tight; no drop (x2); still not labeled; final half not labeled; yaml not saved |
+Reasons per folder in =/data/corpus/evaluation/eval_01_excluded.txt=. All excluded takes are technically
+=ok=; they were excluded for choreography or labels only.
+
+* 6. Decisions
+| Decision | Why |
+|----------+-----|
+| No S facing in eval_01; S takes in a later session once fsync is in place | the front camera is primary; S mirrors F across cameras; equal use of both cameras needs hardware-aligned frames (316-339 ms offset now) |
+| No extra takes for jitter | recordings are continuous (60 s, 30 fps); only the set builder cut frames. The end still (~15-20 s) is the zero-motion reference; 4 instances per move and facing |
+| Labels follow the dance, set before recording | manifests are never edited; re-record rather than keep a sidecar correction file |
+
+* 7. Verification
+| Check | Result |
+|-------+--------|
+| Status, gaps | 12 of 12 =ok=, 0 gaps |
+| Label counts | basic 13, turns 13, grapevine 15 in every kept manifest |
+| Decoded frames vs =rgb.csv= vs manifest =rgb_frames= | 24 of 24 streams equal |
+| Per-take link check (=summary.<cam>.link_check=, 3 s) | passed on every stream |
+| Folders accounted for | 26 = 12 kept + 14 excluded |
+
+* 8. Lessons
+- *Check the resolved labels before every take after a YAML change* (=s.resolve(...)=); two takes were
+  lost to edits that were not saved.
+- *Write moves in the note by measure*; the notes were what resolved three unseen folders.
+- *The recorder already runs a real-load link check per take* (=link_check=, 3 s); the 11-24 concern
+  (a camera back at 100 Mbit/s) is covered.
+- *Nested tmux*: =Ctrl-b Ctrl-b [= scrolls the inner session; long output goes to a file and =less=.
+
+* 9. Open items
+- [ ] Commit =sessions/eval_01.yaml= on VM 102; copy into the project.
+- [ ] Protocol: note that eval_01's sequences differ from section 3.2 (pointer to this log), or a revised
+      plan for later sessions.
+- [ ] =clip-build= on the 12 kept takes (edge plan section 8): FP32 detector crops, shared by all variants.
+- [ ] Segmentation (protocol section 10) using the new label counts.
+- [ ] Compiles: YOLO sweep records and RTMPose E2 L2 (VM 102 free now); HPC: n/m L3/L4.
+- [ ] (later) S facing session after fsync.
+
+* Activity Log
+| Date       | Entry |
+|------------+-------|
+| 2026-12-04 | eval_01 recorded: 12 takes kept, 14 excluded; sequences set to the danced order; all streams verified |
