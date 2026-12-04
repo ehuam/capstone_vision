@@ -26,6 +26,7 @@ _BW_DDR = re.compile(r"Bandwidth of DDR buffers: ([\d.]+) Mbps")
 _BW_IC = re.compile(r"Bandwidth of inter context tensors: ([\d.]+) Mbps")
 _ALLOC = re.compile(r"Successful Mapping \(allocation time: (.+?)\)")
 _COMPILED = re.compile(r"Successful Compilation \(compilation time: (.+?)\)")
+_KERNELS = re.compile(r"Compiling kernels of \S+?_context_(\d+)")   # only for the HEF actually built
 _DUR = re.compile(r"(\d+(?:\.\d+)?)(ms|h|m|s)\b")
 _UNIT_S = {"h": 3600.0, "m": 60.0, "s": 1.0, "ms": 0.001}
 
@@ -57,8 +58,13 @@ def parse_compile_log(text: str) -> dict:
     """
     Facts from `hailo compiler` output. Bandwidth is per frame, as DFC prints it.
     utilization: one entry per context, its Total row plus every cluster row (Hailo-8: up to 8 clusters).
+    A compile can take several passes (DFC retries with lower resource limits after a mapping
+    failure): each "Applying selected partition" starts a new mapping, so per-pass state is reset
+    there, and the final context count comes from the contexts whose kernels were compiled (printed
+    only for the HEF that was built). Mapping may split a context, so it can exceed the last
+    selected partition (RTMW E2 cmax, 2026-12-03: selected 7, built 8).
     """
-    single, util_lines, limits = [], [], {}
+    single, util_lines, limits, partitions, kernels = [], [], {}, [], set()
     selected = map_last = iters = part_time = alloc = comp = None
     bandwidth: dict = {}
     util: dict[int, dict] = {}
@@ -70,6 +76,8 @@ def parse_compile_log(text: str) -> dict:
             single.append(s)
         if m := _CTX_SELECTED.search(s):
             selected = int(m.group(1))
+            partitions.append(selected)
+            util, cur, map_last = {}, None, None                   # a new pass maps a new partition
         if m := _CTX_MAP.search(s):
             map_last = max(map_last or 0, int(m.group(1)))
         if m := _PART_DONE.search(s):
@@ -97,11 +105,17 @@ def parse_compile_log(text: str) -> dict:
         if m := _COMPILED.search(s):
             comp = m.group(1)
 
-    contexts = selected if selected is not None else (map_last + 1 if map_last is not None else None)
+    if kernels:
+        contexts = max(kernels) + 1                                # the HEF that was built
+    else:
+        contexts = selected if selected is not None else (map_last + 1 if map_last is not None else None)
+    
     tables = [util[k] for k in sorted(util)]
     return {
         "contexts": contexts,
-        "contexts_consistent": contexts is not None and contexts == len(tables),   # partition line vs tables
+        "contexts_consistent": contexts is not None and contexts == len(tables),   # final count vs final tables
+        "contexts_source": "kernels" if kernels else ("partition" if selected is not None else "mapping"),
+        "partitions_selected": partitions,                          # every pass's selected partition, in order        
         "single_context_failed": bool(single),
         "single_context_lines": single[:20],
         "partition_iterations": iters,
