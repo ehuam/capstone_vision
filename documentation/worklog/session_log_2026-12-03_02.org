@@ -1,0 +1,151 @@
+#+TITLE: Session log 2026-12-03 (part 9): the max milestone ends, HPC GPU batches, RTMPose L2, eval sequences
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-12-03 Thu>
+#+FILETAGS: :pipekit:dfc:compile:hpc:rtmpose:rtmw:yolo:eval:session:
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+Snapshot log: starts where [[file:claude/session_log_2026-12-03.org]] ends (max milestone in pass 2; YOLO
+CPU sweep 13/15). Earlier logs are not edited. Times: VM 102 clock; HPC times from =sacct=.
+Results write-up: [[file:claude/gpu_sweep_compile_results_2026-12-03.org]].
+Related: [[file:claude/edge_benchmark_vm103_plan.org]], [[file:claude/pipekit_execution_monitoring_runbook.org]],
+[[file:claude/rtm_quantization_decisions_findings.org]], [[file:claude/hpc_cluster.org]].
+
+* 1. Summary
+- *YOLO CPU sweep done*: =optimize_calib01.json= 24 done, 0 failed (L0/L1 x ratios 0/0.3/0.6, n/s/m).
+- *The max milestone compiled RTMW E2*: =done= at 20:38:56 after 30 h 10 min (108,611 s), after five
+  selected partitions (12, 8, 6, 6, 7 contexts) and three failed mappings; the HEF has *8 contexts*.
+- *Compile-log parser fixed*: the context count now comes from the built HEF's kernels (mapping can
+  split a context); stale tables from failed passes are dropped.
+- *HPC*: the first real-data GPU batch failed at once (calib-check records not in the bundle); fixed,
+  rerun, then L2 for n/s/m (9), RTMPose E2 L2 (1), yolov8s L3/L4 (6): 15 done, 1 still running, 0 failed.
+- *The =emulation= gate* (TF32 off) was found missing from the code and restored before the long batch.
+- *The account is limited to 1 GPU* (=GrpTRES gres/gpu=1, mem=64G=): jobs run one at a time.
+- *L4 starts exactly the same algorithms as L3* (Adaround) but takes 3.6x as long.
+- *RTMPose E2 at L2 (QFT) does not improve keypoints* over E2 at L1, although the backbone output is
+  closer to FP32.
+- *Edgar's realization*: the study's temporal-jitter metric needs contiguous frames; the calibration
+  and probe sets are selected single frames. The eval session (not yet recorded) must supply sequences,
+  probably with more takes.
+- Edge plan written (=edge_benchmark_vm103_plan.org=); two Hailo-8 modules confirmed (one per platform).
+
+* 2. The max milestone (contract =903686e56505168c=, record =91e3ffdf24ba6bba=)
+| Time (VM) | Event |
+|-----------+-------|
+| 12-02 14:28 | planned and started; =performance_param(compiler_optimization_level=max)= applied |
+| 12-03 02:31 | pass 1 (limits 100 %): first valid partition, 12 contexts |
+| 12-03 05:51 | partitioner finished (1,178 iterations, 15 h 18 min) |
+| 12-03 ~06:28 | mapping failed (timeout, allocation 15 h 57 min); context 11 (=dw26= + both outputs) did not map |
+| 12-03 06:32 | pass 2 (limits 90 %) starts |
+| 12-03 12:36:35 | pass 2: first valid partition, *8 contexts* (6 h 04 min after start; 4 improvements by 12:49) |
+| 12-03 16:56:08 | pass 2 mapping failed (timeout, "allocation time: 3h 4m 17s") |
+| 12-03 16:58-18:51 | next pass: partitioner 388 iterations, 1 h 53 min |
+| 12-03 19:02-20:26 | next pass: partitioner 431 iterations, 1 h 24 min |
+| 12-03 20:33 | *Successful Mapping* (allocation 1 h 33 min 30 s) |
+| 12-03 20:38 | Successful Compilation (4 min 40 s); =run=: =done: 1= |
+- Selected partitions in order (=compile.log=): 12, 8, 6, 6, 7. Built: 8 (=Compiling kernels of ..._context_0= to =_7=).
+- HEF 50.6 MB (RTMW L1: 45.5 MB, 5 contexts). Bandwidth per frame (as DFC prints it): inputs 2.53,
+  outputs 0.55, DDR buffers 23.4, inter-context 58.2 Mbps.
+- Utilization (one context's table, columns control / compute / memory): total 46.9 / 20.3 / 78.5 %;
+  clusters 6 and 7 at 93.8 / 97.7 % memory.
+- Resource limits of passes 3-5: not yet extracted (=grep "Resources optimization params" compile.log=).
+- Earlier statement corrected: lower limits did *not* force more contexts (pass 2: 8 vs 12).
+- Decision recorded (Edgar): the run was kept going to completion as a standardized milestone; the
+  24-hour manual stop was dropped.
+
+* 3. Compile-log parser (=pipekit/hailo/dfc_log.py=)
+- Symptom: record =91e3ffdf24ba6bba= says =contexts: 7=, =contexts_consistent: false=; the log builds 8.
+- Cause: the parser used the last "Applying selected partition" (7); mapping split one context. Also,
+  utilization tables of failed passes were never cleared.
+- Fix: =_KERNELS= (=Compiling kernels of <net>_context_<i>=) decides the count when present; per-pass
+  state reset at each selected partition; new facts =contexts_source= and =partitions_selected=.
+- =tests/test_dfc_log.py= (single pass, multi pass with a stale table, failed compile): passes.
+- Check against all 11 real compile logs: every one consistent; earlier counts unchanged (RTMPose 3 / 4,
+  RTMW L1 5, YOLO 2); RTMW E2 =8 True kernels [12, 8, 6, 6, 7]=.
+- The stored record keeps 7 (records are not edited); the log and this note are the correction.
+- On the way: the test file was announced but not sent at first; a partial hand edit then missed the
+  kernel lines. Full file sent; both fixed.
+
+* 4. HPC GPU batches
+** 4.1 Plan and branch
+- Configs (Mac, branch =hpc_run=): =optimize_yolo_sweep_gpu.yaml= (n/s/m x L2/L3/L4 x 0/0.3/0.6: 27) and
+  =optimize_rtm_e2_l2.yaml= (=tag: "E2 dw16 L2"=). VM 102 switched from =calibration_set= to =hpc_run=
+  after checking it only added configs and docs (=git merge-base --is-ancestor=).
+- Plans: =added=27= (=optimize_calib01.json=), =added=1= (=rtm_quant_experiments.json=).
+** 4.2 Pilot attempt 1: failed in seconds
+- Bundles =hpc-20261203T094247Z-7a9233= (9 L2, QoS normal, 1.4 GB: calibration set shipped once) and
+  =...094311Z-6e3025= (RTMPose). Arrays 140707, 140710: every task =COMPLETED= in 2-20 s, pipekit status
+  =failed= at =optimize_resolve=: "calibration set 00bf17f5611b2559 has no calib-check for yolov8n_pose_640".
+- Cause: =register_inputs("optimize")= did not list the calib-check records the gate reads; earlier HPC
+  runs used synthetic sets, which the gate exempts.
+- Fix (=workflows/optimize/plan.py=): non-synthetic sets add =calib_checks/<set>/<onnx16>.json= (same
+  =check_path= as the gate); a missing check fails at bundle time. =tests/test_optimize_inputs.py= passes.
+- Ingested as failed (9 + 1), =reset --status failed= (only these), rebundled: =...100541Z-7a9233=
+  (6 check files) and =...100548Z-6e3025= (2), all attempt 2.
+** 4.3 The emulation gate
+- =optimize_gate= read =tf32= but did not gate it (the deployment doc of 2026-11-28 lists the gate).
+  Restored before the long batch: ="emulation": tf32 is False= (CPU records also report =tf32: false=,
+  so strict is safe). Commit =c215f0d=, shipped in bundle 2 (checked in =$B2/src/=).
+** 4.4 Account limit
+=sacctmgr show assoc where account=human_pose_estimation=: =GrpTRES cpu=32,gres/gpu=1,mem=64G=. The user
+line has none, which is why 2026-11-25 read "no extra limits". Tasks wait with =AssocGrpGRES=; one job runs
+at a time; =--mem=64G= per job alone would allow only one.
+** 4.5 Runs
+| Array | Bundle | Content | Elapsed per task |
+|-------+--------+---------+------------------|
+| 140717 | =hpc-20261203T100541Z-7a9233= | YOLO L2, 9 | n ~7 min, s ~9 min, m ~13.5 min |
+| 140719 | =hpc-20261203T100548Z-6e3025= | RTMPose E2 L2 | 7 min |
+| 140723 | =hpc-20261203T102258Z-c7fba8= | yolov8s L3/L4, 6 | L3 57 / 57 / 71 min; L4 3 h 22 min x 2; L4 r0.6 running at writing |
+Ingest: 9 done, 1 done, 5 done + 1 missing. Ledgers: =optimize_calib01.json= 38 done, 1 running, 12 pending
+(n/m L3/L4), 0 failed; =rtm_quant_experiments.json= 9 done.
+** 4.6 Record checks
+All ingested records: every gate true; =tf_gpus= set; =tf32: false=; native vs FP 1.2-3.6e-6. Bundle 2 records
+list the =emulation= gate. L2 started QFT; L3 and L4 started Adaround (identical lists).
+
+* 5. RTMPose E2 at L2
+| Run | Record | cos | median px | p90 | body | ankles | feet | score (FP32 0.84) |
+|-----+--------+-----+-----------+-----+------+--------+------+-------------------|
+| E2 dw16 (L1) | =0bad58a7369457af= | 0.77 | 5.06 | 13.20 | 4.27 | 5.70 | 8.55 | 0.43 |
+| E2 dw16 L2 | =29f44f21f3a6a58b= | 0.88 | 6.52 | 16.87 | 6.52 | 5.00 | 9.41 | 0.64 |
+Decision: E2 at L1 stays RTMPose's configuration (as good or better on keypoints; CPU, 10 min).
+
+* 6. Eval sequences (Edgar, 2026-12-03)
+- The thesis measures *temporal jitter*: frame-to-frame keypoint motion on a still or steady subject.
+  That needs contiguous frames from a take. The calibration and probe sets are *selected single frames*
+  (motion split, detector crops), so they cannot measure jitter.
+- The eval session (=eval_01=) has not been recorded. It must deliver contiguous sequences, and likely
+  more takes than planned, so jitter has enough frames per move and facing.
+- Consequence for the edge benchmark: its frames are sequences from eval takes, kept in order. For the
+  top-down models, crops come from a detector per frame; box jitter adds to keypoint jitter. To isolate
+  quantization, every model variant should use the same crops (the FP32 detector's boxes, computed once).
+- Already agreed in the edge plan (decisions D1, D2 and section 8, evaluation clips, 2026-12-03): the
+  benchmark runs on contiguous evaluation clips with shared FP32 detector crops; eval_01 is on the
+  critical path for the presentation on 2026-12-10.
+
+* 7. Docs written this part
+- =claude/edge_benchmark_vm103_plan.org= (plan; two modules; module serial; cross-check).
+- =claude/gpu_sweep_compile_results_2026-12-03.org= (results write-up).
+- Updates: =rtm_quantization_decisions_findings.org= (RTMW E2 compiled, 8 contexts; RTMPose L2).
+- The edge plan in the project is newer than this session's copy (decisions D1-D8, clips, schedule) and was
+  not overwritten. To add there: RTMW E2 cmax (=91e3ffdf24ba6bba=, 8 contexts) as a fourth HEF for the hand
+  benchmark and the main chart.
+
+* 8. Open items
+- [ ] Ingest bundle 2's last task (yolov8s L4 r0.6).
+- [ ] (decide) The 12 pending GPU contracts (n/m L3/L4, about 17 GPU-hours at one GPU).
+- [ ] (decide) Compile scope for VM 103: 33 new YOLO records + RTMPose E2 L2 (about 3-4 h CPU) or a subset.
+- [ ] Extract the resource limits of passes 3-5 from the max compile's =compile.log=.
+- [ ] Commit =dfc_log.py= and =tests/test_dfc_log.py= (=hpc_run=).
+- [ ] Eval session: protocol update for sequences and the number of takes; record =eval_01=.
+- [ ] Crops for eval sequences: one FP32 detector pass, shared by all model variants.
+- [ ] =hpc_cluster.org=: account =GrpTRES= (1 GPU, 32 CPU, 64 GB).
+- [ ] =hpc_deployment.org=: L4 confirmed (Adaround, same fingerprint as L3); emulation gate restored.
+- [ ] Optional: parse Adaround settings from the log so L3 and L4 are distinguishable in records.
+- [ ] (carried) VM 103 checks and hand benchmark; board assembly; YOLO decode in =kpt_probe=.
+
+* Activity Log
+| Date       | Entry |
+|------------+-------|
+| 2026-12-03 | max milestone: RTMW E2 compiled at 8 contexts after 30 h; parser fixed for multi-pass logs |
+| 2026-12-03 | HPC: pilot failed (calib-checks not bundled), fixed; emulation gate restored; 1-GPU account limit; 15 GPU records done |
+| 2026-12-03 | RTMPose E2 L2: no keypoint gain over L1; eval must supply contiguous sequences |
