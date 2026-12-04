@@ -78,6 +78,8 @@ def parse_compile_log(text: str) -> dict:
             selected = int(m.group(1))
             partitions.append(selected)
             util, cur, map_last = {}, None, None                   # a new pass maps a new partition
+        if m := _KERNELS.search(s):
+            kernels.add(int(m.group(1)))
         if m := _CTX_MAP.search(s):
             map_last = max(map_last or 0, int(m.group(1)))
         if m := _PART_DONE.search(s):
@@ -109,13 +111,12 @@ def parse_compile_log(text: str) -> dict:
         contexts = max(kernels) + 1                                # the HEF that was built
     else:
         contexts = selected if selected is not None else (map_last + 1 if map_last is not None else None)
-    
     tables = [util[k] for k in sorted(util)]
     return {
         "contexts": contexts,
         "contexts_consistent": contexts is not None and contexts == len(tables),   # final count vs final tables
         "contexts_source": "kernels" if kernels else ("partition" if selected is not None else "mapping"),
-        "partitions_selected": partitions,                          # every pass's selected partition, in order        
+        "partitions_selected": partitions,                          # every pass's selected partition, in order
         "single_context_failed": bool(single),
         "single_context_lines": single[:20],
         "partition_iterations": iters,
