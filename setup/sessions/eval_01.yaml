@@ -50,7 +50,7 @@ takes:
     move: turns
     orientation: F
     moves: &turns [still, sway, basic_half, basic_half, still, turn_right, still, turn_left,
-                   basic_half, turn_right, basic_half, turn_left]   # right first: after a left half basic the right turn is the natural one; lead timing
+                   basic_half, turn_right, turn_left, basic_half]   # natural run follows the travel: left half, right turn, left turn, right half; left/right = lead.
                    
     outfit: *outfit
   - take: 3
