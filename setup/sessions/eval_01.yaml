@@ -1,0 +1,76 @@
+# eval_01: evaluation session. Bachata only; same outfit and shoes as calib_01.
+#   python record.py --config sessions/eval_01.yaml --take N
+# Every take: Enter on the laptop, walk to the mark, still ~5 s, play the song, sway (<10 s),
+# then 5 measures:  M1 basic | M2 still + A | M3 still + B | M4 half basic + A | M5 half basic + B
+# then stand still until recording ends (the end still is the zero-motion reference for jitter).
+# moves: after 'sway', every label is 4 counts (half a measure).
+# orientation = the dancer's facing: F front camera, D diagonal (S not used in evaluation).
+# repeat: 1 = blocks A/B, 2 = blocks C/D (protocol section 6).
+
+session: eval_01             # calib_NN / eval_NN / pilot label (letters, digits, _ or -)
+kind: evaluation             # pilot | calibration | evaluation
+subject: P01                 # subject code(s) only, e.g. P01 or P01,P02; names live outside git
+lighting: halo100_5600       # lighting preset label
+lux: 1600                    # Sekonic reading at the mark; re-read on the day and update if different
+seconds: 60
+bpm: 135                     # specific to song listed below, "Dancing in the Moonlight - Prince Royce (2025)"
+cameras:                     # camera key -> rotation that makes the raw frame upright
+  front: cw                  # none | cw | ccw | 180
+  side: cw
+exposure_us: 5000
+iso: 150
+focus: 116
+wb: 5600
+kbps: 20000
+rig:                         # free-form facts about the setup, copied into every manifest
+  lights: "Halo 300x x2, 100%, 5600K, out of frame; room lights off"
+  mark: "one square farther from the side camera; tape at centre"
+  probe: {front_luma: null, side_luma: null, cv_pct: null}   # flicker_probe at 5000/150
+  song: "Dancing in the Moonlight - Prince Royce (2025)"      # title - artist; same song from the start in every take
+  start: "Enter on the laptop ~4 ft from the mark, play on the phone/earphones, walk and line up (~7 s)"
+notes: ""
+takes:
+  # block A: facing F, repeat 1
+  - take: 1
+    block: A
+    repeat: 1
+    role: evaluation
+    move: basic
+    orientation: F
+    moves: &basic [still, sway, basic_half, basic_half, still, basic_half, still, basic_half,
+                   basic_half, basic_half, basic_half, basic_half]
+    outfit: &outfit
+      top: "white_tshirt_graphic"
+      bottom: "maroon_chinos"
+      shoes: {type: dance, sole_color: "white", upper_color: "babyblue_w_oj", name: myziji}
+  - take: 2
+    block: A
+    repeat: 1
+    role: evaluation
+    move: turns
+    orientation: F
+    moves: &turns [still, sway, basic_half, basic_half, still, turn_left, still, turn_right,
+                   basic_half, turn_left, basic_half, turn_right]
+    outfit: *outfit
+  - take: 3
+    block: A
+    repeat: 1
+    role: evaluation
+    move: grapevine
+    orientation: F
+    moves: &grapevine [still, sway, basic_half, basic_half, still, grapevine_left_drop, still,
+                       grapevine_right_drop, basic_half, grapevine_left_drop, basic_half,
+                       grapevine_right_drop]
+    outfit: *outfit
+  # block B: facing D, repeat 1 (reverse order)
+  - {take: 4,  block: B, repeat: 1, role: evaluation, move: grapevine, orientation: D, moves: *grapevine, outfit: *outfit}
+  - {take: 5,  block: B, repeat: 1, role: evaluation, move: turns,     orientation: D, moves: *turns,     outfit: *outfit}
+  - {take: 6,  block: B, repeat: 1, role: evaluation, move: basic,     orientation: D, moves: *basic,     outfit: *outfit}
+  # block C: facing F, repeat 2
+  - {take: 7,  block: C, repeat: 2, role: evaluation, move: turns,     orientation: F, moves: *turns,     outfit: *outfit}
+  - {take: 8,  block: C, repeat: 2, role: evaluation, move: grapevine, orientation: F, moves: *grapevine, outfit: *outfit}
+  - {take: 9,  block: C, repeat: 2, role: evaluation, move: basic,     orientation: F, moves: *basic,     outfit: *outfit}
+  # block D: facing D, repeat 2
+  - {take: 10, block: D, repeat: 2, role: evaluation, move: basic,     orientation: D, moves: *basic,     outfit: *outfit}
+  - {take: 11, block: D, repeat: 2, role: evaluation, move: grapevine, orientation: D, moves: *grapevine, outfit: *outfit}
+  - {take: 12, block: D, repeat: 2, role: evaluation, move: turns,     orientation: D, moves: *turns,     outfit: *outfit}
