@@ -71,6 +71,12 @@ RTMPose E2 L2 4 contexts (QFT changes values, not the graph).
 | ~08:1x | yolov8n 5 done (about 10-12 min per compile); yolov8m 0 done (first compile still running) |
 | ~08:2x | yolov8s started in the idle =c_rtm= session (log =/tmp/c_s.log=); 1 running, 14 pending |
 | ~08:2x | HPC 141065_0 (yolov8n L3 r0) at 36 min; 11 tasks queued |
+| later | yolov8n *9 / 9 done*; second runners added on the same ledgers (=c_n= -> yolov8s, new =c_m2= -> yolov8m; logs =/tmp/c_s2.log=, =/tmp/c_m2.log=); yolov8s 2 done / 2 running / 11 pending, yolov8m 1 / 2 / 6 |
+Two =run= processes may share one ledger: each claim is taken under the ledger lock (as on 11-28, synthetic
+compiles, =done: 5= as 2 + 3).
+*Finding*: all 14 yolov8n compiles (9 real: L0-L2 x r0 / 0.3 / 0.6; 5 synthetic from 11-28) have *2 contexts*.
+Neither the level nor the 4-bit ratio (0.6 included) changes yolov8n's context count; differences between
+yolov8n variants on the chip come from values, not from the number of contexts.
 Revised estimate: the compiles finish by morning (yolov8s 15 x 10-12 min alone is 2.5-3 h), not in 1.5-2 h.
 Lesson: after starting several tmux runs, check every ledger shows =running: 1= (=tmux ls= plus =status=).
 
