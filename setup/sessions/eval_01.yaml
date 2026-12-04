@@ -6,6 +6,8 @@
 # moves: after 'sway', every label is 4 counts (half a measure).
 # orientation = the dancer's facing: F front camera, D diagonal (S not used in evaluation).
 # repeat: 1 = blocks A/B, 2 = blocks C/D (protocol section 6).
+# project copy, 2026-12-04: the header above is the planned routine; the moves lists below are what was
+# danced;
 
 session: eval_01             # calib_NN / eval_NN / pilot label (letters, digits, _ or -)
 kind: evaluation             # pilot | calibration | evaluation
