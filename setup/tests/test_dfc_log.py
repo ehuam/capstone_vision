@@ -62,7 +62,10 @@ def main():
     failed = "\n".join([limits(100), "[info] Applying selected partition to 7 contexts...",
                         "[info] Mapping Failed (Timeout, allocation time: 2h 43m 27s)"])
     f = parse_compile_log(failed)
-    
-    
+    assert f["contexts"] == 7 and f["contexts_source"] == "partition" and not f["contexts_consistent"]
+    print("failed compile ok: no kernels, falls back to the selected partition")
+    print("all passed")
+
+
 if __name__ == "__main__":
     main()
