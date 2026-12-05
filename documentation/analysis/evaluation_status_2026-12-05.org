@@ -1,0 +1,145 @@
+#+TITLE: Evaluation: what the study has produced so far (2026-12-05)
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-12-05 Sat>
+#+FILETAGS: :evaluation:status:findings:limitations:presentation:
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+An inventory of the data and records that exist, the findings they support, how far each finding can
+be trusted, and what can be shown on 2026-12-10. Numbers are taken from the linked documents; nothing
+here is new measurement.
+Sources: [[file:claude/rtm_quantization_decisions_findings.org]], [[file:claude/gpu_sweep_compile_results_2026-12-03.org]],
+[[file:claude/session_log_2026-12-04_eval01.org]], [[file:claude/session_log_2026-12-04_02.org]],
+[[file:claude/session_log_2026-12-03_02.org]], session logs 2026-12-01 parts 1-6, 2026-12-02,
+[[file:claude/edge_benchmark_vm103_plan.org]].
+Companions: [[file:claude/proposal_vs_actual_2026-12-05.org]] (against the proposal),
+[[file:claude/remaining_work_plan_2026-12-05.org]] (what is left, as workflows).
+Conventions: "(verify)" not yet checked; "(estimate)" not measured.
+
+* 1. Summary
+- *Data*: the corpus is complete for this phase: calib_01 (10 takes) and eval_01 (12 takes, facings F
+  and D), every stream gap-free and verified frame by frame.
+- *Compression*: the proposal's primary sweep (YOLOv8s, levels 0-4 x 4-bit ratios 0 / 0.3 / 0.6) is
+  optimized and compiled. YOLOv8n and m go beyond the proposal (L0-L3 done, L4 running). RTMPose and
+  RTMW, "if schedule permits" in the proposal, are optimized, diagnosed, repaired and compiled.
+- *Strongest finding*: out-of-the-box quantization destroys the RTM backbones (RTMPose 102 px median
+  error at L0); the cause was located (depthwise -> pointwise pairs) and a recipe found (16-bit depthwise
+  + bias correction: RTMPose 5 px, RTMW 1.0 px), at a resource price (RTMPose 3 -> 4 contexts, RTMW 5 -> 8
+  contexts and a 30 h compile).
+- *Not yet measured*: anything on the Hailo-8 hardware, temporal jitter, 3D error in mm, YOLO keypoint
+  error (SNR only), the edge-CPU baseline, board power.
+- *Every fidelity number so far* is the DFC emulator against FP32 on 32 probe crops.
+
+* 2. Inventory
+** 2.1 Corpus and sets
+| Item | Content | Verification |
+|------+---------+--------------|
+| calib_01 (2026-12-01) | 10 takes: 9 calibration (F, D, S x basic, turns, grapevine), 1 probe (D, turns); 1 take excluded and listed | 20 streams: decoded = =rgb.csv= = manifest, 0 gaps |
+| eval_01 (2026-12-04) | 12 takes: F and D x basic, turns, grapevine x 2 repeats; 14 folders excluded with reasons | 24 streams: decoded = =rgb.csv= = manifest, 0 gaps, link check passed |
+| Takes per take | 60 s, 30 fps, 1,784-1,794 RGB frames + 6 / 16 skipped to the first keyframe; depth 1,800 | per-take manifest |
+| End still | about 30 s (calib_01), 15-20 s (eval_01) at the end of every take | session logs |
+| Calibration sets | 1,024 frames; 640x640 letterbox, 256x192 and 384x288 crops (FP32 YOLOv8m-pose detector) | contact sheets; calib-check 10 / 10 pass |
+| Probe sets | 32 frames per input size, from calib_01 take 10 | disjoint from calibration (enforced at optimize) |
+** 2.2 Models, splits, optimize and compile records
+| Model | Split (backbone / tail) | Optimize records | Compiled HEFs | Contexts |
+|-------+-------------------------+------------------+---------------+----------|
+| YOLOv8n-pose | equivalence ~1e-6 | L0-L3 x 3 ratios; L4: r0 done, r0.3 running, r0.6 pending (HPC 141067) | 11 done, 2 in progress (VM 102) | 2 in every compile |
+| YOLOv8s-pose | yes | *L0-L4 x 3 ratios: complete (15)* | 15 | 2 in every compile |
+| YOLOv8m-pose | yes | L0-L3 x 3 ratios; L4: r0 done, r0.3 / r0.6 pending | 9 done, 4 to go | 3 in every compile |
+| RTMPose-m Halpe-26 | yes, ScaleNorm on the host | L0, L1, E1-E5, E2-L0, E4-L0, E2 at L2 | L1, E2 (L1), E2 at L2 | 3, 4, 4 |
+| RTMW-l whole-body | yes, ScaleNorm on the host | L0, L1, E2 (L1) | L1 (default), E2 (=max=, 30 h) | 5, 8 |
+Compile status on 2026-12-05: =compile_yolov8n_pose_640.json= 11 done / 1 running / 1 pending;
+=compile_yolov8m_pose_640.json= 9 / 1 / 3. HPC: L3 bundle 141065 complete (6 / 6); L4 bundle 141067
+2 complete, 1 running, 3 pending (about 16 h, estimate).
+** 2.3 Measurements that exist
+| Measurement | Models | Where | Status |
+|-------------+--------+-------+--------|
+| Output SNR, FP32 vs quantized (emulator) | all records | =optimize.json= | complete for every record; YOLO L2-L4 not yet tabulated |
+| Keypoint error vs FP32, px, per body group (emulator, 32 probe crops) | RTMPose, RTMW | =kpt_probe= | done |
+| Per-layer SNR (DFC noise analysis) | RTMPose L1, E1-E5 | session log 2026-12-02 | done |
+| Contexts, utilization, bandwidth per frame | every compile | =compile.json= | done |
+| Optimize time per level (CPU, A100) | YOLO, RTMPose | records | done for available records |
+| Anything on the Hailo-8 | - | - | *not started* (one MobileNetV2 smoke test on 2026-11-01: 1,739 FPS, 2.13 ms, 2.46 W) |
+
+* 3. Findings and how far each can be trusted
+Evidence: *strong* = repeated or controlled; *moderate* = one controlled comparison; *indicative* = one
+observation, or a small sample.
+** 3.1 Quantization of the RTM models
+| # | Finding | Evidence | Strength |
+|---+---------+----------+----------|
+| Q1 | Plain post-training quantization breaks both RTM backbones: RTMPose 102 px median error at L0 (192x256 crop), score 0.84 -> 0.17; RTMW 8.6 px median but 142 px p90 | emulator, 32 probe crops; output layout proven against onnxruntime; FP path matches FP32 to 1e-6 | strong |
+| Q2 | YOLOv8 survives L0: 7.8 / 10.5 / 8.4 dB minimum per-output SNR (n / s / m); keypoint outputs are the weakest at every stride | records; synthetic runs agree | strong (SNR only) |
+| Q3 | The damage sits at the pointwise convolution after each depthwise convolution | DFC per-layer SNR, six pairs | moderate (per-layer SNR is a locator, not a measure) |
+| Q4 | 16-bit depthwise layers + bias correction (E2) restore near-FP32 keypoints: RTMPose 102 -> 5.06 px (L1 alone about 57 px); RTMW 2.69 -> 1.00 px (feet 1.58, hands 1.41) | one record each, two models | moderate (transfers across two models) |
+| Q5 | Bias correction is necessary for E2 (E2 at L0 as bad as plain L0) | L0 pair | moderate |
+| Q6 | 16-bit regular convolutions hurt, alone and in every combination | E1, E4, E5, E4-L0 | moderate (cause unknown) |
+| Q7 | DFC equalization is a silent no-op on these models | outputs bit-identical to L1 | strong |
+| Q8 | Fine-tuning (L2, QFT) brings features closer (cosine 0.77 -> 0.88) but not keypoints (5.06 -> 6.52 px) | one record | indicative (1-2 px on 32 crops) |
+| Q9 | Quantized confidence scores are not calibrated: thresholds must be set per quantized model | score means | moderate |
+** 3.2 Compilation and chip resources
+| # | Finding | Evidence | Strength |
+|---+---------+----------+----------|
+| C1 | The context count is set by the model, not by the optimization level or 4-bit ratio | every YOLO compile to 2026-12-04 (n 14 incl. 5 synthetic, s 15, m 9): n 2, s 2, m 3 in every configuration | strong |
+| C2 | Higher precision costs contexts: RTMPose 3 -> 4 (E2), RTMW 5 -> 8 (E2, =max=) | compile records | strong (but RTMW mixes precision with =max=) |
+| C3 | RTMW E2 does not compile at default settings (mapping timeout); at =max= it compiled after 30 h 10 min, five partitions (12, 8, 6, 6, 7), built with 8 | one run, fully logged | strong as an observation |
+| C4 | No model fits a single context | every compile | strong |
+** 3.3 Cost of the optimization levels
+| # | Finding | Evidence | Strength |
+|---+---------+----------+----------|
+| O1 | On an A100: L2 minutes (yolov8s 382-391 s), L3 about an hour (3,239-4,096 s), L4 about 3.3-4 h | records | strong for yolov8s |
+| O2 | L3 and L4 start the same algorithm list (Adaround); L4 is more of the same work | logs | strong |
+| O3 | L0 on the CPU is bit-reproducible; a DFC HAR is not byte-reproducible (parse identity comes from the prepared ONNX) | repeated runs | strong |
+** 3.4 Capture
+| # | Finding | Evidence |
+|---+---------+----------|
+| R1 | The rig records 2 cameras x RGB + depth for 60 s without a gap (44 streams) | manifests, frame counts |
+| R2 | The cameras start 313-339 ms apart (first keyframe wait); not hardware-synchronized | every take |
+| R3 | Recording starts 12-13 s after Enter; the end still, not the opening, is the zero-motion reference | telemetry, calib_01 |
+| R4 | On-camera H.265 VBR at 20 Mbps is required (1 GbE path sustains about 580 Mbps; raw needs 880) | rig validation |
+** 3.5 Method
+| # | Finding |
+|---+---------|
+| M1 | The same contracts ran on VM 102 (CPU) and on the HPC (A100) through bundles, with attempt ownership and hash checks at ingest |
+| M2 | Gates caught real errors before they became results: the calib-check gate (bundle without check records failed at once), the emulation gate (restored before the long batch), the layout gate in =kpt_probe= |
+| M3 | Experiment tags are outside every key, so naming never reruns work |
+
+* 4. Limitations
+** 4.1 Fidelity
+- Relative to FP32, not to ground truth (proposal, Phase 4).
+- All keypoint errors so far: DFC emulator, 32 probe crops from one take. Hardware equivalence with the
+  emulator is assumed, not shown.
+- YOLO: SNR only; no keypoint error until the YOLO host decode is wired into the keypoint screen.
+- Families differ in keypoints (COCO-17, Halpe-26, whole-body 133): compare across families on the 17
+  body points only.
+- RTMW E2 changes two things at once: 16-bit depthwise layers and the =max= compiler level.
+** 4.2 Data
+- One subject (P01), one lighting preset, one calibration and one evaluation session, bachata only, three
+  moves.
+- Evaluation facings F and D; the front camera is primary; S only in calibration.
+- Cameras not synchronized (about 320 ms); affects two-camera fusion only.
+** 4.3 Platform
+- No hardware result yet. When they exist, VM 103 numbers are *edge proxy*: host E-cores with the edge
+  instruction set, PCIe Gen3 x2 (board likely Gen2 x2), virtualization and host steal.
+- Power will be chip-level until the board and a power source exist.
+- Edge latency will exclude decode / preprocessing (D3) and, for top-down models, person detection (D2).
+** 4.4 Not yet measured
+Temporal jitter; 3D error in mm; agreement rate; person-detection rate; edge-CPU baseline; board power;
+codec controls (raw vs encoded PSNR / SSIM, 1 Hz keyframe peak).
+
+* 5. What can be presented on 2026-12-10
+| Item | Status | Needs |
+|------+--------+-------|
+| Problem, rig, corpus | *ready* | - |
+| Pipeline and provenance (method contribution) | *ready* | - |
+| RTM failure, diagnosis and recipe | *ready* (emulator, probe) | - |
+| Fidelity vs resources for RTM (contexts, compile time) | *ready* | - |
+| yolov8s grid: fidelity (SNR) per level x ratio | ready to tabulate | a report step |
+| Chip throughput, latency, power per HEF (about 46 when compiles finish) | *edge proxy, this weekend* | VM 103 checks, a =bench= run in chip mode |
+| Main chart: error vs chip energy per frame | likely | the line above + fidelity; YOLO in px needs the decode |
+| Hardware matches emulator | likely | HEF outputs on the probe crops vs =probe_outputs.npz= |
+| Jitter trace, opening clip FP32 vs INT8 | depends on clips | =clip-build=, FP32 reference, INT8 keypoints on clips |
+| 3D error in mm | after 12-10 likely | depth join |
+| Board numbers, board power | after 12-10 likely | board build, power source |
+
+* Change Log
+- 2026-12-05: first version.

@@ -1,0 +1,109 @@
+#+TITLE: Results 2026-12-03: GPU optimize levels, RTMPose fine-tuning, and compiling RTMW E2
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-12-03 Thu>
+#+FILETAGS: :results:dfc:hpc:compile:yolo:rtmpose:rtmw:
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+What the GPU batches and the max compile produced, what the numbers mean, and what they change for
+the study. Timeline and fixes: [[file:claude/session_log_2026-12-03_02.org]]. Background:
+[[file:claude/rtm_quantization_decisions_findings.org]], [[file:claude/rtmw_quant_experiments.org]],
+[[file:claude/rtmpose_quant_experiments.org]].
+
+* 1. Questions answered
+| Question | Answer |
+|----------+--------|
+| Do the GPU levels (L2-L4) run on real calibration data with every gate? | Yes: 15 records, all gates true, TF32 off |
+| What does each level cost on an A100? | L2 minutes, L3 about an hour, L4 about 3.3 h (yolov8s) |
+| Are L3 and L4 different algorithms? | No: both start Adaround; L4 does 3.6x the work |
+| Does fine-tuning (L2) improve RTMPose E2? | Not on keypoints |
+| Can RTMW E2 be compiled for the Hailo-8? | Yes, at 8 contexts, after 30 h at =compiler_optimization_level=max= |
+| Does any model fit one context? | No |
+
+* 2. Optimize cost per level (A100, real calibration sets, 1,024 frames)
+=optimize()= time from each record, in seconds.
+| Model | L2 (QFT) | L3 (Adaround) r0 / r0.3 / r0.6 | L4 (Adaround) r0 / r0.3 / r0.6 |
+|-------+----------+---------------------------------+---------------------------------|
+| yolov8n | 317-320 | pending | pending |
+| yolov8s | 382-391 | 3,281 / 3,239 / 4,096 | 11,979 / 11,965 / (running) |
+| yolov8m | 572-589 | pending | pending |
+| RTMPose-m E2 | 294 | - | - |
+CPU reference (VM 102, levels 0-1): minutes; L1 bias correction dominates.
+Reading:
+- The 4-bit ratio barely changes L2 time; at L3 ratio 0.6 costs 25 % more.
+- yolov8n L2 matches the synthetic-data run of 2026-11-28 (320 s vs 319 s): data does not change the cost.
+- *L3 and L4 have identical algorithm lists* (Mixed Precision, Statistics Collector, Fix zp_comp,
+  MatmulDecomposeFix, Adaround, Layer Noise Analysis). L4's extra time is more Adaround work, so the
+  level gate cannot tell L3 from L4 by fingerprint; the model script's level is the evidence.
+- Practical: at one GPU per account, n and m at L3/L4 (12 contracts) cost about 17 more hours.
+
+* 3. RTMPose E2: fine-tuning vs bias correction
+| Measure (vs FP32, 32 probe crops) | E2 at L1 (bias correction) | E2 at L2 (QFT) |
+|-----------------------------------+----------------------------+----------------|
+| row cosine at the cut | 0.77 | 0.88 |
+| mean score (FP32 0.84) | 0.43 | 0.64 |
+| median keypoint error | 5.06 px | 6.52 px |
+| p90 | 13.20 | 16.87 |
+| body / ankles / feet | 4.27 / 5.70 / 8.55 | 6.52 / 5.00 / 9.41 |
+- QFT minimizes a distillation loss on the backbone output: closer features (cosine, scores), not
+  closer keypoint peaks. *Feature fidelity and keypoint fidelity are different targets*, which is why the
+  study judges by keypoints.
+- L2 runs no bias correction (levels are not cumulative); QFT alone repairs most of what bias correction
+  repairs (E2 without either: 105 px), but not more.
+- Differences are 1-2 px at 0.5 px resolution on 32 crops: "no improvement" is the safe claim.
+- RTMPose keeps E2 at L1. Untested: QFT plus bias correction together (an explicit script line at L2).
+
+* 4. Compiling RTMW E2
+** 4.1 Outcome
+| Item | RTMW L1 (default compile) | RTMW E2 (max) |
+|------+---------------------------+---------------|
+| compile record | =4dadcccdf51180db= | =91e3ffdf24ba6bba= (tag ="E2 dw16 cmax"=) |
+| contexts | 5 | *8* |
+| compile time | 50 min | *30 h 10 min* |
+| HEF | 45.5 MB | 50.6 MB |
+| keypoint median vs FP32 | 2.69 px | 1.00 px |
+** 4.2 How DFC got there
+| Pass | Limits | Selected partition | Outcome |
+|------+--------+--------------------+---------|
+| 1 | 100 % | 12 contexts (after ~12 h) | mapping timeout (15 h 58 min); the last context (=dw26= + both outputs) would not map |
+| 2 | 90 % | 8 contexts (after ~6 h) | mapping timeout (16:56) |
+| 3-5 | (to extract) | 6, 6, 7 | the last mapped at 20:33; mapping split one context: built *8* |
+- Lower limits produced *fewer* contexts and found them faster: the search is heuristic, and
+  per-context headroom made placements validate more often.
+- The default compile (1 h watchdog per context, ~2 h 43 min) could not get there; =max= with DFC's own
+  retry ladder did, at 30 h of CPU time on VM 102.
+- Bandwidth per frame: inter-context 58.2 Mbps, DDR buffers 23.4; memory utilization near full in two
+  clusters of the reported context (93.8 / 97.7 %).
+** 4.3 Context counts of all compiles (from the built HEFs)
+| Model | Configuration | Contexts |
+|-------+---------------+----------|
+| yolov8n | L0-L3 (synthetic calibration, 2026-11-28; real-data YOLO records not compiled yet) | 2 |
+| RTMPose-m | L1 | 3 |
+| RTMPose-m | E2 dw16 (L1) | 4 |
+| RTMW-l | L1 | 5 |
+| RTMW-l | E2 dw16, max | 8 |
+* 5. What this means for the study
+- *The fidelity / resources trade-off is now concrete for both RTM models*:
+  RTMPose 3 -> 4 contexts for 57 -> 5 px; RTMW 5 -> 8 contexts (and 30 h of compiling) for 2.7 -> 1.0 px.
+  Throughput on the Hailo-8 (VM 103) is the missing axis.
+- *RTMW's comparison mixes two changes*: 16-bit depthwise layers and the =max= compiler level. Compiling
+  RTMW L1 at =max= separates them (one more compile).
+- *GPU levels for YOLO are affordable for yolov8s*; n and m at L3/L4 are optional given the account limit.
+- *Temporal jitter needs sequences* (Edgar, 2026-12-03): none of the numbers above measure jitter; they
+  come from 32 selected probe crops. The eval session must provide contiguous takes, with the same crops
+  for every model variant, before jitter or 3D error can be reported.
+
+* 6. Limits
+- Keypoint numbers: emulator, relative to FP32, 32 probe crops.
+- Compile times: VM 102 CPU with host steal (~8 %) and concurrent jobs at times.
+- yolov8s L4 r0.6 still running at writing.
+
+* 7. Next
+- [ ] Ingest the last L4 task; (decide) n/m L3/L4.
+- [ ] Compile the YOLO records and RTMPose E2 L2 for VM 103.
+- [ ] Hand benchmark on VM 103: RTMPose L1 / E2, RTMW L1 / E2 cmax.
+- [ ] (optional) RTMW L1 at =max=, to separate compiler level from precision.
+- [ ] Eval session with contiguous takes; shared FP32 crops.
+
+* Change Log
+- 2026-12-03: first version.

@@ -1,0 +1,130 @@
+#+TITLE: Proposal vs actual (2026-12-05)
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-12-05 Sat>
+#+FILETAGS: :proposal:scope:status:evaluation:
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+Each commitment of the proposal (revised 2026-11-10, [[file:claude/capstone_proposal.org]]) next to what
+was done, what changed and why, and its status. The proposal is not edited; this document is the
+record of the difference. Status words: *done*, *exceeded*, *changed*, *partial*, *pending*, *dropped*.
+Companions: [[file:claude/evaluation_status_2026-12-05.org]] (findings and limits),
+[[file:claude/remaining_work_plan_2026-12-05.org]] (what is left).
+
+* 1. Summary
+| Area | Status | One line |
+|------+--------+----------|
+| Research question | unchanged | accuracy lost vs throughput / energy gained, plus temporal stability |
+| Corpus | changed | bachata only, three moves, one subject; continuous evaluation takes |
+| FP32 reference | changed | ONNX Runtime CPU on VM 102 instead of PyTorch on the RTX 5070 Ti |
+| Compression sweep | exceeded | yolov8s grid complete; n and m full grids; RTMPose and RTMW added |
+| Edge benchmarking | pending | proxy (VM 103) first; board this weekend; no hardware number yet |
+| Fidelity analysis | partial | emulator keypoint error on probe crops; no jitter, 3D, agreement rate yet |
+| Multi-view fusion (stretch) | not started | cameras not synchronized; fsync box planned |
+| Minimum success criterion | pending, reachable | needs one hardware run and the CPU baseline |
+
+* 2. Phase by phase
+** 2.1 Phase 1: corpus and baseline
+| Proposal | Actual | Why | Status |
+|----------+--------+-----+--------|
+| Bachata and Salsa On2 basics, side basics, body rolls, Suzy Q | Bachata only: basic, turns (R, L), grapevine with level drop | halve the workload; one song (135 BPM), comparable speed | changed |
+| Several lighting conditions | One preset (two Halo 300x, 5,600 K, 1,300-1,600 lux) | time; lighting held fixed so jitter differences come from the models | changed |
+| Dancer orientations | Facings F, D, S in calibration; F, D in evaluation | S needs synchronized cameras to be used fairly | partial |
+| Investigator plus instructors | Investigator only (P01) | IRB / department confirmation needed for others | changed |
+| About 1,500 calibration frames, sparse across many takes | 1,024 frames, motion-balanced, from 9 takes, detector-checked | DFC's working set size; selection by motion, not labels | changed |
+| Separate calibration and evaluation sessions | calib_01 (12-01), eval_01 (12-04), disjoint; probe take held out | as proposed | done |
+| Letterbox 640, pad 114 | Letterbox for YOLO; top-down crops (FP32 detector) for RTM | RTM models are top-down | exceeded |
+| Pilot data never used for results | kept | - | done |
+| Capture protocol (H.265 VBR 20 Mbps, GOP 30, no B-frames, lossless depth, locked exposure, per-frame timestamps) | as proposed; verified on 44 streams | - | done |
+** 2.2 System components
+| Proposal | Actual | Status |
+|----------+--------+--------|
+| FP32 reference: PyTorch on the RTX 5070 Ti | ONNX Runtime CPU on VM 102 (the same ONNX the splits are made from; split equivalence ~1e-6) | changed (document; reference engine is CPU) |
+| Compile host: DFC 3.34.0, Model Zoo v2.20.0 | as proposed; CPU for L0-L1, Hofstra HPC A100 (Apptainer bundles) for L2-L4 | done |
+| Edge target: UP Squared Pro + Hailo-8 | board bare until 2026-12-05/06; a second Hailo-8 bought for it | pending |
+| Edge proxy VM | built (VM 103): edge ISA, 4 cores, 8 GB, Hailo-8 passthrough | done |
+| Lighting kit, lux meter | installed, flicker-tested | done |
+** 2.3 Phase 2: compression sweep
+| Proposal | Actual | Status |
+|----------+--------+--------|
+| YOLOv8s: L0-L4 x ratios {0, 0.3, 0.6}, 15 configurations | 15 optimized (CPU L0-L1, A100 L2-L4), all gates true, 15 compiled | *done* |
+| YOLOv8n, m: L0 control + best configuration (2 each) | full grids: L0-L3 done, L4 1 / 3 done (running) | exceeded |
+| 19 compilations | YOLO 33 real compiles done, more in progress; plus 5 RTM HEFs | exceeded |
+| Confirm the ratio mapping against DFC documentation | requested and achieved ratio recorded per record (=ratio_requested=, =ratio_achieved=); a written check against the documentation is not in the logs (verify) | partial |
+| Stock Model Zoo recipe (16-bit last keypoint convs), script reported per result | the model script is stored with every record (=model_script.alls=) | done (verify the 16-bit keypoint lines are in the base script) |
+| RTMPose if schedule permits; export reported not to compile | RTMPose and RTMW compiled by splitting the SimCC head to the host; quantization failure diagnosed and repaired | exceeded |
+| Stock models first, to surface unsupported operators | done (Phase 0 tests, 2026-11) | done |
+** 2.4 Phase 3: edge benchmarking
+| Proposal | Actual | Status |
+|----------+--------+--------|
+| Throughput, latency percentiles, memory, power per compiled variant on the board | plan written (edge plan, D1-D8); proxy first; nothing measured | pending |
+| OpenVINO CPU baseline | ONNX Runtime CPU (already in the edge venv; OpenVINO on a CPU without AVX unverified); engine kept as a parameter | changed |
+| Power: idle vs active delta, one inline meter | chip power from HailoRT on every run; board power optional (PoE switch port or a meter), joined by timestamps | changed |
+| Chip power never mixed with board power | kept | - |
+| Link width reported (Gen3 x2 proxy vs Gen2 x2 board) | planned (sysfs, every result) | pending |
+** 2.5 Phase 4: fidelity analysis
+| Proposal metric | Actual | Status |
+|-----------------+--------+--------|
+| Mean and p95 per-joint 3D mm deviation from FP32 | not yet; 2D px error vs FP32 exists (emulator, probe) | pending |
+| Reference-agreement rate | not yet | pending |
+| Person-detection rate | not yet (calib-check counts persons on calibration sets only) | pending |
+| Frame-to-frame joint velocity variance | not yet; eval takes are continuous and have a long end still | pending |
+| Depth reliability at limb boundaries | not yet | pending |
+| Codec control 1: raw vs encoded PSNR / SSIM | not done | pending (decide: keep or drop) |
+| Codec control 2: 1 Hz keyframe peak in FP32 jitter | not yet | pending |
+** 2.6 Phase 5 (stretch): multi-view fusion
+Not started. Cameras start 313-339 ms apart; the Pico fsync box is planned. All results stand on the
+front camera, as the proposal allows.
+
+* 3. Success criteria
+| Criterion | Proposal | Where it stands |
+|-----------+----------+-----------------|
+| Minimum | validated FP32 -> INT8 comparison for one model on the Hailo-8 (throughput, latency, power, fidelity) against a CPU baseline | fidelity exists for several models in the emulator; throughput, latency, chip power and hardware fidelity need one VM 103 run; CPU baseline needs the =cpu= mode. *Reachable this week on the proxy*; on the board if it is up |
+| Target | full bounded sweep across three model scales, with temporal stability | sweep *exceeded*; temporal stability not measured |
+| Stretch | dual-camera fusion with occlusion recovery | not started |
+
+* 4. Risks: what happened
+| Risk | Proposal mitigation | Outcome |
+|------+---------------------+---------|
+| DFC needs a supported GPU above L1 | HPC, Ada workstation, GPU lab, cloud | *resolved*: Hofstra HPC A100 in Apptainer; account limited to 1 GPU (found 2026-12-03), so GPU work is serial |
+| Accelerator link width | benchmark on both, report the link | still open (no hardware run) |
+| CPU-baseline fairness | edge ISA, pinned vCPUs, confirm on the board | proxy built as described; baseline engine changed to ONNX Runtime |
+| Unsupported operators | stock models first | *resolved* for RTM by a host tail |
+| Capture quality | encoding, lighting kit | *resolved* |
+| New: RTM quantization collapse | - | diagnosed and repaired (E2) |
+| New: RTMW E2 compile time | - | compiled at =max= in 30 h; a default compile fails |
+
+* 5. Limitations: proposal list vs now
+| Proposal limitation | Still true | Added since |
+|---------------------+------------+-------------|
+| Accuracy relative to FP32, not ground truth | yes | fidelity so far from the emulator on 32 probe crops |
+| Power board-level; chip reported separately | yes, once the board exists | board power now optional |
+| Cameras not synchronized | yes | measured: 313-339 ms |
+| Proxy differs from the board (clock, memory, storage, PCIe, thermals) | yes | - |
+| H.265 lossy, measured | lossy yes; measurement not done | - |
+| - | - | one subject, one lighting, bachata only |
+| - | - | edge latency excludes preprocessing and person detection |
+| - | - | CPU baseline is ONNX Runtime |
+| - | - | RTMW E2 mixes precision with the =max= compiler level |
+
+* 6. Scope changes to confirm with the advisor
+1. Edge target split into a proxy VM (development, repeatable) and the board (headline numbers).
+2. Corpus reduced to bachata, three moves, one subject, one lighting preset.
+3. Model set: YOLOv8 n / s / m full grids plus RTMPose-m and RTMW-l (feet and hands, top-down).
+4. FP32 reference on ONNX Runtime CPU, not PyTorch on the GPU.
+5. CPU baseline on ONNX Runtime, not OpenVINO.
+6. Board power optional (PoE port reading or a meter), chip power always.
+7. Codec PSNR / SSIM control: keep or drop.
+
+* 7. Proposal text that is now out of date
+| Place | Says | Now |
+|-------+------+-----|
+| Abstract, System Components | "OAK-D PoE" | OAK-D S2 PoE (front, side); S1 is an original OAK-D PoE, parked |
+| Pipeline figure | Reference "PyTorch FP32", Edge CPU "OpenVINO" | ONNX Runtime CPU for both |
+| Phase 1 | salsa moves, several lighting conditions | section 2.1 |
+| Phase 2 table | 19 compilations | section 2.3 |
+| Revision Notes | model decision pending | decided: YOLOv8 n / s / m + RTMPose-m + RTMW-l |
+| Current Status | 2026-11-10 | this document and the evaluation |
+
+* Change Log
+- 2026-12-05: first version.

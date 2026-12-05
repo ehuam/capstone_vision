@@ -1,0 +1,227 @@
+#+TITLE: What is left, as automated workflows (plan, 2026-12-05)
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-12-05 Sat>
+#+FILETAGS: :plan:workflows:pipekit:jitter:edge:automation:
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+#+PROPERTY: header-args:dot :eval yes :exports results :cache yes :mkdirp yes
+
+Status: *plan for agreement; no code written.* Everything still needed for the thesis results, organized
+so that each step is a pipekit workflow driven by one study file: nothing is typed by hand twice, a
+change reruns only what it affects, and every number in a slide comes from a record.
+Builds on [[file:claude/edge_benchmark_vm103_plan.org]] (D1-D8, bench, edgecheck, clips) and replaces its
+section 6 schedule. Companions: [[file:claude/evaluation_status_2026-12-05.org]],
+[[file:claude/proposal_vs_actual_2026-12-05.org]].
+Conventions: "(decide)" a choice still open; "(estimate)" not measured; sizes S / M / L are relative effort.
+
+* 1. Principles
+| # | Principle | Consequence |
+|---+-----------+-------------|
+| P1 | *One study file* (=config/study_eval01.yaml=) names the takes, cameras, models, records, platforms and policies | the jitter test is a file, not a sequence of commands; a second study (eval_02, the board) is a second file |
+| P2 | *Every step is a workflow*: plan -> contracts -> ledger -> run (VM 102) or bundle / ingest (edge) | the same bookkeeping, retries, attempt files and markers as split / optimize / compile |
+| P3 | *Records are content-addressed by their inputs and policies* | changing the jitter definition creates new evaluation records and reuses every clip, reference and edge run |
+| P4 | *Expensive steps upstream, cheap analysis downstream* | detection, clips, FP32, emulator and edge runs are done once; evaluation and reports rerun in minutes |
+| P5 | *The edge runs only what needs the chip* (D7) | small bundles; all comparison on VM 102 |
+| P6 | *A study driver* walks the stages in order | =pipekit study plan / run / status=: plans a stage once its inputs exist, runs local stages, prepares edge bundles, continues after ingest |
+| P7 | *Reports read records only* | tables, figures and the demo video are regenerated, never edited |
+
+* 2. The workflows
+#+begin_src dot :file figures/study_workflows.pdf
+digraph study {
+  graph [rankdir=LR, fontname="Helvetica", fontsize=10, nodesep=0.3, ranksep=0.45];
+  node  [shape=box, style="rounded,filled", fillcolor="#F4F6F8", color="#4A5568", fontname="Helvetica", fontsize=9];
+  edge  [color="#4A5568", arrowsize=0.6];
+  corpus [label="corpus\n(eval_01 takes)", shape=folder];
+  hefs   [label="compile records\n(.hef, tail)", shape=folder];
+  har    [label="optimize records\n(.har)", shape=folder];
+  detect [label="W1 detect\nVM 102"];
+  clip   [label="W2 clip\nVM 102"];
+  ref    [label="W4 ref (FP32)\nVM 102"];
+  seg    [label="W3 segment\nVM 102"];
+  emu    [label="W5 emu (optional)\nVM 102, DFC"];
+  check  [label="W6 edgecheck\nedge", fillcolor="#E8F0FA"];
+  bench  [label="W7 bench\nedge", fillcolor="#E8F0FA"];
+  power  [label="W10 power join\n(optional)"];
+  ev     [label="W8 eval\nVM 102"];
+  rep    [label="W9 report\nVM 102", fillcolor="#EAF6EA"];
+  corpus -> detect -> clip;
+  clip -> ref; ref -> seg; corpus -> seg;
+  clip -> emu; har -> emu;
+  check -> bench; clip -> bench; hefs -> bench;
+  bench -> power;
+  ref -> ev; seg -> ev; emu -> ev; bench -> ev; corpus -> ev [label=" depth"];
+  ev -> rep; power -> rep; bench -> rep;
+}
+#+end_src
+
+| Workflow | Runs on | One contract per | Reads | Writes (marker last) | Size |
+|----------+---------+------------------+-------+----------------------+------|
+| W1 =detect= | VM 102 | take x camera | =rgb.h265=, =rgb.csv=, manifest, detector ONNX | =detections/<key>/boxes.npz=, =detect.json= | S |
+| W2 =clip= | VM 102 | take x camera x model input (prep, size) | video, W1 boxes (crops) | =clips/<key>/frames.npy=, =calib.json= (role =clip=) | M |
+| W3 =segment= | VM 102 | take x camera | manifest =moves=, BPM, FP32 keypoints of one reference model | =segments/<key>/segments.json= | S |
+| W4 =ref= | VM 102 | clip x model (FP32 source ONNX) | clip, ONNX | =refs/<key>/keypoints.npz=, =ref.json= | S |
+| W5 =emu= (optional) | VM 102, DFC env | clip x optimize record | clip, =optimized.har=, =tail.onnx= | =emu/<key>/keypoints.npz=, =emu.json= | M |
+| W6 =edgecheck= | edge | platform | the host itself | =edgecheck.json= | S |
+| W7 =bench= | edge | compile record x platform x mode set | HEF, tail, clips, probe set | =bench/<key>/bench.json=, =keypoints_<clip>.npz=, =probe_cut.npz=, telemetry, =run_windows.json= | L |
+| W8 =eval= | VM 102 | candidate (bench or emu record) x clip | candidate and FP32 keypoints, clip items, segments, depth, intrinsics | =evals/<key>/eval.json=, =per_frame.npz= | M |
+| W9 =report= | VM 102 | study (a command, not a ledger) | every record of the study | =reports/<study>/<hash>/=: tables (CSV, org), figures (PDF), demo video | M |
+| W10 =power-join= (optional) | VM 102 | bench record x power log | =run_windows.json=, external log | =power.json= | S |
+
+** 2.1 W1 detect and W2 clip (VM 102)
+- W1 runs the FP32 person detector once per take and camera; both crop sizes (256x192, 384x288) reuse
+  its boxes, so FP32 and every candidate see identical crops (D2). Misses carry the previous box
+  (=box_source: carried=), counted.
+- W2 decodes the take, rotates upright, letterboxes or crops, and writes a clip set: one item per frame
+  with =session=, =take=, =camera=, =frame=, =seq=, =ts_dev=, =ts_host= (and =box=, =box_source=).
+  Reuses =decode=, =prep=, =store.write_set= with a new role =clip=.
+- Key: take folder sha (manifest), camera, prep, size, pad / padding, box policy, detector sha.
+** 2.2 W3 segment (VM 102)
+- From the manifest's =moves= (13 / 13 / 15 labels), 135 BPM (half measure 1.78 s) and the dance onset
+  found from FP32 ankle / foot motion: =segments.json= with label, first and last frame per segment, and
+  the end still.
+- Needed so jitter is reported for the still (true motion zero) and per move.
+** 2.3 W4 ref and W5 emu (VM 102)
+- W4: the FP32 source ONNX on every clip frame (ONNX Runtime CPU); keypoints in model pixels plus scores.
+- W5 (decide): the DFC quantized emulator on the same frames. Roles: (a) cross-check of the hardware on
+  full clips; (b) fallback source of INT8 keypoints if the edge clip runs are late. Labelled
+  =emulated= in every table and figure.
+** 2.4 W6 edgecheck and W7 bench (edge)
+As in the edge plan, sections 5.3 and 10, with one addition: a *mode set* is a parameter, so
+- =modes: [chip]= needs no clips: =hailortcli= throughput, latency, power, temperature, runtime profiler.
+  This is the chip sweep over every HEF, run as contracts, not a hand loop;
+- =modes: [single, pipelined, paced]= runs the clips and the probe set;
+- =modes: [cpu]= is the ONNX Runtime baseline (D4).
+** 2.5 W8 eval (VM 102)
+One record per candidate and clip, all metrics from one place:
+| Metric | Definition (decide where marked) |
+|--------+----------------------------------|
+| 2D error | per joint, px in model input and in frame pixels; median, p95; per body group |
+| agreement rate | fraction of joints within a threshold of FP32 (decide: px value, or a fraction of the box size) |
+| person-detection rate | fraction of frames with a person (YOLO); RTM: fraction above a score floor set per model |
+| 3D error | inverse map -> sensor orientation -> depth pixel (x 0.5) -> depth frame by =ts_dev= -> (x, y, z) mm; median and p95; depth sampling (decide) |
+| jitter | per joint, velocity from =ts_dev=; variance of velocity (decide: also acceleration) in the still and per move; FP32 and candidate on the same frames |
+| codec control | FP32 jitter spectrum, peak at 1 Hz |
+| hardware vs emulator | candidate (bench) vs W5 on the same clip; on the probe frames vs =probe_outputs.npz= |
+** 2.6 W9 report (VM 102)
+Regenerates everything for the presentation and the write-up from the records of one study:
+| Output | From |
+|--------+------|
+| Main chart: error (2D px now, mm later) vs chip energy per frame, one point per model and configuration | W8, W7 |
+| yolov8s grid: fidelity and chip cost per level x ratio (heat maps) | optimize records, W8, W7 |
+| RTM table: configuration, contexts, compile time, fidelity, FPS | compile records, W8, W7 |
+| Jitter trace of one joint over a take, FP32 vs INT8, segments shaded | W8, W3 |
+| Latency p50 / p95, energy per frame, per platform | W7 (W10) |
+| Demo video: the same seconds, FP32 skeleton beside INT8 | W2 items, W4, W7 or W5 |
+| Limitations block printed with every figure (platform, source of INT8, sample) | study file, records |
+The report key is the hash of the study file and the record keys it read, so two reports are
+comparable and a slide names its report.
+** 2.7 W10 power join (optional)
+External log (PoE port reading or a meter) joined to =run_windows.json= by UTC time; idle, warm-up and
+mode windows; board energy per frame.
+
+* 3. The study file and the driver
+** 3.1 Study file (sketch, for review)
+#+begin_src yaml
+study: eval01_proxy
+corpus:
+  takes_file: /data/corpus/evaluation/eval_01_takes.txt
+  cameras: [front]                 # side later
+models:                            # FP32 references and adapters (from optimize_calib01.yaml entries)
+  include_from: pipekit/config/optimize_calib01.yaml
+candidates:                        # which compile records get which bench modes
+  chip_only: {all_compiled: true}
+  clips:     {tags: ["L1", "E2 dw16", "E2 dw16 L2", "E2 dw16 cmax"], yolo: [yolov8s_L0_r0, yolov8s_best]}
+platforms: [edgesim]               # later: [edgesim, upboard]
+modes: {chip: true, single: true, pipelined: true, paced: true, cpu: false}
+policies:
+  clip_range: whole_take           # decide: whole_take | still_plus_moves
+  boxes: per_frame                 # decide: per_frame | fixed_union
+  jitter: {kind: velocity_variance, also_acceleration: false}
+  depth: {sampling: median_valid, window_px: 5}
+  agreement_threshold_px: 5
+  emulator: cross_check            # decide: off | cross_check | fallback
+#+end_src
+** 3.2 Driver
+| Command | Does |
+|---------+------|
+| =pipekit study plan --config S= | for each stage in order, plans contracts whose inputs exist; reports what waits on what |
+| =pipekit study run --config S= | runs every runnable VM 102 stage; for edge stages builds the bundle and stops with the copy / launch / ingest lines |
+| =pipekit study status --config S= | one table: stage x (pending, running, done, failed, waiting) |
+| =pipekit study report --config S= | W9 |
+Copying bundles to VM 103 or the board stays manual (as for the HPC); everything else is one command
+repeated until =status= shows no pending work.
+** 3.3 What a change reruns
+| Change | Reruns |
+|--------+--------|
+| a new eval take or session | W1-W8 for that take, then W9 |
+| jitter definition, agreement threshold, depth sampling | W8, W9 |
+| box policy | W2 onwards for top-down models |
+| a new compile record | W5 / W7 for it, W8, W9 |
+| the board as a platform | W6, W7, W8, W9 |
+| figure style, renderer | W9 only |
+
+* 4. Code changes before the workflows
+| # | Change | Where | Size |
+|---+--------+-------+------|
+| C1 | DFC optional in targets, =run_one.sh=, =task-run=, =HostSettings= | =core/bundle.py=, =core/task.py=, =core/bundle_cli.py=, =models/settings.py= | S |
+| C2 | Detect =/dev/hailo0= in =probe()= (tag =hailo8=) | =core/capabilities.py= | S |
+| C3 | Scratch on the bundle's filesystem for edge targets | =targets/edgesim.yaml= | S |
+| C4 | Role =clip= in =ROLE_DIRS=; item fields for clips | =models/calib.py=, =workflows/calib/store.py= | S |
+| C5 | =kpt_probe='s pure parts into =pipekit/eval/= (=dfc_to_cut=, =match_outputs=, =evaluate=) | =pipekit/eval/= | S |
+| C6 | YOLO host decode after the tail (check first: does the YOLO split's =tail.onnx= output the (1, 56, 8400) tensor? Then =YoloV8PoseModel='s decode applies, with a numpy NMS) | =inference/onnx_pose.py= | S-M |
+| C7 | A dependency rule between workflows: a scheduler plans only contracts whose upstream records exist and lists the rest as waiting | =core/scheduler.py= or the study driver | M |
+| C8 | Edge wheelhouse (cp310: hailort 4.24.0, numpy 1.26.4, onnxruntime 1.18.0, PyYAML 6.0.3) and the import audit as a test | =setup/edge/=, =tests/= | S |
+| C9 | Move =pipeline-batch.pdf= out of =pipekit/= | repository | S |
+
+* 5. Tests
+| Level | What |
+|-------+------|
+| unit | each workflow's stages with fakes: fake HailoRT device, fake emulator, stand-in ONNX sessions (as =test_calib_check.py=); record keys change exactly when their inputs change |
+| geometry | inverse mapping round trip (letterbox and crop, both rotations) on synthetic points; depth pixel mapping on a synthetic depth map |
+| metrics | jitter on synthetic tracks with known noise; still segment of zero motion gives the noise variance |
+| smoke study | =study_smoke.yaml=: one eval take, front camera, 60 frames, one RTMPose HEF, VM 103; all stages to a report |
+
+* 6. Decisions needed before code
+| # | Decision | Options | Proposed |
+|---+----------+---------+----------|
+| E1 | clip range | whole take; still + moves | whole take (simple; segments select later) |
+| E2 | crop boxes | per frame; fixed union per clip | per frame; fixed as an optional control |
+| E3 | jitter | variance of velocity; plus acceleration | velocity (proposal); acceleration recorded |
+| E4 | depth sampling | single pixel; median of valid pixels in a window | median, 5 px window |
+| E5 | emulator role | off; cross-check; fallback for 12-10 | cross-check, fallback allowed if labelled |
+| E6 | which HEFs get clip runs | all; a chart set | chip mode for all; clips for RTM (5) + yolov8s L0 r0 and best; more if storage allows |
+| E7 | cameras | front; front + side | front for 12-10 / 12-15 |
+| E8 | agreement threshold | px; fraction of box | decide with the first FP32 jitter numbers |
+Storage check for E6: VM 103 and the board have 64 GB; one 640x640 clip of a full take is about 2.2 GB
+(estimate), a 256x192 one about 265 MB. Clips are shared by every HEF of the same input size in a bundle.
+
+* 7. Order of work
+** 7.1 To 2026-12-10 (presentation)
+| Day | Work | Result |
+|-----+------+--------|
+| Sat 12-05 | VM 103 checks (versions, flags, link); decisions E1-E8; C1-C3, C8 | edge ready for bundles |
+| Sun 12-06 | W6, W7 in =chip= mode for every HEF (proxy); board assembly, W6 on the board | chip FPS, latency, power, energy per frame for all HEFs |
+| Sun 12-06 - Mon 12-07 | C4, C7; W1, W2, W4 on eval_01 front | clips and FP32 references |
+| Mon 12-07 | W7 clip modes on the chart set (proxy); C5; W8 (2D, jitter, hardware vs emulator on the probe frames) | first jitter numbers |
+| Tue 12-08 | W3, W9 (main chart, RTM table, jitter trace, demo video) | slides from records |
+| Wed 12-09 | rehearsal; buffer | |
+Fallback if the edge clip runs are late: W5 for the chart set, labelled =emulated=, with the probe-frame
+hardware check as evidence.
+** 7.2 To 2026-12-15 (complete)
+- W8 3D error in mm; agreement and detection rates.
+- Board: W7 on =upboard= for the chart set; W10 if a power source exists; module cross-check.
+- =cpu= mode (ONNX Runtime baseline) on the board.
+- C6 YOLO decode, then yolov8s grid in px; yolov8n / m L4 when the HPC finishes.
+** 7.3 Not in this phase
+Two-camera fusion; the S facing (needs fsync); OpenVINO; raw vs encoded PSNR / SSIM (decide: drop or
+record one take); more subjects and lighting.
+
+* 8. Open items
+- [ ] Review this plan; decisions E1-E8.
+- [ ] VM 103 checks (edge plan, open items 1-3).
+- [ ] C1-C9.
+- [ ] HPC 141067: ingest the remaining L4 tasks; compile them.
+- [ ] Advisor: scope changes ([[file:claude/proposal_vs_actual_2026-12-05.org]], section 6).
+
+* Change Log
+- 2026-12-05: first version.

@@ -1,29 +1,36 @@
-#+Title: Abstract: Quantization and Compression Trade-offs for Real-Time 3D HumanPose Estimation on Embedded AI Accelerators
+
+#+Title: Abstract: Quantization and Compression Trade-offs for Real-Time Human Pose Estimation on an Embedded AI Accelerator
 #+AUTHOR: Edgar Huamantla
-#+DATE: <2026-11-30 Mon>
+#+DATE: <2026-12-05 Sat>
 #+VERSION: Final
 
-Real-time human pose estimation can give persons feedback on their movement and form. Accurate pose models are designed
-for larger power-hungry server GPUs. Streaming video of a person's body to the cloud introduces travel time and privacy
-concerns. Running these models on a small edge device requires compressing them to low-precision integer arithmetic to
-exploit their circuit designs. That compression costs accuracy in ways standard benchmarks miss: a model can score well
-frame by frame while its keypoints jitter from one frame to the next, the failure that matters most for feedback on a
-person's form.
+Real-time human pose estimation can provide immediate feedback on movement and form, yet accurate pose networks are
+designed for power-hungry server GPUs. Aside from owning or being next to such a data center, a user is left to stream
+the video of a person's body to the cloud introducing latency and privacy concerns. Running models on an edge device
+requires compressing existing architectures; in this project we focus our attention to specifically reducing numerical
+bit-width. Our target platform, a 26-TOPS Hailo-8 accelerator, is designed for and executes fixed-function integer
+arithmetic. We quantize models to UINT8 (with selective 16-bit layers and 4-bit weight compression) to reduce memory
+footprint and exploit the hardware's compute fabric. Compression can degrade spatial accuracy in both static and
+high-motion frames leading to frame-to-frame keypoint jitter—a temporal instability that undermines form feedback even
+when single-frame accuracy appears acceptable.
 
-This project measures that trade-off. Pretrained 2D pose models (YOLOv8-pose and the RTMPose/RTMW whole-body family) are
-compressed for a 26-TOPS Hailo-8 accelerator on a low-power x86 edge board. Because the vendor's compiler cannot map
-RTMPose's coordinate-classification (SimCC) heads, each model is partitioned at a tensor boundary into an accelerator
-backbone and a small CPU tail. We verify numerical equivalence to the original. Models are swept across compiler
-optimization levels 0–4 and 4-bit weight-compression ratios (0, 0.3, 0.6), using CPU post-training quantization and
-Hofstra University's A100 GPU nodes for the fine-tuning levels. We implement an atomic pipeline to allow for
-reproducible results.
+This project measures that trade-off across five pretrained 2D pose models: YOLOv8-pose (n, s, m), RTMPose-m (with foot
+keypoints), and whole-body RTMW-l, deployed on a Hailo-8 accelerator paired with a low-power x86 edge host. Because the
+vendor's compiler cannot natively map SimCC coordinate-classification heads or post-convolution decode graphs, each
+model is partitioned at an exact tensor boundary into a Hailo-8 backbone and a lightweight CPU tail verified numerically
+equivalent to the original. YOLOv8-pose variants are swept across compiler optimization levels 0–4 and 4-bit
+weight-compression ratios (0, 0.3, 0.6) using CPU post-training quantization and NVIDIA A100 GPU nodes. For the RTM
+models, where standard quantization collapses keypoint localization due to depthwise-to-pointwise layer sensitivity, we
+evaluate a mixed-precision configuration (16-bit depthwise convolutions with bias correction) that restores keypoints to
+within a few pixels of full precision at the cost of additional on-chip execution contexts. Multi-host compiler sweeps
+can silence intended run parameters leading to configuration drift. In response we built a lightweight, ledger-backed
+provenance tool (pipekit). Every graph cut, calibration set, and compiled binary is recorded as an immutable,
+SHA-256–verified transaction, providing an auditable guarantee that downstream accuracy changes stem solely from
+quantization rather than pipeline variance.
 
-Evaluation uses a purpose-recorded corpus of Bachata -- showcasing footwork and turns to provide occlusion and fast foot
-work.  Our recording set up is two Luxonis OAK-D S2 PoE stereo-depth cameras with fixed lighting. Keypoints from the
-deployed models are projected into aligned depth maps and compared with the full-precision reference: 3D error in
-millimeters, frame-to-frame jitter, and latency (p50/p95)  against FP32 and edge-CPU baselines.
-
-
-
-
+Evaluation uses a purpose-recorded corpus of solo Bachata movement patterns (basics, turns, and grapevines) whose rapid footwork
+and rotational turns add motion blur and self-occlusion, captured with two Luxonis OAK-D S2 PoE stereo-depth cameras
+under fixed lighting. Compiled models are evaluated against a full-precision (FP32) reference for 2D pixel error, 3D
+millimeter error (via projection into aligned stereo-depth maps), and frame-to-frame temporal jitter, while inference
+latency (p50/p95), throughput, and chip power are benchmarked against an edge-CPU baseline.
 
