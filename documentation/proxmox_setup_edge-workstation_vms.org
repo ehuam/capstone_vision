@@ -386,7 +386,7 @@ qm snapshot <ID> base-os --description "Ubuntu 22.04, updated, SSH keys, VLAN 85
 qm listsnapshot <ID>
 #+end_src
 Rollback: qm rollback <ID> base-os
-- VM 103 chain: base-os → base-os-ntp → hailo-passthrough → hailort-4.24
+- VM 103 chain: base-os → base-os-ntp → hailo-passthrough → hailort-4.24 → pre-edge-venv  
 - VM 102 chain: post-install → base-os → pre-egpu → egpu-attached (see egpu.org)
 
 * Step 9 — Passthrough
@@ -395,62 +395,64 @@ Rollback: qm rollback <ID> base-os
 - Versions: Pinned Software Versions in proxmox_setup.org
 
 * Troubleshooting
-| Symptom                                          | Check / Fix                                                                     |
-|--------------------------------------------------+---------------------------------------------------------------------------------|
-| No DHCP on enp6s18                               | SG-5100 DHCP on CAPSTONE_EGRESS; Core gi8/gi3 + cisco gi1/gi14 carry 86; net0 tag=86 |
-| DHCP OK, mirror check fails                      | SG-5100 rules 2 + 4 enabled (air-gap toggle); tonatsubnets has 192.168.86.0/24  |
-| Mirror OK by IP, names fail                      | Rule 2 (DNS to 99.1) enabled; SG-6100 Unbound ACL 99.0/24                       |
-| enp6s19 DOWN after install                       | Installer didn't keep manual IPv4 → Step 4 netplan (60-vlan85.yaml)             |
-| Cameras unreachable                              | enp6s19 address; cisco gi14 carries 85; cameras on gi15/16                      |
-| Two default routes                               | Gateway set on VLAN 85 by mistake — remove from netplan, netplan apply          |
-| "FAILED failed unmounting /cdrom"                | Harmless — eject ISO, Enter or qm reset                                         |
-| netplan "ovsdb-server.service is not running"    | Harmless — OVS probe. If netplan try exits, use netplan apply                   |
-| ping / nano not found (minimized)                | Step 5 apt install line not run                                                 |
-| qm agent: "QEMU guest agent is not running"      | Right after boot: wait 30–60 s. Persistent: qemu-guest-agent not installed/started |
-| ssh-copy-id: "Too many authentication failures"  | -o PubkeyAuthentication=no -o PreferredAuthentications=password, or IdentitiesOnly |
-| Unexpected key in authorized_keys                | ssh-copy-id run without -i copies agent keys — always pass -i                   |
-| ssh alias ignores User/IdentitiesOnly            | Host pattern must list the alias typed (Host capstone-* edgesim ws)             |
-| Password SSH still accepted after sshd_config edit | 50-cloud-init.conf wins — use sshd_config.d/10-no-password.conf               |
-| Isolation ping "succeeds" instantly              | Check -W units (Linux: seconds; macOS: ms)                                      |
-| VM won't start (VM 103)                          | CPU model: cat /etc/pve/virtual-guest/cpu-models.conf (reported-model Westmere) |
-| Hailo/NVIDIA module won't load later             | Secure Boot: efidisk0 must show pre-enrolled-keys=0                             |
-| PBS storage errors on host                       | NAS off → pvesm set proxmox-backup --disable 1 (re-enable with --disable 0)     |
+| Symptom                                                  | Check / Fix                                                                                                                       |
+|----------------------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------|
+| No DHCP on enp6s18                                       | SG-5100 DHCP on CAPSTONE_EGRESS; Core gi8/gi3 + cisco gi1/gi14 carry 86; net0 tag=86                                              |
+| DHCP OK, mirror check fails                              | SG-5100 rules 2 + 4 enabled (air-gap toggle); tonatsubnets has 192.168.86.0/24                                                    |
+| Mirror OK by IP, names fail                              | Rule 2 (DNS to 99.1) enabled; SG-6100 Unbound ACL 99.0/24                                                                         |
+| enp6s19 DOWN after install                               | Installer didn't keep manual IPv4 → Step 4 netplan (60-vlan85.yaml)                                                               |
+| Cameras unreachable                                      | enp6s19 address; cisco gi14 carries 85; cameras on gi15/16                                                                        |
+| Two default routes                                       | Gateway set on VLAN 85 by mistake — remove from netplan, netplan apply                                                            |
+| "FAILED failed unmounting /cdrom"                        | Harmless — eject ISO, Enter or qm reset                                                                                           |
+| netplan "ovsdb-server.service is not running"            | Harmless — OVS probe. If netplan try exits, use netplan apply                                                                     |
+| ping / nano not found (minimized)                        | Step 5 apt install line not run                                                                                                   |
+| qm agent: "QEMU guest agent is not running"              | Right after boot: wait 30–60 s. Persistent: qemu-guest-agent not installed/started                                                |
+| ssh-copy-id: "Too many authentication failures"          | -o PubkeyAuthentication=no -o PreferredAuthentications=password, or IdentitiesOnly                                                |
+| Unexpected key in authorized_keys                        | ssh-copy-id run without -i copies agent keys — always pass -i                                                                     |
+| ssh alias ignores User/IdentitiesOnly                    | Host pattern must list the alias typed (Host capstone-* edgesim ws)                                                               |
+| Password SSH still accepted after sshd_config edit       | 50-cloud-init.conf wins — use sshd_config.d/10-no-password.conf                                                                   |
+| Isolation ping "succeeds" instantly                      | Check -W units (Linux: seconds; macOS: ms)                                                                                        |
+| VM won't start (VM 103)                                  | CPU model: cat /etc/pve/virtual-guest/cpu-models.conf (reported-model Westmere)                                                   |
+| qm start 103: "failed to reset PCI device :01:00.0 ... " | Expected: reset disabled by 90-hailo8-noreset.rules (reset_method empty). Check lspci -nn -s 01:00.0 shows 1e60 (Hailo), not 10de |
+| Hailo/NVIDIA module won't load later                     | Secure Boot: efidisk0 must show pre-enrolled-keys=0                                                                               |
+| PBS storage errors on host                               | NAS off → pvesm set proxmox-backup --disable 1 (re-enable with --disable 0)                                                       |
 
 * Build Log
-|------------+------+------------------------------------------------------------------------------------------+--------------|
-|       Date |   VM | Step                                                                                     | Result       |
-|------------+------+------------------------------------------------------------------------------------------+--------------|
-| 2026-10-27 |  103 | qm create; MACs recorded                                                                 | OK           |
-| 2026-10-27 |  103 | showcmd: Westmere,enforce,+sha-ni — no avx                                               | OK           |
-| 2026-10-27 |  103 | Installer: enp6s18 DHCP 192.168.86.101; mirror check passed                              | OK           |
-| 2026-10-27 |  103 | ISO ejected; first boot 5.15.0-198-generic, avx=0                                        | OK           |
-| 2026-10-27 |  103 | Hostname capstoneedgesim → capstone-edgesim (+ /etc/hosts)                               | OK           |
-| 2026-10-27 |  103 | cloud-init network disabled; VLAN 85 via 60-vlan85.yaml (.30/24)                         | OK           |
-| 2026-10-27 |  103 | full-upgrade; base packages; qemu-guest-agent; qm agent ping                             | OK           |
-| 2026-10-27 |  103 | Disabled unattended-upgrades, apt-daily timers, motd-news, multipathd                    | OK           |
-| 2026-10-27 |  103 | SSH key + alias; Mac global id_rsa removed; password SSH disabled                        | OK           |
-| 2026-10-27 |  103 | Cameras: .101 ~0.36–0.47 ms, .102 ~0.34–0.42 ms, 0% loss                                 | OK           |
-| 2026-10-27 |  103 | Internet (curl) + isolation tests                                                        | NOT RECORDED |
-| 2026-10-27 | host | Clock fixed: chrony → SG-5100 192.168.70.1; PBS storage disabled (NAS off)               | OK           |
-| 2026-10-27 |  103 | timesyncd ±30–70 ms → chrony to 192.168.86.1; ~6 µs synced                               | OK           |
-| 2026-10-27 |  103 | PBS backup 2026-10-27T08:42:05Z (pre-Hailo)                                              | OK           |
-| 2026-10-27 | host | qm start 103 with Hailo reset disabled (udev 90-hailo8-noreset) — host stable            | OK           |
-| 2026-10-27 |  103 | dkms + build-essential + headers; kernel 5.15.0-198 held                                 | OK           |
-| 2026-10-27 |  103 | hailort 4.24.0 + hailort-pcie-driver 4.24.0; dkms hailo_pci installed                    | OK           |
-| 2026-10-27 |  103 | /dev/hailo0; FW loaded 106 ms; identify HAILO8 HM218B1C2LA SN HLLWMB0214600100           | OK           |
-| 2026-10-27 |  103 | hailort.service disabled; packagekit purged; snapshot hailort-4.24                       | OK           |
-| 2026-10-29 |  102 | qm create (12c pinned 0-11, 48 GB, 200 GB) → set 16c, no affinity                        | OK           |
-| 2026-10-29 |  102 | Installer: enp6s18 DHCP .86.102; manual .20 did not persist; hostname capstone-ws        | OK           |
-| 2026-10-29 |  102 | First boot 5.15.0-202-generic; cloud-init network off; 60-vlan85.yaml (.20/24)           | OK           |
-| 2026-10-29 |  102 | SSH: stray agent key removed; ws key via -i; password SSH disabled                       | FIXED        |
-| 2026-10-29 |  102 | full-upgrade; guest agent; chrony → 86.1; snapshots post-install, base-os                | OK           |
-| 2026-10-29 |  102 | Verification: avx 16, HTTP 200, isolation 100% loss, cameras ~0.6 ms                     | OK           |
-| 2026-10-29 |  102 | 4070 Ti SUPER passthrough attempts 1–6 — unstable (egpu.org)                             | FAIL         |
-| 2026-11-01 |  102 | Attempt 7 on 4070 Ti SUPER failed → card faulty; replaced with RTX 5070 Ti               | DECIDED      |
-| 2026-11-01 |  102 | RTX 5070 Ti passed through; bandwidth + 10 min load tests passed                         | OK           |
-| 2026-11-01 |  102 | Hailo DFC 3.34.0 (uv, Py 3.10) CPU-only; MobileNetV2 → .hef                              | OK           |
-| 2026-11-01 | both | /etc/hosts .20/.30; VM 102 → VM 103 Ed25519 pipeline key; hailortcli benchmark 1,739 FPS | OK           |
-|------------+------+------------------------------------------------------------------------------------------+--------------|
+|------------+------+------------------------------------------------------------------------------------------------------------------------------------------------------------------+--------------|
+|       Date |   VM | Step                                                                                                                                                             | Result       |
+|------------+------+------------------------------------------------------------------------------------------------------------------------------------------------------------------+--------------|
+| 2026-10-27 |  103 | qm create; MACs recorded                                                                                                                                         | OK           |
+| 2026-10-27 |  103 | showcmd: Westmere,enforce,+sha-ni — no avx                                                                                                                       | OK           |
+| 2026-10-27 |  103 | Installer: enp6s18 DHCP 192.168.86.101; mirror check passed                                                                                                      | OK           |
+| 2026-10-27 |  103 | ISO ejected; first boot 5.15.0-198-generic, avx=0                                                                                                                | OK           |
+| 2026-10-27 |  103 | Hostname capstoneedgesim → capstone-edgesim (+ /etc/hosts)                                                                                                       | OK           |
+| 2026-10-27 |  103 | cloud-init network disabled; VLAN 85 via 60-vlan85.yaml (.30/24)                                                                                                 | OK           |
+| 2026-10-27 |  103 | full-upgrade; base packages; qemu-guest-agent; qm agent ping                                                                                                     | OK           |
+| 2026-10-27 |  103 | Disabled unattended-upgrades, apt-daily timers, motd-news, multipathd                                                                                            | OK           |
+| 2026-10-27 |  103 | SSH key + alias; Mac global id_rsa removed; password SSH disabled                                                                                                | OK           |
+| 2026-10-27 |  103 | Cameras: .101 ~0.36–0.47 ms, .102 ~0.34–0.42 ms, 0% loss                                                                                                         | OK           |
+| 2026-10-27 |  103 | Internet (curl) + isolation tests                                                                                                                                | NOT RECORDED |
+| 2026-10-27 | host | Clock fixed: chrony → SG-5100 192.168.70.1; PBS storage disabled (NAS off)                                                                                       | OK           |
+| 2026-10-27 |  103 | timesyncd ±30–70 ms → chrony to 192.168.86.1; ~6 µs synced                                                                                                       | OK           |
+| 2026-10-27 |  103 | PBS backup 2026-10-27T08:42:05Z (pre-Hailo)                                                                                                                      | OK           |
+| 2026-10-27 | host | qm start 103 with Hailo reset disabled (udev 90-hailo8-noreset) — host stable                                                                                    | OK           |
+| 2026-10-27 |  103 | dkms + build-essential + headers; kernel 5.15.0-198 held                                                                                                         | OK           |
+| 2026-10-27 |  103 | hailort 4.24.0 + hailort-pcie-driver 4.24.0; dkms hailo_pci installed                                                                                            | OK           |
+| 2026-10-27 |  103 | /dev/hailo0; FW loaded 106 ms; identify HAILO8 HM218B1C2LA SN HLLWMB0214600100                                                                                   | OK           |
+| 2026-10-27 |  103 | hailort.service disabled; packagekit purged; snapshot hailort-4.24                                                                                               | OK           |
+| 2026-12-05 |  103 | snapshot pre-edge-venv; apt (egress window): rsync 3.2.8, python3.10-venv 3.10.12-1~22.04.18, python3-pip-whl, python3-setuptools-whl; no other packages changed | OK           |
+| 2026-10-29 |  102 | qm create (12c pinned 0-11, 48 GB, 200 GB) → set 16c, no affinity                                                                                                | OK           |
+| 2026-10-29 |  102 | Installer: enp6s18 DHCP .86.102; manual .20 did not persist; hostname capstone-ws                                                                                | OK           |
+| 2026-10-29 |  102 | First boot 5.15.0-202-generic; cloud-init network off; 60-vlan85.yaml (.20/24)                                                                                   | OK           |
+| 2026-10-29 |  102 | SSH: stray agent key removed; ws key via -i; password SSH disabled                                                                                               | FIXED        |
+| 2026-10-29 |  102 | full-upgrade; guest agent; chrony → 86.1; snapshots post-install, base-os                                                                                        | OK           |
+| 2026-10-29 |  102 | Verification: avx 16, HTTP 200, isolation 100% loss, cameras ~0.6 ms                                                                                             | OK           |
+| 2026-10-29 |  102 | 4070 Ti SUPER passthrough attempts 1–6 — unstable (egpu.org)                                                                                                     | FAIL         |
+| 2026-11-01 |  102 | Attempt 7 on 4070 Ti SUPER failed → card faulty; replaced with RTX 5070 Ti                                                                                       | DECIDED      |
+| 2026-11-01 |  102 | RTX 5070 Ti passed through; bandwidth + 10 min load tests passed                                                                                                 | OK           |
+| 2026-11-01 |  102 | Hailo DFC 3.34.0 (uv, Py 3.10) CPU-only; MobileNetV2 → .hef                                                                                                      | OK           |
+| 2026-11-01 | both | /etc/hosts .20/.30; VM 102 → VM 103 Ed25519 pipeline key; hailortcli benchmark 1,739 FPS                                                                           | OK           |
+|------------+------+------------------------------------------------------------------------------------------------------------------------------------------------------------------+--------------|
 
 * Test Models
 See [[file:hailo_dfc_workstation_bringup.org]] (MobileNetV2 smoke test). YOLOv8-pose sweep: TBD.

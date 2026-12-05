@@ -1,19 +1,22 @@
 #+TITLE: Running the compiled models on the edge: VM 103 now, UP Squared Pro later (plan)
 #+AUTHOR: Edgar Huamantla
 #+DATE: <2026-12-03 Thu>
-#+FILETAGS: :edge:vm103:upboard:hailort:telemetry:pipekit:design:plan:
+#+FILETAGS: :edge:vm103:upboard:hailort:telemetry:pipekit:jitter:design:plan:
 #+STARTUP: overview
 #+PROPERTY: header-args :eval no
 
-Status: *plan for agreement; no code written.* How the compiled models get to the edge proxy (VM 103),
-what we can measure there, what only the real board (UP Squared Pro) can give, how the work is packaged
-(like the HPC: a bundle, no git checkout on the edge), and every dependency the package needs.
+Status: *plan, decisions of 2026-12-03 and 2026-12-05 agreed (section 3); VM 103 checked by hand
+(2026-12-05); no code written.* How the compiled models get
+to the edge proxy (VM 103), what we can measure there, what only the real board (UP Squared Pro) can
+give, how the work is packaged (like the HPC: a bundle, no git checkout on the edge), the evaluation
+clips the jitter study needs, and every dependency the package needs.
 Conventions: "(verify)" marks something to check on VM 103 before relying on it; "(estimate)" a
-number not measured.
+number not measured; "(decide)" a choice still open.
 Related: [[file:proxmox_setup.org]] (VM 103 build, fidelity gaps, pinned versions),
 [[file:proxmox_setup_edge-workstation_vms.org]], [[file:claude/hpc_cluster.org]],
 [[file:claude/kpt_probe_design.org]], [[file:claude/pipekit_execution_monitoring_runbook.org]],
-[[file:claude/capstone_proposal.org]] (Phase 3, edge benchmarking).
+[[file:claude/recording_protocol_calib_eval.org]] (eval_01 takes, still segment, segmentation),
+[[file:claude/capstone_proposal.org]] (Phase 3, edge benchmarking; Phase 4, temporal stability).
 
 * 1. What runs on the edge, and what does not
 | Artifact | Where it lives | Goes to the edge? |
@@ -21,18 +24,22 @@ Related: [[file:proxmox_setup.org]] (VM 103 build, fidelity gaps, pinned version
 | =.har= (parsed, optimized, compiled) | VM 102, =/data/splits=, =/data/optimized=, =/data/compiled= | *No.* HARs are DFC archives; the edge has no DFC. The compiled HAR stays on VM 102 (it holds the =.auto.alls= used to reproduce a compile) |
 | =.hef= (compiled for the Hailo-8) | =/data/compiled/<model>/<record>/= | *Yes*: the chip side of the model |
 | =tail.onnx= (host side of the split) | =/data/splits/<model>/<split_key>/= | *Yes*: runs on the edge CPU after the chip |
-| frames (probe set now; eval session later) | =/data/probe/=, later eval sets | *Yes*: the inputs |
-| reference outputs (FP32 keypoints, DFC emulator outputs) | computed on VM 102 | *Yes*: for fidelity comparisons without running FP32 on the edge |
-| records (=compile.json=, =split.json=, =optimize.json=) | VM 102 | *Yes*, read-only: identity, normalization, layout, hashes |
+| evaluation clips (section 8) | =/data/clips/<set_key>/= | *Yes*: the inputs for latency, fidelity and jitter |
+| probe set | =/data/probe/<set_key>/= | *Yes* (small): hardware cut tensors on these frames are compared with the DFC emulator's =probe_outputs.npz= on VM 102 |
+| FP32 full ONNX | =MODEL_CACHE= | *Only for the CPU-baseline mode* (D4) |
+| reference outputs (FP32 keypoints, DFC emulator outputs) | VM 102 | *No*: every comparison runs on VM 102 (D7) |
+| records (=compile.json=, =split.json=, =optimize.json=) | VM 102 | *Yes*, read-only: identity, layout, hashes |
 The chip expects raw uint8 frames: normalization is a layer inside the HEF (=normalization1= in the
-model script). The host tail runs exactly as in =kpt_probe=.
+model script). The host tail runs exactly as in =kpt_probe=. The edge returns keypoints, cut tensors on
+the probe frames, timings and telemetry; nothing is evaluated on the edge.
 
 * 2. Why VM 103 first
 - The thesis compares compiled models on the target accelerator; VM 103 has the Hailo-8 (PCIe
   passthrough, =/dev/hailo0=, HailoRT 4.24.0, paired with DFC 3.34.0) and a CPU restricted to the
   UP Squared Pro's instruction set (=custom-edge-goldmont=: no AVX), 4 cores, 8 GB.
-- The board is being assembled now; VM 103 lets the package, the runner and the telemetry be built and
-  debugged before the board is ready, with the same HailoRT and the same HEFs.
+- The board is still bare (assembly planned for the weekend of 2026-12-05); VM 103 lets the package, the
+  runner and the telemetry be built and debugged before the board is ready, with the same HailoRT and
+  the same HEFs.
 - *There are two Hailo-8 modules* (same part, HM218B1C2LA): one passed through to VM 103, the second for the
   board. VM 103 and the board can run at the same time, and the same =.hef= runs on both (Hailo-8, not
   8L). Two physical chips also mean chip-to-chip variation (power, temperature) between platforms:
@@ -40,98 +47,230 @@ model script). The host tail runs exactly as in =kpt_probe=.
   in the same host before comparing platforms.
 
 * 3. What we measure
+** 3.0 Decisions (2026-12-03)
+| # | Decision | Consequence |
+|---+----------+-------------|
+| D1 | Temporal jitter is a primary result: the benchmark frames are *contiguous evaluation clips*, not the probe set | new =clip= set role (section 8); eval_01 must be recorded |
+| D2 | Top-down models (RTMPose, RTMW) get crop boxes from VM 102's FP32 detector; FP32 and every HEF see the same crops | the measured difference comes from the pose model alone; edge latency excludes person detection (stated as a limitation) |
+| D3 | Preprocessing (H.265 decode, rotation, letterbox or crop) is outside the measured edge latency | headline latency = chip + host tail + decode; focus is quantization and its effect on temporal jitter; limitation note; optional preprocessing micro-benchmark later |
+| D4 | Edge-CPU baseline: ONNX Runtime CPU on the full FP32 ONNX; the engine is a parameter | OpenVINO can be swapped in later; limitation note: ONNX Runtime may understate the CPU, which favours the Hailo |
+| D5 | Chip power from HailoRT on every run; board power *optional*, from an external log joined by timestamps | section 9 |
+| D6 | An =edgecheck= workflow is the first thing run on any edge host | section 10 |
+| D7 | Board interaction minimal: the board only runs bundles; comparison, 3D and jitter run on VM 102 | the edge ships no evaluation code |
+| D8 | Latency reported as p50 / p95 (p99 recorded); power as energy per frame (W / FPS) | presentation feedback (section 11) |
+| D9 (12-05) | Chip mode: 15 s x 3 repeats per tool, idle chip power before *every* HEF, real probe frames as input | section 3.7; about 3.5 min per HEF |
+| D10 (12-05) | Every record carries the full identity of the host, the accelerator module and the model; each platform has its own Hailo-8 | section 3.8; module serial joins the record key |
+| D11 (12-05) | Telemetry in levels T0-T3; self-observation is the standard; external observers are optional and VM-only | section 3.9 |
+| D12 (12-05) | Readable names come from the optimize record's tag or the tags file, never from =compile.json= (two RTMPose compiles carry the literal tag ="None"=); synthetic-calibration records are skipped by default | bench plan (5.3) |
 ** 3.1 Three layers of a run
 | Layer | Measures | Tool |
 |-------+----------+------|
-| chip only | streaming throughput (FPS), chip latency, chip power and temperature | =hailortcli benchmark= / =hailortcli run= (verify flags with =--help= on VM 103: =--measure-latency=, =--measure-overall-latency=, =--measure-power=, =--measure-temp=) |
+| chip only | streaming throughput (FPS), chip latency, chip power and temperature | =hailortcli benchmark= and =hailortcli run= (flags verified on VM 103, 2026-12-05; section 3.7) |
 | end to end (what the application sees) | per-frame time for: write to chip, chip, read back, host tail, decode; latency percentiles; frames per second end to end | a pipekit stage using HailoRT's Python API (=hailo_platform=), timestamps around each step |
-| fidelity | keypoint error of the hardware against FP32 and against DFC's emulator, per body group | =pipekit.eval.metrics= (the same functions as =kpt_probe=) |
-** 3.2 Telemetry realistically available on VM 103
+| fidelity and jitter | keypoint error of the hardware against FP32 and against DFC's emulator, per body group; 3D mm error; jitter | VM 102, from the edge's per-frame keypoints (=pipekit.eval.metrics=, section 8) |
+** 3.2 Run modes
+| Mode | How | Answers |
+|------+-----+---------|
+| =chip= | =hailortcli= only, no Python and no clips (section 3.7) | chip FPS, chip and overall latency, chip power and temperature, idle power, per-context profile |
+| =single= | one frame in flight: send, wait for keypoints, send the next | per-frame latency p50 / p95 / p99 |
+| =pipelined= | several frames in flight: the chip works on frame n while the host writes frame n+1 and runs the tail on n-1 | maximum FPS; energy per frame |
+| =paced= | frames released at 30 fps (camera rate) | latency and power in a real-time deployment |
+| =cpu= | full FP32 ONNX on ONNX Runtime CPU, single (D4) | the edge-CPU baseline |
+Each mode runs after a warm-up and is repeated (section 4).
+** 3.3 Telemetry realistically available on VM 103
 | Quantity | Source | Quality on VM 103 |
 |----------+--------+-------------------|
 | chip FPS, chip latency | =hailortcli= | *good*: the chip is real; PCIe link differs from the board (section 4) |
-| chip power (W) | Hailo-8 on-module sensor via =hailortcli= | *good for the chip* (first smoke test: ~2.46 W, MobileNetV2) |
-| chip temperature | =hailortcli= | real chip, but in the host's airflow, not the board's |
-| end-to-end latency p50 / p90 / p99, FPS | timestamps in the runner | *approximate*: host CPU timing is not the board's (section 4) |
+| chip power (W), sampled during every mode | Hailo-8 module sensor via the HailoRT Python API and =hailortcli=; on the M.2 module the AUTO sensor is =OVERCURRENT_PROTECTION= | *good for the chip* (MobileNetV2 2.46 W; RTMPose E2 1.18 W); measuring switches the module's overcurrent protection off until the measurement stops, so every measurement must be stopped, also on failure; each mode run once with and once without sampling to show it does not move latency |
+| idle chip power | =hailortcli measure-power --duration 20=, no network loaded | before every HEF (D9) |
+| chip temperature | HailoRT Python API / =hailortcli run --measure-temp= | real chip, but in the host's airflow, not the board's |
+| per-context timing, context-switch cost | =hailortcli run collect-runtime-data --output-path <json>= (HailoRT 4.24) | exact; the direct evidence for multi-context PCIe cost; separate runs only (T3) |
+| contexts, input / output names, shapes, formats | =hailortcli parse-hef= | exact; cross-checked against =compile.json= |
+| end-to-end latency p50 / p95 / p99, FPS | =time.monotonic_ns()= at each step boundary | *approximate*: host CPU timing is not the board's (section 4) |
 | host-tail time (ONNX Runtime) | timestamps | *approximate*: different CPU microarchitecture, clock, memory |
-| CPU time, RSS, threads of the runner | =/proc/<pid>= (sampler rules from the monitoring runbook) | good as relative numbers |
+| CPU time, RSS, threads, context switches (voluntary / involuntary), page faults of the runner | =/proc/<pid>/stat=, =status= (sampler rules from the monitoring runbook) | good as relative numbers |
+| Hailo interrupt count | =/proc/interrupts= (=hailo= line), before / after | exact |
+| PCIe errors | =dmesg= diff (AER lines) before / after | exact |
 | context count, HEF size, utilization | the compile record | exact |
-| PCIe link speed / width | =lspci -vv= (=LnkSta=) | exact for the VM: Gen3 x2 |
+| PCIe link speed / width | =/sys/bus/pci/devices/<bdf>/current_link_speed=, =current_link_width= (no root); =lspci -vv= as a cross-check | exact for the VM: Gen3 x2 |
 | steal time and load during the run | =/proc/stat= | needed to qualify every timing |
 | HailoRT / driver / firmware versions, module serial | =hailortcli fw-control identify=, package versions | exact |
-| keypoints per frame (for later 3D and jitter analysis on VM 102) | the runner, saved as =.npz= | exact |
-** 3.3 What only the board gives
+| clock state | wall-clock UTC next to every monotonic stamp; =chronyc tracking= | needed to join an external power log (section 9) |
+| keypoints per frame (for 3D and jitter analysis on VM 102) | the runner, saved as =.npz= with the clip item index | exact |
+Sampler rule (monitoring runbook, section 9): outside the hot path, =/proc= and =/sys= only, one sample
+per 1-5 s during runs, buffered appends, overhead measured.
+** 3.4 What only the board gives
 | Quantity | Why not on VM 103 |
 |----------+-------------------|
-| *board power* (idle vs inference, the proposal's inline meter) | the VM shares the Proxmox host's power supply; no way to isolate it |
+| *board power* (idle vs inference; optional, section 9) | the VM shares the Proxmox host's power supply; no way to isolate it |
+| package energy (RAPL), CPU frequency and throttle counters, thermal zones | the VM does not expose them (verify which the N4200 exposes: =/sys/class/powercap/intel-rapl*=) |
 | thermals and throttling of the board and of the Hailo-8 in the board's enclosure | the module sits in the host with the host's cooling |
 | real host-side latency | VM 103's cores are host E-cores (Gracemont) with an edge ISA, not Apollo Lake (Goldmont); clock, IPC, cache and LPDDR4 bandwidth differ; =cpulimit= calibration against the board is still open |
 | PCIe-bound behaviour | VM: Gen3 x2; board: likely Gen2 x2 (about half the bandwidth). Multi-context HEFs reload context data across PCIe for every frame (likely), so RTMW (5 contexts) is where VM and board may differ most |
 | storage-bound behaviour (loading HEFs, frames) | NVMe ZFS vs eMMC |
 | timing free of virtualization | VFIO interrupt path, host scheduling, steal time; VM 102 showed 8 % steal under load |
-| the camera input path | the board will take PoE camera frames directly; out of scope for now |
+| the camera input path | the board will take PoE camera frames directly; out of scope (D3) |
 Rule (from =proxmox_setup.org=): the VM may be stricter than the board, never looser. Every VM 103 timing
 is reported as "edge proxy" and paired with board numbers once they exist.
-** 3.4 Not done on the edge
-- FP32 inference of the full model (no AVX, slow, and not needed: references are computed on VM 102).
-- 3D millimetre error and temporal jitter: computed on VM 102 from the edge's per-frame keypoints and the
-  depth recordings.
-- The edge-CPU baseline (the same model on the board's CPU, OpenVINO per the proposal): a separate run
-  type, later.
+** 3.5 Not done on the edge
+- FP32 inference of the full model as a *reference* (references are computed on VM 102). The FP32 run in
+  the =cpu= mode is a timing baseline only.
+- Any comparison: HEF vs FP32, HEF vs the DFC emulator, 3D millimetre error, jitter (D7).
+- Preprocessing (D3) and person detection (D2).
+** 3.6 Limitations to state (from the decisions)
+- Edge latency excludes video decode, rotation, letterbox or crop (D3) and, for top-down models,
+  person detection (D2).
+- The CPU baseline uses ONNX Runtime, not an Intel-tuned runtime (D4).
+- Board power, when measured, includes PoE conversion losses; chip power and board power are never mixed.
+** 3.7 Chip mode protocol (D9; tools verified on VM 103, 2026-12-05)
+Per HEF, in this order, nothing else running on the device:
+| Step | Command | Records |
+|------+---------+---------|
+| 1. inspect | =hailortcli parse-hef <hef>= | contexts (must equal =compile.json=), input / output names, shapes, formats (RTMPose E2: input =UINT8 NHWC(256x192x3)=, output =UINT8 FCR(1x48x26)=) |
+| 2. idle | =hailortcli measure-power --duration 20= | idle chip power (min / average / max) |
+| 3. warm-up | =hailortcli benchmark -t 5 --input-files <probe.bin> <hef>= | discarded |
+| 4. throughput | =hailortcli benchmark -t 15 --input-files <probe.bin> --csv <file> <hef>=, 3 repeats | CSV: =fps= (streaming), =hw_only_fps=, =num_of_frames=, =hw_latency=, =min/average/max_power= (=overall_latency= is empty in this tool) |
+| 5. latency, temperature | =hailortcli run -t 15 --measure-latency --measure-overall-latency --measure-power --measure-temp --input-files <probe.bin> --csv <file> <hef>=, 3 repeats | CSV: =num_of_frames=, =hw_latency=, =overall_latency=, power, =min/average/max_temp= (=fps= is empty with latency on; frames / time gives it) |
+| 6. profile (T3, optional) | =hailortcli run collect-runtime-data --output-path <json>= | per-context runtime JSON, once, never mixed with steps 4-5 |
+| around 2-5 | =/proc/stat=, =/proc/loadavg=, =/proc/interrupts= (=hailo=), =chronyc tracking=, link speed | steal, load, interrupt count, clock offset, before and after |
+Fixed and recorded: =--power-mode performance=, =--sampling-period 1100=, =--averaging-factor 256=, batch
+size 1, power sensor (=OVERCURRENT_PROTECTION=). Input: the model's probe set written as raw uint8
+(=frames.npy= -> =.bin=, N x H x W x 3); real frames and random data gave the same FPS and power on RTMPose
+E2 (76.90 vs 76.91 FPS, 1.182 vs 1.181 W), real frames are used for fidelity to the deployment.
+Derived: median of the repeats; chip energy per frame = average power / streaming FPS; the same with
+idle power subtracted. Time: about 3.5 min per HEF.
+First reading (format check, VM 102 busy, not a result): RTMPose E2, 4 contexts: 76.9 FPS hw_only =
+streaming, chip latency 12.6 ms, overall 12.9 ms, 1.18 W, 51 C. FPS x latency = 0.97: no overlap between
+frames, consistent with a context-switch-bound multi-context network (hypothesis, to test across 2-8
+contexts).
+** 3.8 Identity in every record (D10)
+Each platform has its own Hailo-8 module; a result names the host, the module and the model it came
+from, so VM, board and module differences can be separated afterwards. Collected by =bench_resolve= (and
+=edgecheck=), stored in =bench.json= under =identity=:
+| Block | Fields | Source |
+|-------+--------+--------|
+| platform | name (=edgesim= / =upboard=), hostname, virtualization, DMI board vendor / name / product, BIOS version | target, =systemd-detect-virt=, =/sys/class/dmi/id/*= (readable fields only) |
+| CPU and memory | model name, flags (AVX present or not, flags hash), cores, memory total, kernel, distribution | =/proc/cpuinfo=, =/proc/meminfo=, =uname=, =/etc/os-release= |
+| storage | device and model under the scratch directory, rotational flag | =/sys/block/*= |
+| PCIe | BDF, current link speed and width | sysfs |
+| accelerator module | serial number, part number, product name, architecture, firmware version, control protocol version | =hailortcli fw-control identify= |
+| accelerator software | =hailo_pci= driver version, =libhailort= / =hailortcli= version, =hailo_platform= version | sysfs / =modinfo=, =hailortcli --version=, =importlib.metadata= |
+| measurement settings | power sensor, power mode, sampling period, averaging factor, telemetry level, active observers | the run |
+| model | compile record key, HEF sha256, model name, optimize key, resolved tag (D12), level, ratio, contexts (=parse-hef= and =compile.json=), input / output names, shapes, formats, quantization (scale, zero point per output), split key, =tail.onnx= sha256 | records, =parse-hef=, HEF |
+| run | pipekit commit, bundle id, contract key, attempt, venv package versions, UTC windows, chrony offsets | bundle, =attempt.json= |
+Record key: HEF sha256, input set sha256s, tail sha256, params, platform *and module serial* (changed
+from "serial in the record only": the module cross-check runs both modules on one platform).
+VM 103 module: =HLLWMB0214600100= (HM218B1C2LA, firmware 4.24.0, "extended context switch buffer").
+** 3.9 Telemetry levels and observers (D11)
+| Level | What runs | Used for |
+|-------+-----------+----------|
+| T0 | timestamps in the runner only (=monotonic_ns= at step boundaries) | headline latency and FPS |
+| T1 | T0 + a separate sampler process on the device: =/proc=, =/sys=, one sample per 1 s (decide: 1 s or 5 s) | standard runs |
+| T2 | T1 + HailoRT chip power and temperature | energy per frame |
+| T3 | HailoRT runtime profiler | separate profiling runs only |
+Every Python mode runs at T0 and at T2 back to back; the record keeps both and their difference in FPS and
+p50 / p95. Within run-to-run noise: T2 numbers stand; otherwise T0 is the headline and T2 gives power only.
+| Observer | Sees | Cost to the run | Board |
+|----------+------+-----------------+-------|
+| A. runner (self) | step timestamps, frames, keypoints | negligible | yes |
+| B. sampler process (self) | =/proc=, =/sys=, chip power / temperature | small; measured by T0 vs T2 | yes |
+| C. Proxmox host | QEMU vCPU thread time, host contention, VFIO interrupts, host RAPL | none inside the guest | no |
+| D. VM 102 over SSH | only what it runs inside the guest | like B, plus network wake-ups | not used during timed windows |
+Self-observation (A + B) is the standard: the same on VM 103 and the board. C is an optional cross-check
+on VM 103 (decide): a few read-only shell lines on the host (production node: no packages), joined by UTC.
+On the board the external counterpart is the PoE port reading (section 9). VM 102 builds, copies and
+ingests; it never observes a timed window.
 
 * 4. Experimental controls on VM 103
 | Control | How |
 |---------+-----|
 | one VM at a time | standing rule; VM 102 heavy jobs (compiles, sweeps) off during edge timing runs |
 | fixed cores | VM 103 pinned to host cores 16-19 (=affinity=) |
-| warm-up | discard the first N frames / seconds of each run |
-| repeats | several runs per HEF; report median and spread |
-| idle baseline | chip power and CPU idle before each HEF |
+| warm-up | discard the first N frames / seconds of each run; chip mode: one 5 s =benchmark= |
+| repeats | 3 runs of 15 s per tool and mode (D9); report median and spread |
+| idle baseline | chip power (=measure-power --duration 20=) and CPU idle before *every* HEF (D9) |
 | environment snapshot | versions, link speed, CPU flags, =cpulimit=, steal time recorded with every result |
 | platform in the identity | a result names its platform (=edgesim= or =upboard=), so a VM result is never mistaken for a board result |
 | module in the record | the Hailo-8 serial number (=hailortcli fw-control identify=) is recorded with every result; VM 103's module: =HLLWMB0214600100= |
+| clock sync | chrony on the edge host and on any host that logs power; offsets recorded with the result |
 
 * 5. Packaging: a bundle, like the HPC
 ** 5.1 Why
-- No git checkout on the edge: the package carries the code at a commit (=git archive HEAD=), the inputs
-  and the launch script, with =SHA256SUMS=; results come back with their own sums and are ingested into
-  the ledger on VM 102. Same reasons as the HPC: reproducibility, integrity, one format.
-- The edge has no reason to reach the internet: the Python environment is installed from a wheelhouse
-  built on VM 102 (section 7).
+- No git checkout on the edge: the package carries the code at a commit (=git archive HEAD= of
+  =setup/pipekit=), the inputs and the launch script, with =SHA256SUMS=; results come back with their own
+  sums and are ingested into the ledger on VM 102. Same reasons as the HPC: reproducibility, integrity,
+  one format.
+- The edge has no reason to reach the internet: the Python environment is installed once per HailoRT
+  version from a wheelhouse built on VM 102 (section 7); it plays the role the =.sif= image plays on the
+  HPC. Bundles change per run; the venv rarely.
+- Inputs shared by several contracts (the same clip for every HEF) are stored once per bundle
+  (=build_bundle= merges inputs by path).
 ** 5.2 Flow
 #+begin_example
 VM 102                                             VM 103 (later: the board)
-  compile records (.hef)                             ~/bundles/<id>/
-  pipekit bench-plan  -> ledger (bench contracts)      launch.sh: check sums, run tasks one at a time
-  pipekit bundle --target targets/edgesim.yaml         per task: resolve -> chip -> pipeline -> compare -> record
-  rsync -> edgesim:~/bundles/                          results/<contract_key>/ ... DONE last
+  clip-build (clips/<key>/)                          ~/bundles/<id>/
+  compile records (.hef)                             launch.sh: check sums, run tasks one at a time
+  pipekit edgecheck-plan / bench-plan -> ledger      per task: resolve -> chip -> run modes -> record
+  pipekit bundle --target targets/edgesim.yaml       results/<contract_key>/ ... DONE last
+  rsync -> edgesim:~/bundles/
   rsync <- results;  pipekit ingest  -> ledger, /data/bench/<model>/<record>/
+  pipekit bench-eval: FP32 + emulator comparison, 3D, jitter, plots
 #+end_example
 ** 5.3 Proposed pipekit pieces (to design in detail before code)
 | Piece | Content |
 |-------+---------|
-| =workflows/bench/plan.py= | =bench-plan --record <compile_key> ... --frames <set> --platform edgesim= -> one contract per HEF; =register_inputs("bench")=: HEF, =compile.json=, =tail.onnx=, =split.json=, =optimize.json=, frames + =calib.json=, reference file |
-| =workflows/bench/stages.py= | =bench_resolve= (hashes, HailoRT version vs the compile's DFC pairing, =/dev/hailo0=, link speed), =bench_chip= (=hailortcli=, parsed best-effort like =dfc_log=), =bench_pipeline= (HailoRT Python API + tail + decode, timestamps, per-frame keypoints), =bench_compare= (metrics against references), =bench_record= (=bench.json= last) |
-| =models/bench.py= | =BenchParams= (compile key, frames, repeats, warm-up, platform), telemetry, =BenchRecord= |
-| =hailo/hailort.py= | HailoRT helpers (versions, device identify, link speed); imports =hailo_platform= lazily |
-| =targets/edgesim.yaml=, later =targets/upboard.yaml= | declared host (no GPU; tag =hailo8=), runtime (venv path), launcher (local, sequential) |
-| reference builder on VM 102 | FP32 and emulator keypoints for the bench frames (from =kpt_probe='s functions) |
+| =workflows/bench/plan.py= | =bench-plan --record <compile_key> ... --clip <set> ... --probe <set> --platform edgesim [--modes ...]= -> one contract per HEF and platform; =register_inputs("bench")=: HEF, =compile.json=, =split.json=, =tail.onnx=, clip sets + =calib.json=, probe set + =calib.json=; FP32 ONNX only with the =cpu= mode |
+| =workflows/bench/stages.py= (edge) | =bench_resolve= (hashes, HailoRT version vs the compile's DFC pairing, =/dev/hailo0=, link speed, module serial), =bench_chip= (=hailortcli= benchmark and runtime profiler, parsed best-effort like =dfc_log=), =bench_run= (modes of section 3.2: HailoRT Python API + tail + decode, step timestamps, chip power / temperature samples, per-frame keypoints; hardware cut tensors on the probe frames), =bench_record= (=bench.json= last) |
+| =bench-eval= (VM 102 command) | HEF keypoints vs FP32 on the clips; hardware vs emulator on the probe frames (tolerance check, the role the =dfc_to_cut= layout gate had); inverse mapping, depth, 3D error, jitter (section 8) |
+| =models/bench.py= | =BenchParams= (compile key, clips, probe set, modes, repeats, warm-up, platform, =cpu_engine=), telemetry, =BenchRecord= |
+| =hailo/hailort.py= | HailoRT helpers (versions, device identify, link speed, power / temperature sampling); imports =hailo_platform= lazily |
+| =workflows/edgecheck/= | section 10 |
+| =workflows/calib/clip.py= (VM 102) | =clip-build= (section 8.6) |
+| =targets/edgesim.yaml=, later =targets/upboard.yaml= | declared host (no GPU; tag =hailo8=), runtime (=kind: venv=, no =dfc_bin=), launcher (local, =parallel: 1=, scratch on the bundle's filesystem) |
+Bench record outputs: =bench.json=, =keypoints_<clip_key>.npz= (clip item index, keypoints x / y / score,
+step timestamps), =probe_cut.npz=, =telemetry/= samples, the runtime profiler output, =run_windows.json=
+(UTC start and end of every mode, for section 9).
 Open design points:
-- Record key: HEF sha256, frames sha256, tail sha256, HailoRT version, params *and platform*: unlike
-  optimize, the host is part of what a bench result means.
-- HailoRT's output layout and data type (dequantized float32 vs raw) for the cut tensors (verify); the
-  =dfc_to_cut= layout gate's role is taken by a hardware-vs-emulator tolerance check.
-- YOLO models need the YOLO host decode (DFL boxes, keypoints, NMS) that =kpt_probe= does not have yet.
+- Record key: HEF sha256, clip and probe sha256s, tail sha256, HailoRT version, params, platform *and module
+  serial* (section 3.8): unlike optimize, the host and the module are part of what a bench result means.
+- HEF outputs are quantized =UINT8= (=parse-hef=: =FCR(1x48x26)= for RTMPose E2, the same 48 x 26 layout as
+  the DFC emulator, so =dfc_to_cut='s transpose applies). The Python runner asks HailoRT for dequantized
+  float32 output vstreams and records each output's scale and zero point.
+- Names and selection (D12): tag from the optimize record, else the tags file; synthetic records skipped
+  unless asked for.
+- YOLO models need the YOLO host decode (DFL boxes, keypoints, NMS) that =kpt_probe= does not have yet;
+  NMS in numpy so OpenCV stays off the edge.
+** 5.4 Changes the code review found (2026-12-03)
+| Where | Finding | Change |
+|-------+---------+--------|
+| =bundle.load_target=, =RUN_ONE= (=${DFC_BIN:?}=), =task-run --dfc-bin=, =HostSettings.dfc_bin= | DFC is required on every target | optional for targets whose runtime has no DFC (edge) |
+| =capabilities.probe= | the =hailo8= tag is declared in the target YAML, not detected | detect =/dev/hailo0= (and HailoRT) and add the tag; the declared tag only selects contracts at bundle time |
+| =task_run= -> =place= | inputs are hardlinked into scratch on the same filesystem, else copied; =/tmp= may be RAM on the board | edge targets put =launch.scratch= on the bundle's filesystem |
+| =bundle.source_snapshot= | only =setup/pipekit= ships; =capstone_tools= does not | =kpt_probe='s pure parts (=dfc_to_cut=, =match_outputs=, =evaluate=) move into =pipekit/eval/=; =pipeline-batch.pdf= moves out of =pipekit/= |
+| =app.WORKFLOWS= | bench and edgecheck must be listed; =calib.commands= etc. may fail to import on the edge (logged, not fatal) | import audit (7.4) |
+| wheelhouse | VM 102's envs are cp311 (=__pycache__=); the edge runs 3.10 | build with =pip download --python-version 3.10 --only-binary=:all:= |
 
-* 6. Order of work
-1. On VM 103: confirm versions and the device; =hailortcli benchmark= on the three existing HEFs
-   (RTMPose L1, RTMPose E2, RTMW L1) by hand. Quick numbers, and the flags that exist.
-2. Check the Python stack on the edge ISA: =hailo_platform= and ONNX Runtime import and run without AVX
-   (verify: if the ONNX Runtime wheel needs AVX, the tail needs another build or runtime).
-3. Design review of section 5.3; then code with tests (fake device sessions, as for =kpt_probe=).
-4. First bundle to VM 103; ingest; compare against the hand numbers from step 1.
-5. Board: assemble with the second Hailo-8, then the =proxmox_setup.org= checklist (=lspci= link, cpuinfo
-   diff, CPU and =fio= benchmarks, =hailortcli=); same bundles with =--platform upboard=.
+* 6. Order of work and schedule
+Presentation 2026-12-10; project complete by 2026-12-15.
+| When | Work | Where |
+|------+------+-------|
+| Thu 12-03, Fri 12-04 | abstract; VM 103 hand checks (open items 1-3); write =eval_01.yaml=; record eval_01 if possible | VM 103, rig |
+| Fri 12-04, Sat 12-05 | =clip-build= (interim clip from calib_01 T10 if eval_01 is not recorded yet); DFC optional in bundles; Hailo detection in =probe()=; =edgecheck=; first bundle to VM 103 | VM 102 -> 103 |
+| Sat 12-05, Sun 12-06 | bench v1 (RTMPose L1, RTMPose E2, RTMW L1; modes =single=, =pipelined=, =paced=; chip power); board assembly; =edgecheck= on the board | both |
+| Mon 12-07, Tue 12-08 | VM 102: FP32 reference and =bench-eval= on the clips; depth join -> mm; jitter; demo video; main chart | VM 102 |
+| Wed 12-09 | rehearsal; buffer | |
+| Thu 12-10 | presentation: VM 103 results labelled "edge proxy"; board numbers if any | |
+| by Tue 12-15 | board runs; board power (optional); =cpu= mode; module cross-check; YOLO if time | board |
+Cut first if late: YOLO (compiles and host decode missing), then the =cpu= mode on VM 103 (keep it for
+the board), then board power.
+Steps that do not depend on the date:
+1. On VM 103: confirm versions and the device; =hailortcli benchmark= on the three existing HEFs by hand.
+2. Check the Python stack on the edge ISA: =hailo_platform= and ONNX Runtime 1.18.0 import and run
+   without AVX (if the ONNX Runtime wheel needs AVX, the tail needs another build or runtime).
+3. Design review of 5.3, 8 and 10; then code with tests (fake device sessions, as for =kpt_probe=).
+4. First bundle to VM 103 (=edgecheck= first); ingest; compare against the hand numbers from step 1.
+5. Board: assemble with the second Hailo-8, then =edgecheck= and the =proxmox_setup.org= checklist (CPU and
+   =fio= benchmarks); same bundles with =--platform upboard=.
 6. Module cross-check: one HEF on each module (both in the same host if practical, or each in its own
    platform with the chip-only benchmark) to bound chip-to-chip differences before VM-vs-board comparisons.
 
@@ -139,77 +278,192 @@ Open design points:
 ** 7.1 System (edge host)
 | Item | Version | Note |
 |------+---------+------|
-| Ubuntu | 22.04.5 | VM 103 kernel 5.15.0-198 (held) |
+| Ubuntu | 22.04.5 | VM 103 kernel 5.15.0-198 (held); same release on the board |
 | HailoRT (=hailortcli=, =libhailort=) | 4.24.0 | paired with DFC 3.34.0; same on VM 103 and the board |
 | =hailort-pcie-driver= (DKMS =hailo_pci=) | 4.24.0 | Secure Boot off; =/dev/hailo0= |
 | Hailo-8 firmware | 4.24.0 | loaded by the driver |
-| Python | 3.10 | system =python3.10= + venv |
-| =bash=, =rsync=, =sha256sum=, =tar=, =pciutils= (=lspci=) | system | bundle checks, link speed |
-| SSH | VM 102 -> VM 103 key (=edgesim=) | already in place |
+| Python | 3.10.12 | system =python3.10= + venv |
+| =python3.10-venv= (+ =python3-pip-whl=, =python3-setuptools-whl=) | 3.10.12-1~22.04.18 | minimized Ubuntu has no =ensurepip=; installed on VM 103 2026-12-05 (snapshot =pre-edge-venv= first); same on the board |
+| =bash=, =rsync=, =sha256sum=, =tar= | system; rsync 3.2.8 | bundle checks; rsync was missing on the minimized VM 103, installed 2026-12-05 |
+| =pciutils= (=lspci=) | system | cross-check only; link speed is read from sysfs |
+| =chrony= | system | clock sync for joining power logs |
+| SSH | VM 102 -> VM 103 key (=edgesim=); later -> board | already in place for VM 103 |
 ** 7.2 Python (edge venv, installed offline from a wheelhouse built on VM 102)
-| Package | Needed by | Note |
-|---------+-----------+------|
-| =hailort= (=hailo_platform=) 4.24.0, cp310 | =bench_pipeline=, =hailo/hailort.py= | wheel from Hailo's developer zone, matching HailoRT exactly |
-| =numpy= | everything numeric | pin to the version on VM 102 |
-| =onnxruntime= (CPU) | host tail | verify it runs without AVX |
-| =PyYAML= | config, targets | |
-| =opencv-python-headless= | only YOLO NMS in =YoloV8PoseModel= (=cv2.dnn.NMSBoxes=) | or replace with a numpy NMS and drop OpenCV from the edge |
-| not needed | DFC, TensorFlow, onnx, onnxsim, torch, depthai | must not be imported on the edge |
-** 7.3 Code files the edge runs (from the bundle's =src/=)
-Known from the repository map and this work; confirm with the audit in 7.4.
+| Package | Version | Needed by | Note |
+|---------+---------+-----------+------|
+| =hailort= (=hailo_platform=) | 4.24.0, cp310 | =bench_run=, =hailo/hailort.py= | wheel from Hailo's developer zone, matching HailoRT exactly; *not yet downloaded* (the Mac has =hailort-5.5.0-cp310=, which does not match the 4.24.0 library and must not enter the wheelhouse) |
+| =numpy= | 1.26.4 | everything numeric | VM 102 pin |
+| =onnxruntime= (CPU) | 1.18.0 | host tail, =cpu= mode | VM 102 pin; verify it runs without AVX |
+| =PyYAML= | 6.0.3 | config, targets | VM 102 pin |
+| not needed | | | DFC, TensorFlow, onnx, onnxsim, torch, depthai, OpenCV (RTMPose / RTMW decode is numpy; YOLO NMS will be numpy) |
+** 7.3 Code files the edge runs (from the bundle's =src/=, which is =setup/pipekit= only)
+Known from the repository and this review; confirm with the audit in 7.4.
 | Path (=setup/=) | Role on the edge |
 |-----------------+------------------|
 | =pipekit/__main__.py=, =pipekit/app.py= | entry point; imports the workflows to register them (optional imports logged, not fatal) |
-| =pipekit/core/cli.py= | =Command=, =RunCommand= / =task-run= path |
+| =pipekit/core/cli.py=, =pipekit/core/bundle_cli.py= | =Command=, =task-run= |
 | =pipekit/core/executor.py= | claims the task's contract, runs the pipeline, writes =attempt.json= |
 | =pipekit/core/ledger.py= | the task's private ledger |
 | =pipekit/core/pipeline.py=, =pipekit/core/stage.py= | stage registry and chaining |
 | =pipekit/core/task.py= | runs one bundle task, exports =results/<key>/= with =DONE= |
-| =pipekit/core/bundle.py= | =register_inputs= (imported by every workflow's plan module) |
+| =pipekit/core/bundle.py= | =register_inputs=, =write_sha256sums= |
 | =pipekit/core/outputs.py= | =place=, =write_outputs= |
 | =pipekit/core/hashing.py= | =sha256_file=, =sha256_json=, =file_fact= |
 | =pipekit/core/proc.py= | =run_logged= (for =hailortcli=) |
-| =pipekit/core/capabilities.py= | =probe()=: host profile, tags (=hailo8=) |
-| =pipekit/core/settings.py= | =load_settings= (env file: =ARTIFACT_ROOT=) |
+| =pipekit/core/capabilities.py= | =probe()=: host profile, tags (=hailo8=, detected) |
+| =pipekit/core/settings.py= | =load_settings= |
 | =pipekit/core/scheduler.py= | imported by plan modules |
 | =pipekit/core/logging_config.py= | logging |
-| =pipekit/models/contract.py=, =settings.py=, =stage.py=, =requirements.py=, =files.py= | core models |
+| =pipekit/models/contract.py=, =host.py=, =settings.py=, =stage.py=, =requirements.py=, =files.py= | core models |
 | =pipekit/models/compile.py= | reading =compile.json= |
-| =pipekit/models/calib.py= | reading the frames' =calib.json= |
-| =pipekit/models/inference.py= | =ModelSpec=, =LAYOUTS= |
-| =pipekit/models/kpt_eval.py= | result fields reused by the bench record |
-| =pipekit/models/bench.py= (new) | bench params, telemetry, record |
-| =pipekit/eval/metrics.py= | fidelity metrics (numpy only) |
+| =pipekit/models/calib.py=, =pipekit/workflows/calib/store.py= | =verify_set= for the clip and probe frames (=store= imports numpy lazily) |
+| =pipekit/models/inference.py= | =LAYOUTS=, =LAYOUT_SIZE= |
 | =pipekit/inference/onnx_pose.py= | =simcc_decode=; later YOLO decode |
-| =pipekit/workflows/calib/store.py= | =verify_set= for the frames |
-| =pipekit/workflows/bench/= (new) | plan, stages, record |
+| =pipekit/models/bench.py= (new) | bench params, telemetry, record |
+| =pipekit/workflows/bench/= (new) | plan, edge stages |
+| =pipekit/workflows/edgecheck/= (new) | section 10 |
 | =pipekit/hailo/hailort.py= (new) | HailoRT helpers |
-| =pipekit/targets/edgesim.yaml= (new) | the edge target |
-| =capstone_tools/kpt_probe.py= | *not* on the edge: its reusable parts (=dfc_to_cut=, =match_outputs=, =evaluate=) move into =pipekit/eval/= when the bench workflow is built |
-| =tests/test_bench_*.py= (new) | fake HailoRT device, record keys, inputs list |
+| =pipekit/targets/edgesim.yaml=, =upboard.yaml= (new) | the edge targets |
+| VM 102 only | =pipekit/eval/metrics.py=, =models/kpt_eval.py=, =bench-eval=, =clip-build=, =capstone_tools/= |
+| =tests/test_bench_*.py=, =test_edgecheck.py=, =test_clip_*.py= (new) | fake HailoRT device, record keys, inputs list, clip items and inverse mapping |
 ** 7.4 Import audit (before the first edge bundle)
-The bundle ships the whole =src/=, but the edge venv has only section 7.2. Every module the edge imports at
-start-up must import with that set. On VM 102, in a scratch venv with exactly the 7.2 packages:
+The bundle ships the whole =setup/pipekit=, but the edge venv has only section 7.2. Every module the edge
+imports at start-up must import with that set. On VM 102, in a scratch venv with exactly the 7.2 packages:
 #+begin_src sh
 python -X importtime -m pipekit --help 2> /tmp/importtime.txt; tail -20 /tmp/importtime.txt
 python -m pipekit --help                  # app.py logs any workflow whose import failed
 grep -rnE "^(import|from) " pipekit --include=*.py | grep -vE "from (\.|pipekit)|import (json|os|sys|re|time|math|shutil|hashlib|argparse|logging|dataclasses|pathlib|typing|subprocess|socket|platform|fcntl|uuid|datetime|contextlib|abc|enum|collections|itertools|functools|traceback|resource|tempfile)" | sort -u
 #+end_src
 The last line lists every top-level import of a third-party package; each must be in 7.2 or be moved
-inside the function that needs it.
+inside the function that needs it. Later: the same check as a test.
 
-* 8. Open items
-- [ ] VM 103: =hailortcli --version=, =scan=, =fw-control identify=, =benchmark --help= / =run --help=.
-- [ ] VM 103: ONNX Runtime and =hailo_platform= import and run without AVX.
-- [ ] Hand benchmark of the three existing HEFs (RTMPose L1 / E2, RTMW L1).
-- [ ] Compile the YOLO records from the sweep (L0-L4) so they can be benchmarked.
-- [ ] Design review of 5.3; then code and tests.
-- [ ] Board: assembly with the second Hailo-8, M.2 slot type and length, cooling (8.65 W TDP), inline power
-      meter, PCIe link check; record the second module's serial number.
-- [ ] Module cross-check (order of work, step 6).
+* 8. Evaluation clips (jitter)
+** 8.1 Why the probe set is not enough
+The probe set is 32 sparse frames from calib_01 take 10. Jitter needs consecutive frames with their
+timing; 3D error needs each frame's identity (to find its depth frame) and the preprocessing that made
+it (to map keypoints back to the camera image).
+** 8.2 Source takes
+- *Thesis results*: eval_01 (12 takes, facings F and D, front camera primary; protocol section 6). Not
+  recorded yet: =eval_01.yaml= and the session are on the critical path.
+- *Interim, for the pipeline shakedown and the presentation demo only*: calib_01 take 10 (probe take,
+  facing D, turns). It never fed calibration, so it is disjoint from the calibration set; its 32 probe
+  frames lie inside it, which is harmless (the probe set is not calibration data). Never reported as a
+  thesis number.
+- Every take has at least about 2 s of standing still (protocol 3.1): the zero-motion jitter reference.
+** 8.3 Clip set format
+A third role in the existing store: =ROLE_DIRS= gains ="clip": "clips"=, so a clip is
+=ARTIFACT_ROOT/clips/<set_key>/frames.npy= + =calib.json= (=CalibSet=, content-addressed, marker last).
+- One clip = one take, one camera, one model input (letterbox size or crop size), a contiguous range of
+  decoded frames =[first, last]= (decoded frame n == =rgb.csv= idx n, =decode.py=).
+- =items=, one per frame: =session=, =take=, =camera=, =frame= (idx), =seq=, =ts_dev=, =ts_host=, and for
+  top-down models =box= and =box_source= (=detector= | =carried=). A camera drop shows as a =seq= gap;
+  no decoded frame is skipped.
+- =preprocessing=: as =build.preprocessing_record= (kind, size, pad or padding, interp, OpenCV version,
+  detector sha256), plus =source_size= (upright 720x1280) and the take's =rotation=.
+- Range (decide): the whole take after the walk trim (simple), or still segment + M1-M5 once
+  segmentation exists.
+- Size per clip (estimate; check the input sizes in the split records):
+  | Model input | 60 s take, 1,800 frames | trimmed, ~1,050 frames |
+  |-------------+-------------------------+------------------------|
+  | 256x192 (RTMPose) | ~265 MB | ~155 MB |
+  | 384x288 (RTMW) | ~600 MB | ~350 MB |
+  | 640x640 (YOLO) | ~2.2 GB | ~1.3 GB |
+  YOLO clips are why bundles should carry few takes at a time, or a frame range per take.
+** 8.4 Crop boxes (D2)
+- VM 102's FP32 detector (=workflows/calib/detect.py=, the same as the calibration sets) on every frame;
+  box padding 1.25 as in =topdown_crop=.
+- A frame where the detector finds no person keeps the previous box (=box_source: carried=); counted in
+  the record.
+- (decide) Per-frame box (default; what a deployment does) or one fixed box per clip (the union of the
+  detected boxes) as a control that removes detector-induced crop motion. FP32 jitter includes crop
+  motion either way; the HEF-minus-FP32 difference does not depend on it, because both see the same crops.
+** 8.5 From model keypoints to millimetres (VM 102)
+1. Model pixels -> upright frame pixels: letterbox =p = (p_model - pad) / scale=; crop: invert the
+   =topdown_crop= affine from the item's box.
+2. Upright -> sensor orientation: undo the take's rotation (=cw= / =ccw=). The depth map is stored in
+   sensor orientation, aligned to CAM_A.
+3. Sensor pixels -> depth pixels: x 0.5 (depth 640x360, RGB 1280x720; =record.py=).
+4. RGB frame -> depth frame: pair by =ts_dev= (=depth.csv=).
+5. Depth + factory intrinsics (=calib.json= of the camera) -> (x, y, z) in mm. Depth near limb edges is
+   unreliable (proposal, Phase 4): sample a small neighbourhood (decide: median of valid pixels).
+** 8.6 Jitter (VM 102; exact definition to decide)
+- Per joint: velocity =v_t = (p_t - p_{t-1}) / (ts_dev_t - ts_dev_{t-1})=, in 2D (pixels) and 3D (mm);
+  using =ts_dev= keeps dropped frames honest.
+- Jitter = variance of velocity (the proposal's metric), reported separately for the still segment
+  (pure jitter: true motion is zero) and the dance segments; FP32 and every HEF on the same frames.
+- Codec control (proposal): FP32 jitter spectrum checked for a peak at the 1 Hz keyframe rate.
+- =clip-build= (VM 102): reuses =decode.iter_frames=, =prep.letterbox= / =topdown_crop=, =PersonDetector=
+  and =store.write_set=; joins =rgb.csv= for =seq= / =ts_dev= / =ts_host=.
+
+* 9. Power (D5)
+- *Chip*: the Hailo-8 module's own sensor, through HailoRT, sampled during every mode. Always recorded.
+- *Board (optional)*: an external log, one row per reading: UTC time, watts, source. Possible sources:
+  - the PoE switch's per-port reading (TP-Link model to confirm; the Cisco Catalyst C1300 is another
+    option, per-port PoE power over its CLI or SNMP, verify), polled from VM 102 or the Mac;
+  - an inline meter read from the Mac.
+  The board itself does nothing extra: the runner only writes =run_windows.json= (UTC start / end of
+  idle, warm-up and each mode). VM 102 joins the two by time.
+- Windows long enough for a slow-updating reading: at least 60 s idle and 60 s per mode (estimate; set
+  from the source's refresh rate).
+- Energy per frame = mean watts in the =pipelined= window / FPS; also reported with idle subtracted; the
+  =paced= window gives power at camera rate.
+- Board power includes PoE conversion losses; it is never mixed with chip power.
+
+* 10. edgecheck: what can this host run?
+A small bundleable workflow, the first task on any edge host; it also proves the bundle path end to end.
+Stages: =edgecheck_probe= -> =edgecheck_record= (=edgecheck.json=, marker last). No =hailo8= requirement:
+it must run to report what is missing.
+| Check | Source | Failing it means |
+|-------+--------+------------------|
+| CPU model, flags (AVX present or not), cores | =/proc/cpuinfo= | info; flags compared with VM 103 |
+| memory, free disk at scratch | =/proc/meminfo=, =statvfs= | fail if below the bench requirements |
+| Python version; every 7.2 package imports, at the pinned version | =importlib.metadata= | fail |
+| ONNX Runtime runs a tiny graph without AVX | a test session | fail (the tail cannot run) |
+| =/dev/hailo0=; HailoRT, driver, firmware versions; module serial | HailoRT API, =hailortcli fw-control identify= | fail if missing or not 4.24.0 |
+| PCIe link speed and width | sysfs | info (Gen3 x2 on VM 103; Gen2 x2 expected on the board) |
+| RAPL, thermal zones, CPU frequency, throttle counters | =/sys/class/powercap=, =/sys/class/thermal=, =/sys/devices/system/cpu= | info: decides which telemetry the bench records |
+| clock sync | =chronyc tracking= | warn |
+Run first on VM 103: its result is the reference for "pass".
+
+* 11. Presentation (2026-12-10) and what each slide needs
+| Slide | Needs | Section |
+|-------+-------+---------|
+| opening clip: the same seconds of dance, FP32 skeleton beside INT8 | one clip; FP32 keypoints (VM 102); HEF keypoints (edge); inverse mapping; a renderer on VM 102 | 8 |
+| main result: mm error against energy per frame, one dot per model and setting | depth join, 3D error, chip energy per frame (board if available) | 8.5, 9 |
+| rig, models, sweep | existing docs | |
+| jitter trace of one joint (an ankle) over time, FP32 vs INT8 | clip with =ts_dev= | 8.6 |
+| latency p50 / p95 | =single= and =paced= modes | 3.2 |
+| power as energy per frame (W / FPS) | =pipelined= mode | 9 |
+With three compiled HEFs (RTMPose L1, RTMPose E2, RTMW L1) the main chart has three dots plus FP32.
+
+* 12. Open items
+- [X] VM 103: =hailortcli --version=, =scan=, =fw-control identify=, =benchmark --help= / =run --help=; the
+      runtime-profiler option (2026-12-05: HailoRT 4.24.0, Gen3 x2, 0 AVX, flags in 3.7).
+- [X] VM 103: =rsync=, =python3.10-venv= (2026-12-05).
+- [ ] Download =hailort-4.24.0-cp310-cp310-linux_x86_64.whl=; build the cp310 wheelhouse.
+- [ ] VM 103: ONNX Runtime 1.18.0 and =hailo_platform= import and run without AVX (needs the wheelhouse).
+- [ ] Chip mode (3.7) over every real HEF, once VM 102 is idle.
+- [X] Write =eval_01.yaml=; record eval_01 (2026-12-04).
+- [ ] (decide) Sampler interval (3.9); host observer on VM 103 (3.9).
+- [ ] (decide) Clip range (8.3), per-frame vs fixed box (8.4), depth sampling (8.5), jitter definition (8.6).
+- [ ] Design review of 5.3, 8 and 10; then code and tests.
+- [ ] Code changes of 5.4.
+- [ ] Compile the YOLO records from the sweep (L0-L4) so they can be benchmarked (after 12-10).
+- [ ] Board: assembly with the second Hailo-8, M.2 slot type and length, cooling (8.65 W TDP), PCIe link
+      check; record the second module's serial number.
+- [ ] Power source for the board: TP-Link model (or the C1300 port, or a meter on the Mac); its refresh rate.
+- [ ] Module cross-check (section 6, step 6).
 - [ ] =proxmox_setup.org=: close "Decide on 2nd Hailo-8" (bought).
 - [ ] Calibrate VM 103 =cpulimit= and disk throttles against the board (=proxmox_setup.org=).
 
 * Change Log
 - 2026-12-03: first version (plan).
 - 2026-12-03: two Hailo-8 modules (one per platform); module serial recorded; cross-check added.
+- 2026-12-03: decisions D1-D8 (section 3.0); run modes; added telemetry (runtime profiler, chip power during
+  runs, interrupts, AER, sysfs link speed, clock state); evaluation clips (section 8); optional board
+  power (section 9); edgecheck (section 10); presentation mapping (section 11); code-review findings
+  (5.4); comparisons moved to VM 102; OpenCV off the edge; version pins; schedule to 12-10 / 12-15.
+- 2026-12-05: VM 103 checked by hand; D9-D12; chip mode protocol (3.7) from the verified =hailortcli= flags;
+  identity block (3.8), module serial in the record key; telemetry levels and observers (3.9); power
+  sensor and overcurrent note; HEF output format; =rsync= and =python3.10-venv= on VM 103; HailoRT 5.5.0
+  wheel ruled out. Schedule: see remaining_work_plan_2026-12-05.org.
