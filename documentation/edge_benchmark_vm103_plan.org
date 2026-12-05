@@ -190,6 +190,11 @@ ingests; it never observes a timed window (it could only observe by running comm
 | energy (context only) | chip power (HailoRT) | host package energy (RAPL), whole machine |
 If the two sides agree within a tolerance set from the first runs, the self-reported telemetry is
 trusted, and the same method then stands alone on the board.
+Interrupt counters live with one opening of the device, on both sides (2026-12-05: host IRQ 305
+=vfio-msi[0](0000:01:00.0)= appears only during a run; guest IRQ 45 =hailo= restarted between =benchmark=
+modes). So: look lines up by name, never by IRQ number; sum increases and treat a drop as a restart; in
+Python modes the runner opens the device once per repeat and reads the counter after opening and before
+closing; in chip mode (=hailortcli= opens the device itself) interrupts come from the host only.
 
 * 4. Experimental controls on VM 103
 | Control | How |
@@ -248,6 +253,9 @@ Open design points:
   float32 output vstreams and records each output's scale and zero point.
 - Names and selection (D12): tag from the optimize record, else the tags file; synthetic records skipped
   unless asked for.
+- The cut shape comes from the split record, not from =tail.onnx=: the RTMPose tail's input (=633=) is
+  declared without a shape (2026-12-05). Later: the split workflow writes input shapes into the tail.
+- The target names its environment ID (section 7.2); =launch.sh= refuses to run under another venv.
 - YOLO models need the YOLO host decode (DFL boxes, keypoints, NMS) that =kpt_probe= does not have yet;
   NMS in numpy so OpenCV stays off the edge.
 ** 5.4 Changes the code review found (2026-12-03)
@@ -301,11 +309,22 @@ Steps that do not depend on the date:
 ** 7.2 Python (edge venv, installed offline from a wheelhouse built on VM 102)
 | Package | Version | Needed by | Note |
 |---------+---------+-----------+------|
-| =hailort= (=hailo_platform=) | 4.24.0, cp310 | =bench_run=, =hailo/hailort.py= | wheel from Hailo's developer zone, matching HailoRT exactly; *not yet downloaded* (the Mac has =hailort-5.5.0-cp310=, which does not match the 4.24.0 library and must not enter the wheelhouse) |
+| =hailort= (=hailo_platform=) | 4.24.0, cp310 | =bench_run=, =hailo/hailort.py= | Hailo developer zone; sha256 =f0ebe04e...8c3e=; in =local.lock= (the Mac's =hailort-5.5.0= wheel does not match the 4.24.0 library) |
+| =netifaces= | 0.11.0, cp310 | required by =hailort= | no wheel on PyPI; built once on VM 102 (uv Python 3.10.22), sha256 =b36be753...d408=; in =local.lock= |
+| =argcomplete=, =contextlib2=, =future=, =netaddr= | 3.8.0, 21.6.0, 1.0.0, 1.3.0 | required by =hailort= | =edge.lock= |
 | =numpy= | 1.26.4 | everything numeric | VM 102 pin |
-| =onnxruntime= (CPU) | 1.18.0 | host tail, =cpu= mode | VM 102 pin; verify it runs without AVX |
+| =onnxruntime= (CPU) | 1.18.0 | host tail, =cpu= mode | runs the RTMPose tail without AVX (2026-12-05: 0.44 ms p50) |
+| =protobuf= | 3.20.3 | =onnxruntime= | pinned as in =onnx-tools=, where the splits were verified |
 | =PyYAML= | 6.0.3 | config, targets | VM 102 pin |
+| others | coloredlogs 15.0.1, flatbuffers 25.12.19, humanfriendly 10.0, mpmath 1.3.0, packaging 26.4, sympy 1.14.0 | =onnxruntime= | =edge.lock= |
 | not needed | | | DFC, TensorFlow, onnx, onnxsim, torch, depthai, OpenCV (RTMPose / RTMW decode is numpy; YOLO NMS will be numpy) |
+Locks and environment (2026-12-05): =edge.lock= (=uv pip compile edge.in --python-version 3.10
+--python-platform x86_64-manylinux_2_28 --generate-hashes=) + =local.lock= (two local wheels with sha256);
+wheelhouse 16 wheels, 45 MB, =SHA256SUMS=. Install: =python3 -m venv ~/envs/edge-<ID>=, then =pip install
+--no-index --find-links <wheelhouse> --require-hashes -r edge.lock -r local.lock=. Environment ID = first 12
+hex of sha256(=edge.lock= + =local.lock=): =94f7f312f9c9= on VM 103.
+Version note: the FP32 references run in =torch-cuda= (ONNX Runtime 1.32.0, numpy 2.4.6), the edge in 1.18.0 /
+1.26.4; records carry their versions; one check that the tail agrees across them.
 ** 7.3 Code files the edge runs (from the bundle's =src/=, which is =setup/pipekit= only)
 Known from the repository and this review; confirm with the audit in 7.4.
 | Path (=setup/=) | Role on the edge |
@@ -451,9 +470,14 @@ With three compiled HEFs (RTMPose L1, RTMPose E2, RTMW L1) the main chart has th
       runtime-profiler option (2026-12-05: HailoRT 4.24.0, Gen3 x2, 0 AVX, flags in 3.7).
 - [X] VM 103: =rsync=, =python3.10-venv= (2026-12-05).
 - [X] Download =hailort-4.24.0-cp310-cp310-linux_x86_64.whl= (2026-12-05).
-- [ ] Build the cp310 wheelhouse.
-- [ ] Host observer script (3.9); host checks: QEMU threads, =schedstat=, =vfio-msi= interrupts, RAPL.
-- [ ] VM 103: ONNX Runtime 1.18.0 and =hailo_platform= import and run without AVX (needs the wheelhouse).
+- [X] Build the cp310 wheelhouse; environment =edge-94f7f312f9c9= on VM 103 (2026-12-05).
+- [X] Host checks: QEMU threads, =schedstat=, =vfio-msi= interrupts, RAPL (2026-12-05).
+- [ ] Host observer script (3.9).
+- [X] VM 103: ONNX Runtime 1.18.0 and =hailo_platform= import and run without AVX (2026-12-05).
+- [ ] Commit =setup/edge/= (=edge.in=, =edge.lock=, =local.lock=, =build_wheelhouse.sh=, =install_env.sh=);
+      wheelhouse to =/data/edge_wheelhouse/=.
+- [ ] Check: RTMPose tail under ONNX Runtime 1.18 vs 1.32, same input.
+- [ ] Split workflow: write input shapes into =tail.onnx= (new splits only).
 - [ ] Chip mode (3.7) over every real HEF, once VM 102 is idle.
 - [X] Write =eval_01.yaml=; record eval_01 (2026-12-04).
 - [ ] (decide) Clip range (8.3), per-frame vs fixed box (8.4), depth sampling (8.5), jitter definition (8.6).
@@ -480,3 +504,7 @@ With three compiled HEFs (RTMPose L1, RTMPose E2, RTMW L1) the main chart has th
   wheel ruled out. Schedule: see remaining_work_plan_2026-12-05.org.
 - 2026-12-05: T1 counters at window boundaries only; host observer on VM 103 decided, with a self vs host
   agreement check; idle power reading; HailoRT 4.24.0 wheel downloaded.
+- 2026-12-05: interrupt counters per device opening (3.9); cut shape from the split record and the
+  environment ID check (5.3); edge Python layer complete (7.2: locks, netifaces, environment
+  =edge-94f7f312f9c9=, version note). Analysis: vm103_edge_proxy_analysis_2026-12-05.org; design:
+  edge_bench_design_overview.org.
