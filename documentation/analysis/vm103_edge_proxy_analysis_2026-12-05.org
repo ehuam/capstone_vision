@@ -1,0 +1,121 @@
+#+TITLE: VM 103 as an edge proxy: what was checked, what was measured, what it means (2026-12-05)
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-12-05 Sat>
+#+FILETAGS: :edge:vm103:hailort:analysis:telemetry:compatibility:
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+The analysis of the hand checks on VM 103 before any benchmark code: whether the proxy can run what the
+board will run, what the Hailo tools report, the first chip readings, and how the machine can be observed
+without disturbing it. Timeline and commands: [[file:claude/session_log_2026-12-05.org]]. Design that follows
+from it: [[file:claude/edge_bench_design_overview.org]].
+*Every number here is provisional*: one HEF (RTMPose E2), short runs, VM 102 compiling on the same host.
+They describe the tools and set expectations; they are not results.
+
+* 1. Compatibility: can the edge stack run on VM 103 as it will on the board?
+| Layer | VM 103 | Needed for the board | Status |
+|-------+--------+----------------------+--------|
+| CPU instruction set | edge ISA (Westmere base + SHA-NI), 0 AVX, 4 cores | the same software must run on the N4200 | verified: every package imports and the tail runs |
+| OS | Ubuntu 22.04.5, Python 3.10.12, kernel 5.15.0-198 | same release | same packages to install |
+| System packages | =python3.10-venv=, =rsync= added (minimized install lacked both) | same two packages | listed in the plan (7.1) |
+| Hailo runtime | HailoRT, =hailo_pci= driver, firmware 4.24.0 | the same two =.deb= files | identical by design |
+| Accelerator | Hailo-8 HM218B1C2LA, serial =HLLWMB0214600100=, Gen3 x2 | a second module, likely Gen2 x2 | identity recorded per result |
+| Python | environment =edge-94f7f312f9c9=: 16 wheels, offline, hash-checked | the same wheelhouse and locks | reproducible by construction |
+| Host tail | ONNX Runtime 1.18.0 runs the RTMPose tail, 0.44 ms p50 | runs on the N4200 (slower) | verified on the proxy ISA |
+Reading: nothing in the software stack depends on the VM. What differs on the board is hardware: clock and
+microarchitecture, memory, PCIe generation, storage, cooling, and the module itself.
+
+* 2. What the Hailo tools give
+| Tool | Gives | Does not give |
+|------+-------+---------------|
+| =parse-hef= | contexts, input / output names, shapes, formats | timing |
+| =measure-power --duration= | idle chip power, min / average / max | anything with a network loaded |
+| =benchmark --csv= | streaming and hw_only FPS, chip latency, power min / average / max | overall latency (empty column), temperature |
+| =run --measure-latency --measure-overall-latency --measure-power --measure-temp --csv= | chip and overall latency, power, temperature, frames | FPS (empty with latency on; frames / time gives it) |
+| =run collect-runtime-data= | per-context runtime JSON for Hailo's profiler | - |
+Both timing tools accept =--input-files= (raw uint8, N x H x W x 3), so real frames can drive them. Each
+tool fills different columns, so a chip-level characterization needs both.
+
+** 2.1 The power sensor
+- On the M.2 module the default sensor is the *overcurrent-protection* sensor. Measuring power switches the
+  module's overcurrent protection off until the measurement stops; a single measurement restores it, a
+  continuous one keeps it off. The benchmark code must stop every power measurement, also on failure.
+- About one reading per 574 ms at the defaults (sampling period 1100, averaging 256): about 26 readings in
+  a 15 s window. Idle readings were identical over 17 samples: the sensor's step is coarse.
+
+* 3. First readings: RTMPose E2 (4 contexts)
+| Quantity | Value |
+|----------+-------|
+| FPS, hw_only / streaming | 76.91 / 76.91 |
+| chip latency (=benchmark=, =run=) | 12.61 / 12.55 ms |
+| overall latency (=run=, includes host transfer) | 12.87 ms |
+| chip power under load | 1.18 W (min 1.17, max 1.19) |
+| chip power idle | 0.895 W |
+| chip temperature | 51.4 C (51.2-51.6) |
+| energy per frame, total / above idle | about 15.4 mJ / 3.7 mJ |
+| real probe frames vs random input | 76.90 vs 76.91 FPS; 1.182 vs 1.181 W |
+| host tail (ONNX Runtime 1.18, CPU) | 0.44 ms p50, 0.46 ms p95 |
+** 3.1 Reading (hypotheses to test across HEFs)
+- *No gain from streaming*: FPS x latency = 76.9 x 12.6 ms = 0.97. Frames do not overlap on the chip. A
+  network spread over several contexts appears to run them one after another for each frame; context count
+  would then set throughput. The chip mode over HEFs with 2, 3, 4, 5 and 8 contexts tests this.
+- *Low power for a busy chip*: 1.18 W against 2.46 W for the single-context MobileNetV2 smoke test, and only
+  0.29 W above idle. Consistent with a chip that spends much of each frame switching contexts rather than
+  computing.
+- *Input content does not move speed or power* at this resolution (one HEF); real frames are used anyway.
+- *The chip dominates the inference time*: 12.6 ms against 0.44 ms for the tail on the proxy CPU. End to end
+  for RTMPose E2 would be near 13 ms (about 75 FPS), more than twice the camera rate, before decode and
+  preprocessing. The N4200 will be slower than the proxy cores; the tail leaves a wide margin.
+
+* 4. Observing without disturbing
+** 4.1 What each side can see
+| Quantity | Inside VM 103 | From the Proxmox host |
+|----------+---------------+-----------------------|
+| CPU busy time | =/proc/stat= | QEMU vCPU threads' =schedstat= run time |
+| waiting for a CPU | steal in =/proc/stat= | vCPU threads' =schedstat= wait time (lifetime 1.8-5.4 % of run) |
+| device interrupts | =hailo= line in =/proc/interrupts= | =vfio-msi[0](0000:01:00.0)= |
+| energy | chip power (HailoRT) | package energy (RAPL), whole machine |
+** 4.2 Interrupt counters live with one opening of the device
+- Host: no MSI line before a run; =vfio-msi[0](0000:01:00.0)= (IRQ 305) appeared during a run with 2,249.
+- Guest: IRQ 45 =hailo= read 797 at 5 s into a =benchmark=, then 104 at 20 s: the counter restarted when
+  the tool opened the device for its next mode.
+- Consequences: look the line up by name, never by number; sum increases and treat a drop as a restart;
+  in Python modes open the device once per repeat and read the counter after opening and before closing;
+  in chip mode (=hailortcli= opens the device itself) count interrupts from the host only.
+- About two interrupts per frame (797 in about 5 s at 77 FPS): interrupts per frame across HEFs may show
+  context switches (hypothesis).
+** 4.3 The vCPU affinity is a set
+Two vCPUs sat on host core 19 at the moment of reading: =affinity 16-19= allows any of four cores, not one
+core per vCPU. Queueing between them shows up as steal in the guest and as wait time on the host. The
+agreement check measures it per window; one-to-one pinning is a host change to consider only if it is large.
+** 4.4 Why VM 102 does not watch
+VM 102 is a sibling VM: it can only look into VM 103 by running commands inside it, which is the
+interference to avoid. Only the Proxmox host sees VM 103 from outside, at no cost to the guest.
+
+* 5. Findings about the artifacts
+| Finding | Consequence |
+|---------+-------------|
+| HEF outputs are quantized =UINT8=; RTMPose E2 output =FCR(1x48x26)=, the DFC emulator's layout | the Python runner asks HailoRT for dequantized float32 and records scale and zero point; =dfc_to_cut='s transpose applies |
+| =tail.onnx='s input (=633=) carries no declared shape | the cut shape comes from the split record (=[1, 26, 48]=); the split workflow should write input shapes into the tail |
+| two RTMPose compile records carry the literal tag ="None"= | names come from the optimize record or the tags file (D12) |
+| two RTMPose HEFs come from synthetic calibration (11-28) | skipped by default (D12) |
+| =parse-hef= confirms the context count of =compile.json= | a cross-check on every HEF |
+| the reference env (=torch-cuda=) runs ONNX Runtime 1.32 / numpy 2.4.6, the edge 1.18 / 1.26.4 | record versions; one check that the tail agrees across versions |
+
+* 6. Limits of this analysis
+- One HEF, 5 s runs, no repeats.
+- VM 102 was compiling: host contention possible; chip numbers are robust to it, host numbers less so.
+- Random input for most readings; one real-frame comparison.
+- Power is the module's overcurrent sensor, coarse at idle.
+- Proxy hardware: PCIe Gen3 x2 (board: Gen2 x2), E-cores with an edge ISA, NVMe storage, host cooling.
+
+* 7. What it changes
+- Chip mode can be built on =hailortcli= alone, read from CSV files; it needs no Python environment on the
+  device.
+- The Python environment for the end-to-end modes exists and is reproducible on the board.
+- The agreement check between the device's own telemetry and the host is feasible for CPU time, waiting and
+  interrupts.
+- Multi-context behaviour (no overlap, low power) is the first hypothesis for the chip-mode sweep.
+
+* Change Log
+- 2026-12-05: first version.
