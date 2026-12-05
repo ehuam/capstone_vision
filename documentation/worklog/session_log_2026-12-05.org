@@ -1,0 +1,137 @@
+#+TITLE: Session log 2026-12-05: status review, abstract, VM 103 bring-up for benchmarking, edge environment
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-12-05 Sat>
+#+FILETAGS: :edge:vm103:hailort:wheelhouse:telemetry:status:session:
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+Snapshot log: starts where [[file:claude/session_log_2026-12-04_02.org]] ends (34 compiles done; n/m L3/L4 on
+the HPC). Earlier logs are not edited.
+Hosts: VM 102 (=capstone-ws=), VM 103 (=capstone-edgesim=), Proxmox host (=prod-node1=), Mac.
+Results of the VM 103 work: [[file:claude/vm103_edge_proxy_analysis_2026-12-05.org]]. Design and reasons:
+[[file:claude/edge_bench_design_overview.org]]. Plan: [[file:claude/edge_benchmark_vm103_plan.org]].
+
+* 1. Summary
+- Status documents written: what the study has ([[file:claude/evaluation_status_2026-12-05.org]]), against
+  the proposal ([[file:claude/proposal_vs_actual_2026-12-05.org]]), what is left as workflows
+  ([[file:claude/remaining_work_plan_2026-12-05.org]]).
+- Abstract reviewed for over-claims; a revision proposed (title "3D" is the riskiest word).
+- VM 103 brought up for benchmarking: chip tools checked, first chip readings for RTMPose E2, =rsync= and
+  =python3.10-venv= installed, an offline Python environment built from a hashed lock (=edge-94f7f312f9c9=),
+  ONNX Runtime 1.18.0 runs the real tail without AVX.
+- Decisions D9-D12 and the telemetry / observer design recorded in the edge plan.
+
+* 2. Compute status at the start
+| Item | State |
+|------+-------|
+| =compile_yolov8n_pose_640.json= | 11 done, 1 running, 1 pending; later =compile-plan= added 1 (L4 r0.3), run: done |
+| =compile_yolov8m_pose_640.json= | 9 done, 1 running, 3 pending |
+| HPC 141065 (n/m L3) | 6 / 6 =COMPLETED= (n 39-40 min, m about 1 h 48 min) |
+| HPC 141067 (n/m L4) | 0, 1 =COMPLETED= (n 2 h 12 min, m 6 h 14 min); 2 running; 3-5 pending |
+
+* 3. Documents and reviews
+| Item | Outcome |
+|------+---------|
+| Evaluation, proposal comparison, remaining work | three docs in the project (section 1); remaining work organized as pipekit workflows driven by one study file |
+| Abstract and title | defensible as an approach abstract; fixes: RTMPose is body + feet (only RTMW is whole-body); only YOLOv8 is swept over levels x ratios; "fine-tuning levels" -> "higher levels"; add the RTM finding; fidelity vs FP32, latency vs edge CPU; =^M= in the title line; "Accelerators" -> "an Accelerator" |
+
+* 4. VM 103 start warning
+=qm start 103=: "error writing '1' to .../0000:01:00.0/reset: Inappropriate ioctl for device".
+| Check | Result |
+|-------+--------|
+| =lspci -nn -s 01:00.0= | Hailo-8 =1e60:2864= (not the eGPU) |
+| =reset_method= | empty |
+| udev rule | =90-hailo8-noreset.rules= present |
+Expected: reset disabled on purpose (build log 2026-10-27). Not the GPU enclosure. Troubleshooting line
+proposed for =proxmox_setup_edge-workstation_vms.org=. In the guest: =hailortcli scan= lists the device; FW
+loaded in 111 ms; =/dev/hailo0=.
+
+* 5. VM 103 checks
+| Check | Result |
+|-------+--------|
+| =hailortcli --version= | 4.24.0 |
+| =fw-control identify= | firmware 4.24.0 (release, app, extended context switch buffer); HAILO8; serial =HLLWMB0214600100=; HM218B1C2LA |
+| PCIe link | 8.0 GT/s x2 (Gen3 x2) |
+| CPU | "Westmere E56xx/L56xx/X56xx (Nehalem-C)", 0 AVX, 4 cores |
+| Python | 3.10.12; no numpy, no =hailo_platform=; =venv --help= works but =ensurepip= missing; no pip; no rsync |
+| =benchmark --help= | =-t= per mode (hw_only, streaming, latency), =--input-files=, =--csv=, =--power-mode=, power sampling options |
+| =run --help= | =--measure-latency=, =--measure-overall-latency=, =--measure-power= (excludes =--measure-current=), =--measure-temp=, =--csv=, =--input-files=, subcommand =collect-runtime-data= |
+| subcommands | =measure-power= (idle baseline), =parse-hef=, =monitor= and others |
+
+* 6. Packages on VM 103
+- Proxmox snapshot =pre-edge-venv=, egress on.
+- =apt-get install -s rsync python3.10-venv=: exactly rsync 3.2.8, python3-pip-whl, python3-setuptools-whl,
+  python3.10-venv 3.10.12-1~22.04.18; no upgrade of =python3.10=, nothing removed. Installed.
+- Verified: pip 22.0.2 inside a venv; rsync 3.2.8. Egress off.
+- Copies use =scp= until rsync existed: VM 102 -> VM 103 HEF sha256 equal on both sides.
+
+* 7. First chip readings (RTMPose E2, record =65bdea7f654b45ff=; VM 102 was compiling, format check only)
+See the analysis document for the numbers and their reading. Files on VM 103: =~/scratch/bench_e2.csv=,
+=run_e2.csv=, =bench_e2_real.csv=, =hef/rtmpose_e2.hef=, =probe_256x192.bin= (from =/data/probe/2340c25ef7f884b9/=).
+
+RTMPose compile records identified on VM 102:
+| Record | Tag in =compile.json= | Level | Contexts | Synthetic | Optimize |
+|--------+-----------------------+-------+----------+-----------+----------|
+| =997477f1a9ed6cca= | ="None"= | 1 | 3 | no | =ef476a2dd11b0065= (L1) |
+| =65bdea7f654b45ff= | ="None"= | 1 | 4 | no | =0bad58a7369457af= (E2 dw16) |
+| =2b9e3998d61d4820= | =E2 dw16 L2= | 2 | 4 | no | =29f44f21f3a6a58b= |
+| =45c8eb759a5a77a4=, =9afdd897f681281c= | (empty) | 0 | 3 | yes | 11-28 synthetic |
+The ="None"= tags are the 12-02 =compile-plan= bug; records are not edited -> decision D12.
+
+* 8. Host observability (Proxmox, read-only)
+| Item | Result |
+|------+--------|
+| QEMU pid / vCPU threads | 4 threads =CPU n/KVM= on cores 16-19; two on core 19 at the moment of reading (affinity is a set) |
+| =schedstat= per vCPU | run / wait / slices readable; lifetime wait 1.8-5.4 % of run time |
+| RAPL | =package-0= =energy_uj= readable (wraps: handle =max_energy_range_uj=) |
+| Hailo interrupts on the host | before a run: only =vfio-intx(0000:01:00.0)=, 0; during a run: =vfio-msi[0](0000:01:00.0)= (IRQ 305), 2,249 |
+| Hailo interrupts in the guest | IRQ 45 =hailo=: 797 at 5 s into a =benchmark=; 104 at 20 s (counter restarted with the next mode) |
+
+* 9. Edge Python environment
+| Step | Result |
+|------+--------|
+| HailoRT wheel | Mac had =hailort-5.5.0-cp310= (wrong line, ruled out); =hailort-4.24.0-cp310-cp310-linux_x86_64.whl= downloaded, sha256 =f0ebe04e...8c3e= |
+| =hailort= dependencies (METADATA) | argcomplete, contextlib2, future, netaddr, netifaces, numpy |
+| =uv python -m pip= | not a uv command; =uvx pip download= used instead |
+| Lock | =uv pip compile edge.in --python-version 3.10 --python-platform x86_64-manylinux_2_28 --generate-hashes=; protobuf pinned to 3.20.3 (as =onnx-tools=, where the splits were verified) |
+| netifaces | no cp310 wheel on PyPI (0.11.0 source only); built once on VM 102 with uv's Python 3.10.22: =netifaces-0.11.0-cp310-cp310-linux_x86_64.whl=, sha256 =b36be753...d408=; moved to =local.lock= |
+| Wheelhouse | 16 wheels, 45 MB, =SHA256SUMS=; =~/edge_env/{edge.in, edge.lock, local.lock}= on VM 102 |
+| Install on VM 103 | =sha256sum -c= ok; =python3 -m venv ~/envs/edge-94f7f312f9c9=; =pip install --no-index --find-links --require-hashes -r edge.lock -r local.lock=: 16 installed |
+| Imports | numpy 1.26.4, onnxruntime 1.18.0, =hailo_platform= 4.24.0, yaml, netifaces: ok on the CPU without AVX |
+| Tail | =rtmpose_tail.onnx= (split =7cb208e3fdd9959c=) input =633= declared without shape; with (1, 26, 48): =simcc_x (1, 26, 384)=, =simcc_y (1, 26, 512)=; 0.44 ms p50, 0.46 ms p95 (200 runs) |
+Environment ID = first 12 hex of sha256(edge.lock + local.lock) = =94f7f312f9c9=.
+
+* 10. Decisions
+| # | Decision | By |
+|---+----------+----|
+| D9 | chip mode 15 s x 3 repeats per tool; idle power before every HEF; real probe frames | Edgar |
+| D10 | full identity of host, module and model in every record; module serial in the record key | Edgar (each platform has its own Hailo-8) |
+| D11 | telemetry levels T0-T3; device counters at window boundaries only; host observer on VM 103 with a self vs host agreement check; VM 102 never observes a timed window | Edgar |
+| D12 | names from the optimize record's tag or the tags file; synthetic records skipped by default | agreed |
+| - | edge Python layer: uv locks on VM 102, plain pip installs offline on the edge; no copied venvs | agreed |
+| - | protobuf 3.20.3 in the edge lock | Edgar |
+
+* 11. Lessons
+- *A help screen is not a capability*: =venv --help= worked while venv creation failed (no =ensurepip=).
+- *A wheel's dependencies are part of the environment*: read =Requires-Dist= before locking.
+- *Counters that live with a device opening reset*: read them by name each time, sum increases, treat a
+  drop as a restart.
+- *Check declared shapes before trusting them*: the tail's input carries none.
+- *Download names are not versions*: the Mac's HailoRT wheel was 5.5.0, not 4.24.0.
+
+* 12. Open items
+- [X] Plan update (section 3.9 interrupts, cut shape from the split record, environment ID, ONNX Runtime
+      versions): see the plan's change log.
+- [ ] Commit =setup/edge/= (=edge.in=, =edge.lock=, =local.lock=, =build_wheelhouse.sh=, =install_env.sh=);
+      wheelhouse to =/data/edge_wheelhouse/= with =SHA256SUMS=.
+- [ ] Troubleshooting line and build-log rows in =proxmox_setup_edge-workstation_vms.org= (reset warning;
+      rsync, python3.10-venv; snapshot =pre-edge-venv=).
+- [ ] One check: the RTMPose tail under ONNX Runtime 1.18 (edge) vs 1.32 (=torch-cuda=), same input.
+- [ ] Code: bundle prerequisites (C1-C3), =edgecheck=, =bench= chip mode, host observer script.
+- [ ] Chip mode over every real HEF once VM 102 is idle.
+- [ ] HPC 141067: ingest; compile n/m L4 records.
+
+* Activity Log
+| Date       | Entry |
+|------------+-------|
+| 2026-12-05 | status docs; abstract review; VM 103 checks, packages, chip tool formats, first RTMPose E2 readings; host observability; edge environment =edge-94f7f312f9c9=; tail runs without AVX |

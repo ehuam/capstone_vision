@@ -1,0 +1,229 @@
+#+TITLE: Edge benchmarking: design overview and the reasons behind it
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-12-05 Sat>
+#+FILETAGS: :edge:design:architecture:pipekit:hailort:telemetry:rationale:
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+#+PROPERTY: header-args:dot :eval yes :exports results :cache yes :mkdirp yes
+
+The design that the edge benchmarking code follows, and why it is built this way. It collects decisions
+made between 2026-12-03 and 2026-12-05 into one argument. Details and numbers stay in their documents:
+[[file:claude/edge_benchmark_vm103_plan.org]] (the plan, decisions D1-D12), [[file:claude/vm103_edge_proxy_analysis_2026-12-05.org]]
+(what the hand checks showed), [[file:claude/remaining_work_plan_2026-12-05.org]] (the workflows still to build),
+[[file:claude/session_log_2026-12-05.org]].
+Status: *design agreed; code not yet written.* Where the design rests on an observation, the observation is
+named.
+
+* 1. Purpose
+Measure what each compiled model costs and delivers on the Hailo-8: throughput, latency, chip power and
+energy per frame on the accelerator; and the per-frame keypoints that fidelity, 3D error and temporal jitter
+are computed from. Do it on two platforms (VM 103, the proxy; the UP Squared Pro, the target), each with its
+own Hailo-8 module, so that results are comparable, repeatable and traceable to their inputs.
+
+* 2. Requirements
+| # | Requirement | Where it comes from |
+|---+-------------+---------------------|
+| R1 | The board runs as little as possible: no git checkout, no internet, no evaluation code | Edgar; the board is a measurement target, not a workstation |
+| R2 | The same package runs on VM 103 and on the board unchanged | headline numbers come from the board; development happens on the proxy |
+| R3 | Measuring must not disturb what is measured, and the disturbance must be shown, not assumed | Edgar; the monitoring runbook's sampler rule |
+| R4 | Every result is traceable: which host, which module, which model, which code, which environment | Edgar: each platform has its own Hailo-8 |
+| R5 | Nothing is typed twice: a rerun is a command, a change reruns only what it affects | Edgar: structured, automated workflows |
+| R6 | Results come back to one place and are checked before they count | the HPC experience: bundles, hashes, ingest |
+
+** 2.1 Constraints found on the way
+| Constraint | Observed |
+|------------+----------|
+| The edge CPU has no AVX | VM 103: 0 AVX by construction; the N4200 has none |
+| VM 103 and the board have no internet during runs | lab network design |
+| The minimized Ubuntu lacks =ensurepip= and =rsync= | VM 103, 2026-12-05 |
+| One HailoRT dependency (netifaces) has no wheel for Python 3.10 | PyPI: source only |
+| The module's power sensor is its overcurrent protection | =measure-power --help=; the warning on every power reading |
+| Device interrupt counters restart with every opening of the device | host and guest, 2026-12-05 |
+| =tail.onnx= does not declare its input shape | RTMPose split =7cb208e3fdd9959c= |
+| Two RTMPose compile records carry the literal tag ="None"= | the 12-02 =compile-plan= bug; records are never edited |
+
+* 3. Architecture
+#+begin_src dot :file figures/edge_bench_architecture.pdf
+digraph edge {
+  graph [rankdir=LR, fontname="Helvetica", fontsize=10, nodesep=0.35, ranksep=0.5, compound=true];
+  node  [shape=box, style="rounded,filled", fillcolor="#F4F6F8", color="#4A5568", fontname="Helvetica", fontsize=9];
+  edge  [color="#4A5568", arrowsize=0.6, fontname="Helvetica", fontsize=8];
+  subgraph cluster_ws { label="VM 102: control plane"; style=rounded; color="#9AA5B1";
+    records [label="records\ncompile / split / optimize\nclips, probe sets", shape=folder];
+    plan    [label="bench-plan\n(ledger)"];
+    bundle  [label="bundle\n(source, inputs, launcher,\nSHA256SUMS)"];
+    ingest  [label="ingest\n(hash check, attempt check)"];
+    evalw   [label="bench-eval, report\n(fidelity, 3D, jitter, figures)"];
+    envb    [label="wheelhouse + locks\n(built once)", shape=folder];
+  }
+  subgraph cluster_edge { label="edge: VM 103 or the board"; style=rounded; color="#9AA5B1";
+    venv  [label="edge-<lock hash>\n(offline venv)"];
+    task  [label="task-run\nedgecheck | bench"];
+    chip  [label="Hailo-8\n(module serial)", fillcolor="#E8F0FA"];
+    res   [label="results/<key>/\nDONE last", shape=folder];
+  }
+  host  [label="Proxmox host observer\n(VM 103 only, read-only)", fillcolor="#FFF6E5"];
+  poe   [label="PoE port power\n(board, optional)", fillcolor="#FFF6E5"];
+  records -> plan -> bundle;
+  envb -> venv [label=" once per lock"];
+  bundle -> task [label=" copy"];
+  venv -> task; task -> chip; task -> res;
+  res -> ingest [label=" copy back"];
+  ingest -> evalw;
+  host -> evalw [label=" UTC join", style=dashed];
+  poe -> evalw [label=" UTC join", style=dashed];
+}
+#+end_src
+
+| Part | Runs on | Does | Why there |
+|------+---------+------+-----------|
+| control plane | VM 102 | plans contracts, builds bundles, ingests, evaluates, reports | all records, references, depth data and compute live there; the edge stays small (R1) |
+| edge task | VM 103 / board | runs one contract against the chip, writes its own telemetry and a result directory | only what needs the chip runs near the chip (D7) |
+| external observers | Proxmox host; PoE switch | watch from outside, never inside the device | the only views that cost the device nothing (R3) |
+| environment | edge | one venv per lock, built offline once | the same packages on both edges by construction (R2) |
+
+* 4. Why pipekit, and not a benchmark script
+| Pipekit property | What it gives the benchmark |
+|------------------+-----------------------------|
+| A contract describes the work; its key is the hash of what it does | the same benchmark is planned once, never twice by accident (R5) |
+| A ledger tracks every contract's state with attempt numbers | a rerun is =reset= + =run=, not a hand-edited list; a stale result cannot overwrite a newer one |
+| Stages in a fixed order, each writing telemetry even when it fails | a failure names its stage; nothing is lost from a run that broke halfway |
+| Records are content-addressed and written marker-last | a directory without =bench.json= is incomplete; a result names exactly what produced it (R4) |
+| Bundles and ingest, already used for the HPC | the edge is "another target": the same format, the same checks, the same commands (R6) |
+| Commands and stages register by import | the edge loads only the workflows it can import; the rest are logged and skipped |
+The alternative, a script looping over HEFs, would be faster to write once and would fail R4-R6: it would
+know nothing about what it already ran, what produced a number, or whether a copied result is intact.
+
+* 5. The environment: three layers
+| Layer | Content | How both edges get the same | Checked by |
+|-------+---------+-----------------------------+------------|
+| system | Ubuntu 22.04.5, Python 3.10, =python3.10-venv=, =rsync=, =chrony= | the same package list; simulate before installing | =edgecheck= |
+| Hailo | HailoRT, =hailo_pci=, firmware 4.24.0 | the same two =.deb= files, sha256 recorded | =edgecheck=, identity block |
+| Python | 16 wheels | =edge.lock= (uv, PyPI, hashes) + =local.lock= (HailoRT, netifaces, hashes); one wheelhouse; =pip install --no-index --require-hashes= | =pip freeze= against the locks |
+Reasons:
+- *Not a copied venv*: a venv stores absolute paths and points at the interpreter it was made with; copied,
+  it breaks quietly.
+- *Not a container on the edge*: the HPC needs one because its OS cannot host DFC; the edge OS can host
+  HailoRT, and the device driver must match the host kernel anyway. A container would add weight to a 64 GB
+  eMMC and a layer between the runner and the device.
+- *uv on VM 102, plain pip on the edge*: uv resolves and hashes for a different Python and platform than the
+  one it runs on; the pip that ships with =python3.10-venv= installs from the lock with no internet. The edge
+  needs no extra tool.
+- *Hashes everywhere*: =--require-hashes= refuses any file that is not exactly the locked one; a locally
+  built wheel (netifaces) is pinned by its own hash because it can never match PyPI's.
+- *An environment ID*: the hash of the two locks names the venv (=edge-94f7f312f9c9=); records carry it; the
+  launcher refuses a bundle that names another environment. "The same environment on both edges" becomes a
+  fact in the records.
+- *Pins chosen to match verified environments*: ONNX Runtime 1.18.0, numpy 1.26.4 and protobuf 3.20.3 are
+  the =onnx-tools= versions under which the splits were proven equivalent.
+
+* 6. Workflows
+| Workflow | Where | One contract per | Stages | Output |
+|----------+-------+------------------+--------+--------|
+| =edgecheck= | edge | platform | probe -> record | =edgecheck.json=: what this host is and can run |
+| =bench= | edge | compile record x platform x module x mode set | resolve -> chip -> run modes -> record | =bench.json= (identity, settings, telemetry, timings), keypoints per clip, probe cut tensors, tool CSVs, =run_windows.json= |
+| =bench-eval= | VM 102 | bench record x clip | compare, map, join depth, jitter | evaluation record |
+| host observer | Proxmox host | session | sample every second | CSV, joined by UTC |
+Reasons:
+- *=edgecheck= first, on every edge*: it proves the bundle path, records what the host has (RAPL, thermal
+  zones, link speed, versions) and decides which telemetry the bench can record there. A board missing a
+  sensor gets a recorded absence, not a failed run.
+- *Mode sets as a parameter*: the chip mode needs only =hailortcli= and no clips, so all HEFs can be
+  characterized before the evaluation clips exist; the end-to-end modes come later through the same contract
+  type.
+- *Evaluation on VM 102* (D7): references, depth maps and the analysis code are there; the edge returns raw
+  outputs and timings, so a new metric never needs a new edge run.
+
+* 7. Measurement design
+** 7.1 Modes
+| Mode | Question it answers |
+|------+---------------------|
+| =chip= | what the accelerator does alone: FPS, chip and overall latency, power, temperature, idle power, per-context profile |
+| =single= | latency of one frame through chip, tail and decode (p50 / p95 / p99) |
+| =pipelined= | the most frames per second the whole path sustains; energy per frame |
+| =paced= | latency and power at the camera's 30 fps, the deployment case |
+| =cpu= | the same model on the edge CPU with ONNX Runtime: the baseline (D4) |
+** 7.2 Chip mode protocol (D9)
+| Choice | Reason |
+|--------+--------|
+| =parse-hef= first | the HEF states its own contexts and formats; a mismatch with =compile.json= stops the run |
+| idle power before *every* HEF, 20 s | idle drifts with temperature; per-HEF idle makes "above idle" energy honest |
+| a 5 s warm-up run, discarded | the first run loads the network and caches |
+| =benchmark= *and* =run=, 15 s x 3 each | each tool fills different columns (FPS vs overall latency and temperature); 15 s gives about 26 power readings; 3 repeats give a spread |
+| real probe frames as input | the deployment input; random data gave the same numbers on one HEF, so the choice costs nothing |
+| CSV output, not log text | the tools write machine-readable files; parsing prose is what made the DFC log parser fragile |
+| power mode, sampling period, averaging factor fixed and recorded | they change what is measured |
+| profiler in separate runs only (T3) | profiling changes timing |
+** 7.3 Exclusions, stated in every result
+Preprocessing (decode, rotation, letterbox, crop) and person detection are outside the measured latency (D2,
+D3): the study is about quantization; both are named limitations. Chip power and board power are never mixed.
+
+* 8. Telemetry without disturbance (D11)
+| Level | What runs | Why |
+|-------+-----------+-----|
+| T0 | timestamps in the runner only | the cleanest timing; the headline |
+| T1 | counters read by the device at window boundaries only | totals (CPU time, steal, interrupts) need two readings, not a stream; nothing runs during the timed window |
+| T2 | + chip power and temperature from HailoRT | needed for energy; its cost is measured, not assumed: every Python mode runs at T0 and T2 back to back |
+| T3 | HailoRT profiler | separate runs only |
+| Observer | Role | Why |
+|----------+------+-----|
+| the runner and the device's own counters | the standard | the only method that works the same on the board (R2) |
+| the Proxmox host | cross-check on VM 103 | sees the VM from outside at no cost to it: vCPU run and wait time, the device's interrupts, host energy |
+| the PoE switch | board power, optional | outside the board; joined by UTC |
+| VM 102 | none during timed windows | it could only look by running commands inside the device |
+*Agreement check*: on VM 103 the device's own counts (CPU busy, steal, interrupts) are compared with the host's
+per window. Agreement validates the self-reporting method; on the board, where no host exists, the same method
+then stands alone.
+Interrupt counters restart with each opening of the device: they are looked up by name, increases are
+summed, a drop is a restart; in chip mode they come from the host only.
+
+* 9. Identity, keys and names (D10, D12)
+| Choice | Reason |
+|--------+--------|
+| identity block in every record: platform, CPU, memory, storage, PCIe link, module (serial, part, firmware), Hailo software versions, measurement settings, model (record keys, HEF hash, contexts, formats, quantization), run (commit, bundle, environment ID, UTC windows) | each platform has its own module; VM, board and module effects can only be separated if every result names all three |
+| platform *and module serial* in the record key | the module cross-check runs both modules on one platform; without the serial their results would collide |
+| tags from the optimize record or the tags file | =compile.json= tags can be wrong (="None"=) and records are never edited |
+| synthetic-calibration records skipped by default | they are pipeline tests, not study results |
+| the cut shape from the split record | =tail.onnx= does not declare it |
+
+* 10. Integrity and failure
+| Mechanism | Protects against |
+|-----------+------------------|
+| =SHA256SUMS= on the bundle, checked by the launcher; on results, checked at ingest | a damaged or partial copy counted as a result |
+| attempt numbers; ingest adopts only the attempt it bundled | a stale result overwriting a rerun |
+| marker last (=bench.json=, =DONE=) | a half-written directory read as complete |
+| every power measurement stopped in a =finally=, even when the run fails | the module left without overcurrent protection |
+| =ineligible= results release the contract | a host that cannot run a contract does not fail it |
+| the environment ID checked before running | a bundle run under the wrong packages |
+
+* 11. VM 103 and the board
+| Identical | Different (recorded, reported) |
+|-----------+--------------------------------|
+| instruction set ceiling (no AVX), cores, memory size | CPU microarchitecture and clock (Gracemont E-cores vs Goldmont) |
+| OS release, Python, HailoRT, driver, firmware | PCIe Gen3 x2 vs Gen2 x2 (likely) |
+| environment (same locks, same wheelhouse) | NVMe-backed disk vs eMMC |
+| bundle format, workflows, protocol | virtualization (steal, VFIO) vs bare metal |
+| | host cooling vs the board's enclosure |
+| | module (two serials) |
+Rule: VM 103 may be stricter than the board, never looser. Every VM 103 number is labelled "edge proxy" and
+paired with the board's once it exists. A module cross-check (one HEF on each module, same host) bounds the
+chip-to-chip difference before platforms are compared.
+
+* 12. Testing
+| Level | What |
+|-------+------|
+| unit, no hardware | CSV parsing from recorded tool output (the files of 2026-12-05); identity collection from fixture =/proc= and =/sys= trees; record keys change exactly when their inputs change |
+| fake device | the Python modes against a fake HailoRT session, as =kpt_probe='s stand-in ONNX sessions |
+| import audit | the edge's start-up imports with exactly the locked packages |
+| on VM 103 | =edgecheck=, then one HEF in chip mode compared with the hand readings of 2026-12-05 |
+
+* 13. Decision index
+| Decision | Document |
+|----------+----------|
+| D1-D8 (clips, crops, preprocessing, CPU baseline, power, edgecheck, minimal edge, reporting) | plan, section 3.0 |
+| D9 chip protocol; D10 identity; D11 telemetry; D12 names | plan, section 3.0; this document 7-9 |
+| environment layers, locks, wheelhouse | this document, section 5; session log, section 9 |
+| workflows still to build (clips, references, evaluation, report, study driver) | remaining work plan |
+
+* Change Log
+- 2026-12-05: first version.
