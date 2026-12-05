@@ -82,7 +82,7 @@ Each mode runs after a warm-up and is repeated (section 4).
 |----------+--------+-------------------|
 | chip FPS, chip latency | =hailortcli= | *good*: the chip is real; PCIe link differs from the board (section 4) |
 | chip power (W), sampled during every mode | Hailo-8 module sensor via the HailoRT Python API and =hailortcli=; on the M.2 module the AUTO sensor is =OVERCURRENT_PROTECTION= | *good for the chip* (MobileNetV2 2.46 W; RTMPose E2 1.18 W); measuring switches the module's overcurrent protection off until the measurement stops, so every measurement must be stopped, also on failure; each mode run once with and once without sampling to show it does not move latency |
-| idle chip power | =hailortcli measure-power --duration 20=, no network loaded | before every HEF (D9) |
+| idle chip power | =hailortcli measure-power --duration 20=, no network loaded | before every HEF (D9); first reading 0.895 W (17 samples, ~574 ms per sample with sampling period 1100 and averaging 256: about 26 samples in a 15 s window) |
 | chip temperature | HailoRT Python API / =hailortcli run --measure-temp= | real chip, but in the host's airflow, not the board's |
 | per-context timing, context-switch cost | =hailortcli run collect-runtime-data --output-path <json>= (HailoRT 4.24) | exact; the direct evidence for multi-context PCIe cost; separate runs only (T3) |
 | contexts, input / output names, shapes, formats | =hailortcli parse-hef= | exact; cross-checked against =compile.json= |
@@ -165,7 +165,7 @@ VM 103 module: =HLLWMB0214600100= (HM218B1C2LA, firmware 4.24.0, "extended conte
 | Level | What runs | Used for |
 |-------+-----------+----------|
 | T0 | timestamps in the runner only (=monotonic_ns= at step boundaries) | headline latency and FPS |
-| T1 | T0 + a separate sampler process on the device: =/proc=, =/sys=, one sample per 1 s (decide: 1 s or 5 s) | standard runs |
+| T1 | T0 + counters read by the device itself at window boundaries only (start and end of every repeat): =/proc/stat=, =/proc/<pid>/stat=, =schedstat=, =/proc/interrupts=, =/sys= temperatures; nothing runs during the timed window | standard runs |
 | T2 | T1 + HailoRT chip power and temperature | energy per frame |
 | T3 | HailoRT runtime profiler | separate profiling runs only |
 Every Python mode runs at T0 and at T2 back to back; the record keeps both and their difference in FPS and
@@ -176,10 +176,20 @@ p50 / p95. Within run-to-run noise: T2 numbers stand; otherwise T0 is the headli
 | B. sampler process (self) | =/proc=, =/sys=, chip power / temperature | small; measured by T0 vs T2 | yes |
 | C. Proxmox host | QEMU vCPU thread time, host contention, VFIO interrupts, host RAPL | none inside the guest | no |
 | D. VM 102 over SSH | only what it runs inside the guest | like B, plus network wake-ups | not used during timed windows |
-Self-observation (A + B) is the standard: the same on VM 103 and the board. C is an optional cross-check
-on VM 103 (decide): a few read-only shell lines on the host (production node: no packages), joined by UTC.
+Self-observation (A + B) is the standard: the same on VM 103 and the board. C runs on VM 103 (decided
+2026-12-05): a read-only shell script on the Proxmox host (production node: bash, awk, date only; no
+packages), one sample per second, which costs the guest nothing; its CSV is joined to the run by UTC.
 On the board the external counterpart is the PoE port reading (section 9). VM 102 builds, copies and
-ingests; it never observes a timed window.
+ingests; it never observes a timed window (it could only observe by running commands inside VM 103).
+*Agreement check* (VM 103 only), per repeat window, self vs host:
+| Quantity | Self (guest, B) | External (host, C) |
+|----------+-----------------+--------------------|
+| CPU busy time | =/proc/stat= user + system, all CPUs | QEMU vCPU threads, =/proc/<qemu>/task/<tid>/schedstat= run time |
+| waiting for a CPU | =/proc/stat= steal | vCPU threads' =schedstat= wait time |
+| device interrupts | =/proc/interrupts= =hailo= line | =/proc/interrupts= =vfio-msi= lines of =0000:01:00.0= |
+| energy (context only) | chip power (HailoRT) | host package energy (RAPL), whole machine |
+If the two sides agree within a tolerance set from the first runs, the self-reported telemetry is
+trusted, and the same method then stands alone on the board.
 
 * 4. Experimental controls on VM 103
 | Control | How |
@@ -440,11 +450,12 @@ With three compiled HEFs (RTMPose L1, RTMPose E2, RTMW L1) the main chart has th
 - [X] VM 103: =hailortcli --version=, =scan=, =fw-control identify=, =benchmark --help= / =run --help=; the
       runtime-profiler option (2026-12-05: HailoRT 4.24.0, Gen3 x2, 0 AVX, flags in 3.7).
 - [X] VM 103: =rsync=, =python3.10-venv= (2026-12-05).
-- [ ] Download =hailort-4.24.0-cp310-cp310-linux_x86_64.whl=; build the cp310 wheelhouse.
+- [X] Download =hailort-4.24.0-cp310-cp310-linux_x86_64.whl= (2026-12-05).
+- [ ] Build the cp310 wheelhouse.
+- [ ] Host observer script (3.9); host checks: QEMU threads, =schedstat=, =vfio-msi= interrupts, RAPL.
 - [ ] VM 103: ONNX Runtime 1.18.0 and =hailo_platform= import and run without AVX (needs the wheelhouse).
 - [ ] Chip mode (3.7) over every real HEF, once VM 102 is idle.
 - [X] Write =eval_01.yaml=; record eval_01 (2026-12-04).
-- [ ] (decide) Sampler interval (3.9); host observer on VM 103 (3.9).
 - [ ] (decide) Clip range (8.3), per-frame vs fixed box (8.4), depth sampling (8.5), jitter definition (8.6).
 - [ ] Design review of 5.3, 8 and 10; then code and tests.
 - [ ] Code changes of 5.4.
@@ -467,3 +478,5 @@ With three compiled HEFs (RTMPose L1, RTMPose E2, RTMW L1) the main chart has th
   identity block (3.8), module serial in the record key; telemetry levels and observers (3.9); power
   sensor and overcurrent note; HEF output format; =rsync= and =python3.10-venv= on VM 103; HailoRT 5.5.0
   wheel ruled out. Schedule: see remaining_work_plan_2026-12-05.org.
+- 2026-12-05: T1 counters at window boundaries only; host observer on VM 103 decided, with a self vs host
+  agreement check; idle power reading; HailoRT 4.24.0 wheel downloaded.
