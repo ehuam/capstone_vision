@@ -1,25 +1,27 @@
-#+Title:Project Abstract
+#+Title: Abstract: Quantization and Compression Trade-offs for Real-Time 3D HumanPose Estimation on Embedded AI Accelerators
 #+AUTHOR: Edgar Huamantla
 #+DATE: <2026-11-30 Mon>
-#+VERSION: DRAFT
+#+VERSION: Final
 
-Real-time human pose estimation can give dancers immediate feedback on their movement, but accurate pose models are
-designed for power-hungry server GPUs, and streaming video of a person's body to the cloud adds latency and privacy
-risk. Running these models on a small edge device requires compressing them to low-precision integer arithmetic. That
-compression costs accuracy in ways standard benchmarks miss: a model can score well frame by frame while its keypoints
-jitter from one frame to the next, the failure that matters most for movement feedback.
+Real-time human pose estimation can give persons feedback on their movement and form. Accurate pose models are designed
+for larger power-hungry server GPUs. Streaming video of a person's body to the cloud introduces travel time and privacy
+concerns. Running these models on a small edge device requires compressing them to low-precision integer arithmetic to
+exploit their circuit designs. That compression costs accuracy in ways standard benchmarks miss: a model can score well
+frame by frame while its keypoints jitter from one frame to the next, the failure that matters most for feedback on a
+person's form.
 
 This project measures that trade-off. Pretrained 2D pose models (YOLOv8-pose and the RTMPose/RTMW whole-body family) are
 compressed for a 26-TOPS Hailo-8 accelerator on a low-power x86 edge board. Because the vendor's compiler cannot map
 RTMPose's coordinate-classification (SimCC) heads, each model is partitioned at a tensor boundary into an accelerator
-backbone and a small CPU tail, verified numerically equivalent to the original. Models are swept across compiler
+backbone and a small CPU tail. We verify numerical equivalence to the original. Models are swept across compiler
 optimization levels 0–4 and 4-bit weight-compression ratios (0, 0.3, 0.6), using CPU post-training quantization and
-university A100 GPU nodes for the fine-tuning levels, all driven by a reproducible, atomic pipeline.
+Hofstra University's A100 GPU nodes for the fine-tuning levels. We implement an atomic pipeline to allow for
+reproducible results.
 
-Evaluation uses a purpose-recorded corpus of Bachata, showcasing its footwork and turns to hide limbs, captured with two
-Luxonis OAK-D S2 PoE stereo-depth cameras. Keypoints from the deployed models are projected into aligned depth maps and
-compared with the full-precision reference: 3D error in millimeters, frame-to-frame jitter, latency (p50/p95), and
-energy per frame, against FP32 and edge-CPU baselines.
+Evaluation uses a purpose-recorded corpus of Bachata -- showcasing footwork and turns to provide occlusion and fast foot
+work.  Our recording set up is two Luxonis OAK-D S2 PoE stereo-depth cameras with fixed lighting. Keypoints from the
+deployed models are projected into aligned depth maps and compared with the full-precision reference: 3D error in
+millimeters, frame-to-frame jitter, and latency (p50/p95)  against FP32 and edge-CPU baselines.
 
 
 
