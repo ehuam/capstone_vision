@@ -5,6 +5,7 @@ reference (FP32). Plain functions over numpy arrays; the caller decides where th
 Shapes
     keypoints   (..., K, >=2)   x, y in model-input pixels (a score column may follow; ignored)
     cut tensors (..., R, C)     R rows (e.g. one per keypoint token), C features per row
+    boxes       (..., 4)        x1, y1, x2, y2 in model-input pixels
 """
 from __future__ import annotations
 
@@ -71,3 +72,19 @@ def rel_max_abs(candidate: np.ndarray, reference: np.ndarray) -> float:
     scale = float(np.abs(b).max()) if b.size else 0.0
     diff = float(np.abs(a - b).max()) if a.size else 0.0
     return diff / scale if scale > 0 else diff
+
+
+def box_iou(candidate: np.ndarray, reference: np.ndarray) -> np.ndarray:
+    """Intersection over union of boxes (..., 4) x1, y1, x2, y2 -> (...). Empty union gives 0."""
+    a, b = np.asarray(candidate, np.float64), np.asarray(reference, np.float64)
+    if a.shape != b.shape or a.shape[-1] != 4:
+        raise ValueError(f"box_iou: shapes {a.shape} and {b.shape} do not match as (..., 4)")
+    iw = np.clip(np.minimum(a[..., 2], b[..., 2]) - np.maximum(a[..., 0], b[..., 0]), 0, None)
+    ih = np.clip(np.minimum(a[..., 3], b[..., 3]) - np.maximum(a[..., 1], b[..., 1]), 0, None)
+    inter = iw * ih
+
+    def area(x):
+        return np.clip(x[..., 2] - x[..., 0], 0, None) * np.clip(x[..., 3] - x[..., 1], 0, None)
+
+    union = area(a) + area(b) - inter
+    return np.where(union > 0, inter / np.where(union > 0, union, 1.0), 0.0)
