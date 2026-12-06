@@ -25,7 +25,8 @@ class Gate:
 
 @dataclass(frozen=True)
 class ErrorStats:
-    """Keypoint error of the quantized output against FP32, in model-input pixels."""
+    """Keypoint error of the quantized output against FP32: model-input pixels (error_px), or
+    percent of the FP32 person's box height (error_pct_box, YOLO)."""
     median: float
     p90: float
     max: float
@@ -38,6 +39,18 @@ class ScoreStats:
     fp32_mean: float
     native_mean: float
     quant_mean: float
+
+
+@dataclass(frozen=True)
+class DetectionStats:
+    """YOLO only: finding the person. Keypoint errors use the frames where both found one."""
+    frames: int                                  # probe frames decoded
+    fp32_found: int                              # frames where FP32 found a person (the reference)
+    quant_found: int                             # of those, frames where the quantized output found one too
+    misses: int                                  # fp32_found - quant_found
+    box_iou_median: Optional[float] = None       # top person, quantized vs FP32, paired frames
+    person_score_fp32_mean: Optional[float] = None
+    person_score_quant_mean: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -57,7 +70,9 @@ class KptProbeResult:
     gate: Optional[Gate] = None
     row_cosine_median: Dict[str, float] = field(default_factory=dict)   # per cut tensor, quant vs FP32
     error_px: Optional[ErrorStats] = None
+    error_pct_box: Optional[ErrorStats] = None   # YOLO: the same errors as % of the FP32 box height
     score: Optional[ScoreStats] = None
+    detection: Optional[DetectionStats] = None   # YOLO only
     message: str = ""
     tool: Dict[str, Any] = field(default_factory=dict)                  # name, version, created_on, host
 
@@ -78,7 +93,8 @@ class KptProbeResult:
             raise ValueError(f"kpt probe result: unknown keys {sorted(unknown)}")
         d = dict(raw)
         d["script_extra"] = tuple(d.get("script_extra") or ())
-        for name, sub in (("gate", Gate), ("error_px", ErrorStats), ("score", ScoreStats)):
+        for name, sub in (("gate", Gate), ("error_px", ErrorStats), ("error_pct_box", ErrorStats),
+                          ("score", ScoreStats), ("detection", DetectionStats)):
             if d.get(name) is not None:
                 d[name] = sub(**d[name])
         return cls(**d)
