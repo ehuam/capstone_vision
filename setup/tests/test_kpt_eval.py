@@ -155,7 +155,7 @@ def test_yolo_decode_and_layout():
 
 
 def make_record(root: Path, name: str, native: np.ndarray, quant: np.ndarray, frames_sha: str,
-                probe_key: str, extra: str = "", tag: str = "") -> Path:
+                probe_key: str, extra: str = "", tag: str = "", opt_extra: dict = None) -> Path:
     d = root / "optimized" / "rtm" / name
     d.mkdir(parents=True)
     opt = {"record_key": name, "model_name": "rtm", "opt_level": 1, "probe_set": probe_key,
@@ -163,6 +163,7 @@ def make_record(root: Path, name: str, native: np.ndarray, quant: np.ndarray, fr
            "normalization": {"mean": [10, 20, 30], "std": [50, 60, 70]}}
     if tag:
         opt["tag"] = tag                                 # records made after tags existed
+    opt.update(opt_extra or {})
     (d / "optimize.json").write_text(json.dumps(opt))
     (d / "model_script.alls").write_text("model_optimization_flavor(optimization_level=1)\n" + extra)
     np.savez(d / "probe_outputs.npz", native_0=native, quant_0=quant)
@@ -195,6 +196,9 @@ def test_end_to_end():
             "badlayout": make_record(root, "badlayout", fp[:, None], fp[:, None], sha, cs.set_key),
             "badsha": make_record(root, "badsha", native, native, "0" * 64, cs.set_key),
             "tagged": make_record(root, "tagged", native, native, sha, cs.set_key, tag="E9 own"),
+            "ratio": make_record(root, "ratio", native, native, sha, cs.set_key,
+                                 opt_extra={"ratio_requested": 0.3, "ratio_achieved": 0.31, "synthetic": False}),
+            "synth": make_record(root, "synth", native, native, sha, cs.set_key, opt_extra={"synthetic": True}),
         }
         tags = {"same": "L1", "noisy": "E2 dw16", "badsha": "bad", "tagged": "E9 file"}
         res = {k: probe_or_error(d, root, models, root, session=factory, tags=tags) for k, d in cases.items()}
@@ -212,6 +216,11 @@ def test_end_to_end():
         assert res["same"].tag == "L1" and res["noisy"].tag == "E2 dw16" and res["badgate"].tag == ""
         assert res["tagged"].tag == "E9 own" and "--tags file says 'E9 file'" in res["tagged"].message
         assert res["tagged"].status == "ok"                           # a tag note is not a failure
+        r = res["ratio"]
+        assert r.status == "ok" and r.ratio_requested == 0.3 and r.ratio_achieved == 0.31 and r.synthetic is False
+        assert res["same"].ratio_requested is None                    # older records: field absent
+        r = res["synth"]
+        assert r.status == "skipped" and r.synthetic is True and "synthetic" in r.message and r.error_px is None
         print("end to end ok: identical -> 0 px; noisy -> error > 0; gate, layout and sha failures reported; "
               "tags: record's own wins, --tags file fills the rest")
 
@@ -224,7 +233,7 @@ def test_end_to_end():
         for x in res.values():
             sink.write(x)
         lines = buf.getvalue().splitlines()
-        assert len(lines) == 6 and KptProbeResult.from_dict(json.loads(lines[1])) == res["noisy"]
+        assert len(lines) == 8 and KptProbeResult.from_dict(json.loads(lines[1])) == res["noisy"]
         js = JsonSink(root / "out" / "k.json")
         js.open({"tool": "kpt_probe"})
         js.write(res["same"])

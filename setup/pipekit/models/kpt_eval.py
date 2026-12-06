@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass, field, fields
 from typing import Any, Dict, Optional, Tuple
 
 KPT_PROBE_SCHEMA = 1
-STATUSES = ("ok", "gate_failed", "error")
+STATUSES = ("ok", "gate_failed", "error", "skipped")      # skipped: synthetic sets (nothing to compare)
 
 
 @dataclass(frozen=True)
@@ -56,7 +56,7 @@ class DetectionStats:
 @dataclass(frozen=True)
 class KptProbeResult:
     schema: int
-    status: str                      # ok | gate_failed | error
+    status: str                      # ok | gate_failed | error | skipped
     record_dir: str
     tag: str = ""                    # human-readable name of the experiment (e.g. "E2 dw16"), from the record's optimize.json (the optimize YAML's overrides: tag:), else from a --tags file for records made before tags existed.
     record_key: Optional[str] = None
@@ -64,6 +64,9 @@ class KptProbeResult:
     split_key: Optional[str] = None
     probe_set: Optional[str] = None
     opt_level: Optional[int] = None
+    ratio_requested: Optional[float] = None  # 4-bit weight ratio asked for (the grid's second axis)
+    ratio_achieved: Optional[float] = None   # what DFC assigned (whole layers, e.g. 0.31 for 0.3)
+    synthetic: Optional[bool] = None         # calibration / probe sets of random frames
     script_extra: Tuple[str, ...] = ()   # model-script lines beyond the pipekit base script
     layout: Optional[str] = None
     n_frames: Optional[int] = None

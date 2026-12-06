@@ -29,7 +29,11 @@ Run from setup/ (torch-cuda: numpy, onnxruntime, yaml):
 Tag: the experiment's human name (e.g. "E2 dw16"), from the record's optimize.json (the
 optimize YAML's overrides: tag:), else from a --tags file for records made before tags existed.
 
-Exit status: 0 when every record is ok, 1 when any gate failed or any record could not be checked.
+Records on synthetic (random-frame) sets are reported as skipped: there is no person to compare.
+The 4-bit ratio (requested and achieved) is carried with the optimization level.
+
+Exit status: 0 when every record is ok or skipped, 1 when any gate failed or any record could not be
+checked.
 """
 from __future__ import annotations
 
@@ -51,7 +55,7 @@ from pipekit.models.kpt_eval import (KPT_PROBE_SCHEMA, DetectionStats, ErrorStat
 
 from capstone_tools.sinks import Column, make_sink
 
-TOOL_NAME, TOOL_VERSION = "kpt_probe", "0.3.0"
+TOOL_NAME, TOOL_VERSION = "kpt_probe", "0.3.1"
 GATE_REL = 1e-3          # native vs FP32 at the cut; float16 storage of the DFC outputs gives ~3e-4
 PERSON_CONF = 0.5        # YOLO person score (calib-check's calib_check.person_conf default)
 NMS_IOU = 0.45           # YOLO NMS (YoloV8PoseModel's default, as calib-check runs it)
@@ -341,6 +345,8 @@ def identity(record_dir: Path, opt: Optional[Mapping[str, Any]] = None,
     return dict(schema=KPT_PROBE_SCHEMA, record_dir=str(record_dir), tag=tag, record_key=opt.get("record_key"),
                 model_name=opt.get("model_name"), split_key=(opt.get("inputs") or {}).get("split_key"),
                 probe_set=opt.get("probe_set"), opt_level=opt.get("opt_level"),
+                ratio_requested=opt.get("ratio_requested"), ratio_achieved=opt.get("ratio_achieved"),
+                synthetic=opt.get("synthetic"),
                 script_extra=script_extra(alls.read_text()) if alls.exists() else ())
 
 
@@ -355,6 +361,9 @@ def probe_record(record_dir: Path, root: Path, models: Mapping[str, Any], model_
     opt = json.loads((record_dir / "optimize.json").read_text())
     base = identity(record_dir, opt, tags)
     _, tag_note = resolve_tag(opt, tags or {})
+    if opt.get("synthetic"):
+        return KptProbeResult(**base, status="skipped", tool=_tool_info(),
+                              message="synthetic calibration / probe sets: no person to compare")
     model, split_key, probe = base["model_name"], base["split_key"], base["probe_set"]
     if not (model and split_key and probe):
         raise ValueError("optimize.json lacks model_name, inputs.split_key or probe_set")
@@ -455,6 +464,7 @@ COLUMNS = [
     Column("record", "record_key", 16, align="<"),
     Column("model", "model_name", 18, align="<"),
     Column("L", "opt_level", 2),
+    Column("r", "ratio_requested", 4, "{:.1f}"),
     Column("status", "status", 11, align="<"),
     Column("gate_rel", "gate.native_vs_fp_rel", 8, "{:.1e}"),
     Column("cos", "row_cosine_median", 5, lambda d: f"{min(d.values()):.2f}" if d else "-"),
@@ -507,7 +517,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
               "artifact_root": str(root), "gate_rel": args.gate_rel, "tags": str(args.tags) if args.tags else None,
               "person_conf": person_conf, "nms_iou": NMS_IOU,
               "records": [str(r) for r in args.records]}
-    counts = {s: 0 for s in ("ok", "gate_failed", "error")}
+    counts = {s: 0 for s in ("ok", "gate_failed", "error", "skipped")}
     sink.open(header)
     try:
         for rec in args.records:
@@ -518,8 +528,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print(f"[kpt_probe] {rec}: {res.message}", file=sys.stderr)
     finally:
         sink.close()
-    print(f"[kpt_probe] ok {counts['ok']}, gate_failed {counts['gate_failed']}, error {counts['error']}",
-          file=sys.stderr)
+    print(f"[kpt_probe] ok {counts['ok']}, gate_failed {counts['gate_failed']}, error {counts['error']}, "
+          f"skipped {counts['skipped']}", file=sys.stderr)
     return 0 if counts["gate_failed"] == counts["error"] == 0 else 1
 
 
