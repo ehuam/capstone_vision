@@ -1,0 +1,104 @@
+#+TITLE: Test plan: does the YOLO grid's trade-off hold on the Hailo-8? (VM 103 chip sweep)
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-12-06 Sun>
+#+FILETAGS: :edge:vm103:hailort:test:plan:yolo:
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+Status: *plan, nothing run.* The next test after the grid results ([[file:claude/yolo_grid_results_2026-12-06.org]]):
+measure every compiled model on the Hailo-8 in VM 103 and check whether the configurations of one model really
+differ only in fidelity, not in speed or power.
+Built on: the chip-mode protocol D9 and telemetry D11 ([[file:claude/edge_benchmark_vm103_plan.org]],
+[[file:claude/edge_bench_design_overview.org]] sections 7-8), the hand checks of 2026-12-05
+([[file:claude/vm103_edge_proxy_analysis_2026-12-05.org]]).
+
+* 1. Questions and hypotheses
+| # | Hypothesis | Comes from | Holds if | Fails if |
+|---+------------+------------+----------+----------|
+| H1 | Within one model, all 15 configurations run at the same speed and power | same context count for every level and ratio (n, s 2; m 3) | FPS, chip latency and power of the 15 HEFs differ by no more than the repeat spread (about 1-2 %, to measure) | a level or ratio moves FPS or power beyond the spread: then 4-bit weights or the level change chip cost, and the trade-off is not only fidelity |
+| H2 | Throughput follows the context count | RTMPose E2: FPS x latency = 0.97, no overlap of frames on the chip (12-05) | FPS x chip latency near 1 for every HEF; FPS falls with contexts (2 -> 3 -> 4 -> 5 -> 8) | streaming overlaps frames (product well above 1), or n and s (both 2 contexts) differ strongly |
+| H3 | Energy per frame follows FPS | 1.18 W at 77 FPS for RTMPose E2, 0.29 W above idle | energy per frame near constant within a model | power differs within a model |
+| H4 | The chip computes what the emulator computed | the keypoint grid uses DFC's emulator | (later, Python runner) HEF outputs on the probe frames match =probe_outputs.npz= =quant_i= within quantization tolerance | the grid's fidelity numbers would need re-measuring on the chip |
+H1-H3 need only =hailortcli= (chip mode). H4 needs the Python runner (the =bench= end-to-end modes) and comes
+after.
+
+* 2. What to run
+** 2.1 HEFs
+| Group | Count | Records |
+|-------+-------+---------|
+| yolov8n, yolov8s, yolov8m | 45 | every real compile record (=compile_yolov8{n,s,m}_pose_640.json=) |
+| RTMPose-m | 3 | =997477f1a9ed6cca= (L1, 3 ctx), =65bdea7f654b45ff= (E2, 4), =2b9e3998d61d4820= (E2 L2, 4) |
+| RTMW-l | 2 | L1 (5 ctx, compile contract =9642e8d76f777a96=), E2 dw16 cmax (8 ctx, =91e3ffdf24ba6bba=) |
+Synthetic-calibration HEFs are excluded (D12). The RTM HEFs give the context axis (3, 4, 5, 8) for H2.
+** 2.2 Protocol per HEF (D9)
+| Step | Tool | Duration |
+|------+------+----------|
+| identity: contexts, inputs, outputs | =hailortcli parse-hef= | - (must equal =compile.json= contexts) |
+| idle power | =hailortcli measure-power= | 20 s |
+| warm-up, discarded | =hailortcli run= | 5 s |
+| FPS (hw_only, streaming), chip latency, power | =hailortcli benchmark --csv= | 15 s x 3 |
+| chip and overall latency, power, temperature | =hailortcli run --measure-latency --measure-overall-latency --measure-power --measure-temp --csv= | 15 s x 3 |
+Input: real probe frames as raw uint8 (=--input-files=), per input size: 640 x 640 (=a890e2e06847bd58=),
+256 x 192 (=2340c25ef7f884b9=), 384 x 288 (=b69688e8dd3221dd=). Power mode, sampling period and averaging
+fixed and recorded. Every power measurement stopped, also on failure (the sensor is the overcurrent
+protection). Flags as verified with =--help= on 2026-12-05; confirm before the first run.
+About 2.5-3 min per HEF: 50 HEFs in about 2.5 h.
+** 2.3 Conditions
+- VM 102 idle during the sweep (no compiles, no optimize): the shared host must not add noise.
+- VM 103 pinned to host cores 16-19 as now; host observer (Proxmox, read-only) optional for the first sweep.
+- Order: interleave models and levels (not all yolov8n first), so drift in temperature or host load does not
+  line up with a model or a level. Repeat the first HEF at the end as a drift check.
+
+* 3. How to run it: two routes
+| Route | What | When it pays off |
+|-------+------+------------------|
+| A. =bench= chip mode in pipekit | the agreed design: contract per HEF x platform x module, bundle to VM 103, =task-run=, records with identity, ingest on VM 102 | the full sweep and every later one (board, module cross-check); traceable results (R4-R6) |
+| B. pilot by hand | a file =scripts/chip_pilot.sh= on VM 103 running the protocol on 3 HEFs, CSVs to a folder | this week: answers H1 cheaply before code; superseded by A |
+Recommendation: B first, on three HEFs chosen to test H1 at its extremes, then A for the sweep.
+| Pilot HEF | Why |
+|-----------+-----|
+| yolov8m L0 r0 | 8-bit baseline of the 3-context model |
+| yolov8m L4 r0.6 | most 4-bit, longest optimize, same model: H1's strongest test |
+| yolov8n L0 r0 | a 2-context model: first point for H2 |
+If the two yolov8m HEFs differ beyond their repeat spread, H1 fails and the full sweep is needed before any
+claim; if they match, the sweep confirms it across all 45.
+
+* 4. Steps
+1. VM 102: an index of the HEFs to test, from the records (compile key -> model, optimize key, level, ratio,
+   contexts, HEF path, sha256), written to a file: the join key for the analysis. (decide: a small
+   =capstone_tools= utility, or part of =bench-plan= in route A.)
+2. VM 102: probe frames as raw uint8, one file per input size, with sha256:
+   =np.load(frames.npy).astype(np.uint8).tofile(probe_640x640.bin)= (32 frames; 39 MB for 640).
+3. Copy HEFs and frame files to VM 103 (=rsync=), check sha256 on both sides.
+4. VM 103: the protocol (route B script, or the =bench= contracts of route A).
+5. Copy the CSVs back; analysis on VM 102.
+** 4.1 Analysis
+| Output | Answers |
+|--------+---------|
+| per model: FPS, chip latency, power and energy per frame for the 15 configurations, with repeat spread | H1, H3 |
+| FPS and FPS x latency against context count, all 50 HEFs | H2 |
+| *scatter: keypoint error (% of box height) against FPS and against energy per frame*, one dot per configuration, joined with the =kpt_probe= JSONL by optimize record key | the thesis figure: fidelity vs cost on the chip |
+| =parse-hef= contexts vs =compile.json= | a consistency check on every HEF |
+
+* 5. What changes depending on the result
+| Result | Consequence for the study |
+|--------+---------------------------|
+| H1 holds | within a model, pick the configuration by fidelity and optimize cost alone (e.g. L2 r0 or L4 r0.3); the chip cost is the model's |
+| H1 fails | report speed and power per configuration; the trade-off has three axes (fidelity, chip cost, optimize cost) |
+| H2 holds | context count predicts throughput; RTMW E2 (8 contexts) costs about 8/5 of RTMW L1's time per frame |
+| H2 fails | per-context profiling (=collect-runtime-data=) to see where the time goes |
+
+* 6. Limits
+- VM 103 is the edge proxy: PCIe Gen3 x2 (board likely Gen2 x2), host cooling; multi-context HEFs reload over
+  PCIe each frame, so the board may be slower for 3-8 contexts. Numbers are labelled "edge proxy".
+- Chip mode excludes the host tail and preprocessing (D3); end-to-end latency comes with the Python modes.
+- One module (=HLLWMB0214600100=); the module cross-check comes with the board.
+
+* 7. Open
+- [ ] (decide) Route B pilot first, or straight to route A.
+- [ ] (decide) The HEF index: utility or =bench-plan=.
+- [ ] Confirm =hailortcli= flags with =--help= (=benchmark=, =run=, =measure-power=).
+- [ ] VM 102 idle window for the sweep.
+
+* Change Log
+- 2026-12-06: first version.

@@ -1,0 +1,124 @@
+#+TITLE: Results 2026-12-06: the YOLOv8-pose quantization grid, keypoints and compiles
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-12-06 Sun>
+#+FILETAGS: :results:yolo:kpt_probe:compile:grid:
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+The complete YOLOv8-pose grid of the proposal: 3 models (n, s, m) x 5 optimization levels (L0-L4) x 3 4-bit
+ratios (0, 0.3, 0.6) = 45 configurations, each optimized on the calib_01 sets, compiled for the Hailo-8, and
+screened for keypoint fidelity against FP32 with =kpt_probe= 0.3.1.
+Timeline: [[file:claude/session_log_2026-12-06.org]]. Earlier results: [[file:claude/gpu_sweep_compile_results_2026-12-03.org]].
+Next test (VM 103): [[file:claude/vm103_chip_sweep_test_plan_2026-12-06.org]].
+
+* 1. What was measured
+| Item | Value |
+|------+-------|
+| Optimize records | 45 real (=optimize_calib01.json=: 51 done, 0 failed); L0-L1 on VM 102 CPU, L2-L4 on the HPC A100 |
+| Compile records | 45 (=compile_yolov8{n,s,m}_pose_640.json=), default compiler settings, 0 failed |
+| Keypoint screen | =kpt_probe= 0.3.1: 32 probe frames (set =a890e2e06847bd58=, calib_01 take 10), DFC emulator, quantized vs FP32 through the same split tail and decode |
+| Metric | median keypoint error in pixels of the 640 x 640 letterbox, and as % of the FP32 person's box height; box IoU; frames where the quantized model found no person (misses) |
+| Detection | person score >= 0.5 (=calib_check.person_conf=), NMS IoU 0.45, top person per frame |
+| Gates | all 45 passed: native vs FP32 at the cut 4.2-4.5e-04 (float16 storage), limit 1e-3 |
+| Skipped | 5 yolov8n and 2 yolov8s records on synthetic sets (11-28 and early HPC tests) |
+| Raw results | =~/dfc-test/kpt/{yolov8n,yolov8s,yolov8m}_grid.jsonl= on VM 102 |
+
+* 2. Keypoint error against FP32
+Median px (640 letterbox) . % of box height; misses out of 32 frames where any.
+| Level | Ratio | yolov8n | yolov8s | yolov8m |
+|-------+-------+---------+---------+---------|
+| L0 | 0.0 | 3.54 . 0.90 | 3.27 . 0.85 | 3.73 . 0.94 |
+| L0 | 0.3 | 4.65 . 1.17 | 4.11 . 1.04 | 3.84 . 1.01, *8 miss* |
+| L0 | 0.6 | 5.28 . 1.43, *16 miss* | 9.50 . 2.62, *31 miss* | *no person (32)* |
+| L1 | 0.0 | 3.09 . 0.79 | 2.81 . 0.72 | 3.60 . 0.94 |
+| L1 | 0.3 | 3.73 . 0.97 | 3.41 . 0.89 | 4.43 . 1.14 |
+| L1 | 0.6 | 6.08 . 1.57 | 5.87 . 1.52, 1 miss | *no person (32)* |
+| L2 | 0.0 | 2.78 . 0.70 | 2.52 . 0.64 | 2.95 . 0.74 |
+| L2 | 0.3 | 3.04 . 0.77 | 2.69 . 0.70 | 3.51 . 0.89 |
+| L2 | 0.6 | 5.09 . 1.29 | 4.65 . 1.21 | 4.00 . 1.04 |
+| L3 | 0.0 | 2.64 . 0.66 | 2.62 . 0.66 | 2.71 . 0.70 |
+| L3 | 0.3 | 2.77 . 0.71 | 2.49 . 0.65 | 2.61 . 0.66 |
+| L3 | 0.6 | 3.25 . 0.84 | 3.50 . 0.88 | 3.46 . 0.89 |
+| L4 | 0.0 | 2.43 . 0.63 | 2.40 . 0.62 | 2.48 . 0.65 |
+| L4 | 0.3 | 2.54 . 0.64 | 2.27 . 0.58 | 2.43 . 0.63 |
+| L4 | 0.6 | 2.64 . 0.67 | 2.77 . 0.72 | 2.73 . 0.72 |
+
+** 2.1 Ankles (median px), the weakest group
+| Level | Ratio | yolov8n | yolov8s | yolov8m |
+|-------+-------+---------+---------+---------|
+| L0 | 0.0 / 0.3 / 0.6 | 4.70 / 7.31 / 12.64 | 5.28 / 5.48 / 20.58 | 8.45 / 7.87 / - |
+| L1 | 0.0 / 0.3 / 0.6 | 5.12 / 6.09 / 8.18 | 4.42 / 5.14 / 6.83 | 4.45 / 5.93 / - |
+| L2 | 0.0 / 0.3 / 0.6 | 3.93 / 5.42 / 8.86 | 2.98 / 3.10 / 6.19 | 3.26 / 3.45 / 4.73 |
+| L3 | 0.0 / 0.3 / 0.6 | 3.80 / 3.86 / 4.01 | 3.32 / 3.54 / 4.68 | 3.29 / 3.28 / 4.28 |
+| L4 | 0.0 / 0.3 / 0.6 | 3.35 / 2.69 / 3.38 | 2.99 / 2.13 / 3.72 | 3.06 / 2.39 / 2.98 |
+(COCO-17 has no foot keypoints; "body" = all 17 = the median above.)
+
+** 2.2 Detection
+- Box IoU (quantized vs FP32, paired frames): 0.97-0.99 wherever no frame was missed; 0.88-0.93 in the
+  degraded cells (yolov8s L0 r0.6, n/s L1 r0.6, n L0 r0.3-0.6).
+- Mean person score FP32 0.91-0.92; quantized drops to 0.68-0.89 in the same degraded cells, 0.90-0.92
+  elsewhere.
+
+* 3. Compiles
+| Model | Contexts (every level and ratio) | Records |
+|-------+----------------------------------+---------|
+| yolov8n | 2 | 15 real + 5 synthetic (11-28), all 2 |
+| yolov8s | 2 | 15 |
+| yolov8m | 3 | 15 |
+| RTMPose-m (for reference) | L1 3; E2 dw16 (L1 and L2) 4 | |
+| RTMW-l (for reference) | L1 5; E2 dw16 at =max= 8 | |
+- Neither the optimization level nor the 4-bit ratio changed any YOLO model's placement; r 0.6 does not save
+  yolov8m a context. QFT (L2) left RTMPose E2 at 4: the 16-bit depthwise layers, not the level, add the context.
+- Compile time at default settings, four compiles sharing VM 102: about 10-12 min (yolov8n) per HEF, longer
+  for yolov8m (first one over an hour while three others ran). Exact times are in each =compile.json=.
+
+* 4. Optimize cost (A100, 1,024 calibration frames; =optimize()= or Slurm elapsed)
+| Model | L2 | L3 r0 / r0.3 / r0.6 | L4 r0 / r0.3 / r0.6 |
+|-------+----+---------------------+---------------------|
+| yolov8n | 317-320 s | 38:55 / 39:32 / 40:00 | 2:11:51 / 2:02:02 / (see sacct) |
+| yolov8s | 382-391 s | 57:07 / 56:33 / 1:11:05 | 3:22:06 / 3:21:53 / 4:05:58 |
+| yolov8m | 572-589 s | 1:48:00 / 1:48:37 / 1:49:48 | 6:13:43 / (see sacct) / (see sacct) |
+L3/L4 times are Slurm elapsed per task (includes staging and emulation); L2 is =optimize()= from the record.
+L0-L1 on VM 102 CPU: minutes; bias correction dominates L1.
+
+* 5. Findings
+1. *Without 4-bit, the level matters little.* L0 is already within about 0.9 % of box height of FP32; L2-L4
+   reach 0.62-0.74 %. Most of the gain is in by L2.
+2. *Heavy 4-bit at low levels breaks detection, worst for the largest model.* At r 0.6 without Adaround:
+   yolov8m finds nobody at L0 or L1, yolov8s misses 31 / 32 frames at L0, yolov8n 16. yolov8m already misses
+   8 frames at L0 r 0.3. A bigger model is not more robust to 4-bit weights here.
+3. *Adaround (L3 / L4) repairs it for every model.* At r 0.6, L4 returns all three to 2.6-2.8 px (about
+   0.7 %), close to their 8-bit results.
+4. *At the top, the three models converge* (2.4-2.5 px, 0.62-0.65 % at L4 r 0). This is fidelity relative to
+   each model's own FP32, not accuracy: whether FP32 yolov8m is closer to the truth than yolov8n is a
+   separate question (ground truth or the eval data).
+5. *Configurations that hold up*: r 0 from L2; r 0.3 from L3; r 0.6 needs L3, best L4.
+6. *Ankles are the weakest group throughout*, and degrade most where detection degrades (20.6 px at yolov8s
+   L0 r 0.6): relevant for footwork.
+7. *Within a model, the configurations share one placement* (n, s: 2 contexts; m: 3). Their trade-off is
+   fidelity against optimize cost, not chip resources, *if* throughput follows the context count. That is
+   the hypothesis for VM 103.
+
+* 6. Caveats
+- Emulator outputs (DFC SDK_QUANTIZED), not the chip; the HEF may differ slightly (to check on VM 103).
+- 32 probe frames from one take: differences of about 0.2-0.3 px are within noise (e.g. yolov8s L4 r 0.3
+  below r 0; L2 vs L3 at r 0). Read only the large steps.
+- Relative to FP32, not to ground truth; no 3D error; no temporal jitter (needs the eval_01 clips).
+- The probe take was recorded in the same session as calibration (held out, but the same day, light,
+  outfit): optimistic for generalization; eval_01 is the honest set.
+- Misses: keypoint errors use only frames where both found the person; a cell with misses is better than its
+  px number suggests for the frames it kept and worse overall.
+- One run per configuration (L0 on CPU is deterministic; GPU levels not checked for repeatability).
+
+* 7. Reproduce
+#+begin_src sh
+cd ~/scripts/capstone_vision/setup && workon-torch
+for m in yolov8n_pose_640 yolov8s_pose_640 yolov8m_pose_640; do
+  python -m capstone_tools.kpt_probe --env pipekit/envs/ws.env --config pipekit/config/optimize_calib01.yaml \
+    --out jsonl --out-path ~/dfc-test/kpt/${m%%_pose_640}_grid.jsonl --also table \
+    /data/optimized/$m/*/ 2>&1 | sort -k4,4n -k5,5n
+done
+#+end_src
+
+* Change Log
+- 2026-12-06: first version.
