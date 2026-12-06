@@ -2,13 +2,21 @@
 kpt_probe: keypoint screen of DFC optimize records against FP32. One-off utility: it reads pipekit
 records, splits and probe sets and writes nothing under ARTIFACT_ROOT.
 
-For each optimize record (SimCC models: RTMPose, RTMW):
-    FP32    probe frames -> split backbone.onnx -> cut tensors -> tail.onnx -> SimCC decode
-    DFC     probe_outputs.npz native_i / quant_i -> cut layout -> tail.onnx -> SimCC decode
+For each optimize record (SimCC: RTMPose, RTMW; YOLOv8-pose):
+    FP32    probe frames -> split backbone.onnx -> cut tensors -> tail.onnx -> decode
+    DFC     probe_outputs.npz native_i / quant_i -> cut layout -> tail.onnx -> decode
+    decode  SimCC: simcc_decode (one person per crop); YOLO: yolo_pose_decode (person score, NMS),
+            then the top person per frame
     gate    native vs FP32 at the cut (relative max abs); a failure means the comparison is wrong
             (layout, frames, normalization), not that quantization is bad
-    metrics quantized vs FP32: keypoint error in pixels (median, p90, max, per group),
-            mean score, row cosine at the cut
+    metrics quantized vs FP32: keypoint error in pixels (median, p90, max, per group), mean score,
+            row cosine at the cut; YOLO also: error as % of the FP32 box height, box IoU, person
+            scores, frames where the quantized output found nobody (misses)
+
+Cut tensor names and shapes come from the split record (split.json cut_tensors), not from
+tail.onnx (an RTM tail declares its input without a shape); the backbone's outputs and the tail's
+inputs are checked against them. YOLO thresholds are calib-check's: the config's
+calib_check.person_conf (a model entry may override it), NMS IoU 0.45.
 
 The frames go in exactly as the record's DFC run saw them (no colour swap: colour order is
 calib-check's job), normalized with the record's own mean / std. Results go to a sink
@@ -36,14 +44,17 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
-from pipekit.eval.metrics import group_medians, keypoint_error, rel_max_abs, row_cosine, summarize
+from pipekit.eval.metrics import box_iou, group_medians, keypoint_error, rel_max_abs, row_cosine, summarize
 from pipekit.models.inference import LAYOUTS, ModelSpec
-from pipekit.models.kpt_eval import KPT_PROBE_SCHEMA, ErrorStats, Gate, KptProbeResult, ScoreStats
+from pipekit.models.kpt_eval import (KPT_PROBE_SCHEMA, DetectionStats, ErrorStats, Gate, KptProbeResult,
+                                     ScoreStats)
 
 from capstone_tools.sinks import Column, make_sink
 
-TOOL_NAME, TOOL_VERSION = "kpt_probe", "0.2.0"
+TOOL_NAME, TOOL_VERSION = "kpt_probe", "0.3.0"
 GATE_REL = 1e-3          # native vs FP32 at the cut; float16 storage of the DFC outputs gives ~3e-4
+PERSON_CONF = 0.5        # YOLO person score (calib-check's calib_check.person_conf default)
+NMS_IOU = 0.45           # YOLO NMS (YoloV8PoseModel's default, as calib-check runs it)
 BASE_SCRIPT = ("normalization", "model_optimization_flavor", "model_optimization_config")
 SessionFactory = Callable[[Path], Any]
 
@@ -80,23 +91,54 @@ def dfc_to_cut(arr: np.ndarray, cut_shape: Sequence[int]) -> np.ndarray:
     raise ValueError(f"DFC output {arr.shape} does not fit cut {list(cut_shape)} as (N,1,C,R) or (N,R,C)")
 
 
+def dfc_to_nchw(arr: np.ndarray, cut_shape: Sequence[int]) -> np.ndarray:
+    """
+    DFC output -> a 4-D cut tensor's layout. cut_shape is [1, C, H, W] (the YOLO head convolutions);
+    DFC stores it as (N, H, W, C) (probe_outputs.npz, 2026-12-05). (N, C, H, W) is accepted as is.
+    A shape that fits both ways (C == H == W) is refused rather than guessed.
+    """
+    want = tuple(int(v) for v in cut_shape[1:])
+    if len(want) != 3:
+        raise ValueError(f"cut shape {list(cut_shape)}: expected [1, C, H, W]")
+    c, h, w = want
+    if arr.ndim != 4:
+        raise ValueError(f"DFC output {arr.shape} does not fit cut {list(cut_shape)} as (N,H,W,C) or (N,C,H,W)")
+    nhwc, nchw = arr.shape[1:] == (h, w, c), arr.shape[1:] == want
+    if nhwc and nchw:
+        raise ValueError(f"DFC output {arr.shape} fits cut {list(cut_shape)} both as (N,H,W,C) and (N,C,H,W)")
+    if nhwc:
+        return arr.transpose(0, 3, 1, 2)
+    if nchw:
+        return arr
+    raise ValueError(f"DFC output {arr.shape} does not fit cut {list(cut_shape)} as (N,H,W,C) or (N,C,H,W)")
+
+
+def to_cut_layout(arr: np.ndarray, cut_shape: Sequence[int]) -> np.ndarray:
+    """By the cut's rank: [1, R, C] (SimCC models) -> dfc_to_cut; [1, C, H, W] (YOLO) -> dfc_to_nchw."""
+    if len(cut_shape) == 3:
+        return dfc_to_cut(arr, cut_shape)
+    if len(cut_shape) == 4:
+        return dfc_to_nchw(arr, cut_shape)
+    raise ValueError(f"cut shape {list(cut_shape)}: expected [1, R, C] or [1, C, H, W]")
+
+
 def match_outputs(dfc: Mapping[str, np.ndarray], cuts: Mapping[str, Sequence[int]]) -> Dict[str, np.ndarray]:
     """
     Pair each DFC output with the one cut tensor its shape fits (RTMW has two, of different
-    sizes). Refuses ambiguous or incomplete pairings rather than guess.
+    sizes; YOLO nine, distinct by (C, H, W)). Refuses ambiguous or incomplete pairings rather than guess.
     """
     out: Dict[str, np.ndarray] = {}
     for key, arr in dfc.items():
         fits = []
         for name, shape in cuts.items():
             try:
-                fits.append((name, dfc_to_cut(arr, shape)))
+                fits.append((name, to_cut_layout(arr, shape)))
             except ValueError:
                 pass
         shapes = {n: list(s) for n, s in cuts.items()}
         if not fits:
             raise ValueError(f"DFC output {key} {arr.shape} does not fit any cut tensor {shapes} "
-                             f"as (N,1,C,R) or (N,R,C)")
+                             f"in the DFC layout")
         if len(fits) > 1:
             raise ValueError(f"DFC output {key} {arr.shape} is ambiguous: fits {[n for n, _ in fits]}")
         name, cut = fits[0]
@@ -108,20 +150,76 @@ def match_outputs(dfc: Mapping[str, np.ndarray], cuts: Mapping[str, Sequence[int
     return out
 
 
+def _rows(x: np.ndarray) -> np.ndarray:
+    """Cut tensor -> rows for row_cosine: (N, R, C) as is; (N, C, H, W) -> (N, H*W, C), one row per position."""
+    if x.ndim == 4:
+        n, c, h, w = x.shape
+        return x.reshape(n, c, h * w).transpose(0, 2, 1)
+    return x
+
+
+def gate_and_cosine(fp_cut: Mapping[str, np.ndarray], native_cut: Mapping[str, np.ndarray],
+                    quant_cut: Mapping[str, np.ndarray], native_px: float, gate_rel: float = GATE_REL):
+    """-> (Gate, row cosine median per cut tensor, quantized vs FP32)."""
+    rel = max(rel_max_abs(native_cut[n], fp_cut[n]) for n in fp_cut)
+    gate = Gate(native_vs_fp_rel=float(rel), native_error_px_max=float(native_px),
+                threshold_rel=float(gate_rel), passed=bool(rel <= gate_rel))
+    cos = {n: float(np.median(row_cosine(_rows(quant_cut[n]), _rows(fp_cut[n])))) for n in fp_cut}
+    return gate, cos
+
+
 def evaluate(fp_cut: Mapping[str, np.ndarray], native_cut: Mapping[str, np.ndarray],
              quant_cut: Mapping[str, np.ndarray], fp_kpts: np.ndarray, native_kpts: np.ndarray,
              quant_kpts: np.ndarray, groups: Mapping[str, Sequence[int]], gate_rel: float = GATE_REL):
-    """-> (Gate, row cosine medians per cut, ErrorStats, ScoreStats). Keypoints (N, K, 3)."""
-    rel = max(rel_max_abs(native_cut[n], fp_cut[n]) for n in fp_cut)
+    """SimCC: -> (Gate, row cosine medians per cut, ErrorStats, ScoreStats). Keypoints (N, K, 3)."""
     native_px = float(keypoint_error(native_kpts, fp_kpts).max())
-    gate = Gate(native_vs_fp_rel=float(rel), native_error_px_max=native_px,
-                threshold_rel=float(gate_rel), passed=bool(rel <= gate_rel))
-    cos = {n: float(np.median(row_cosine(quant_cut[n], fp_cut[n]))) for n in fp_cut}
+    gate, cos = gate_and_cosine(fp_cut, native_cut, quant_cut, native_px, gate_rel)
     err = keypoint_error(quant_kpts, fp_kpts)
     errors = ErrorStats(**summarize(err), groups=group_medians(err, groups))
     score = ScoreStats(fp32_mean=float(fp_kpts[..., 2].mean()), native_mean=float(native_kpts[..., 2].mean()),
                        quant_mean=float(quant_kpts[..., 2].mean()))
     return gate, cos, errors, score
+
+
+def evaluate_yolo(fp_cut: Mapping[str, np.ndarray], native_cut: Mapping[str, np.ndarray],
+                  quant_cut: Mapping[str, np.ndarray], fp_p: Sequence[Any], native_p: Sequence[Any],
+                  quant_p: Sequence[Any], groups: Mapping[str, Sequence[int]], gate_rel: float = GATE_REL):
+    """
+    YOLO: one top person (or None) per frame for FP32, native and quantized (pipekit Person).
+    -> (Gate, cosine, ErrorStats px or None, ErrorStats % of box height or None, ScoreStats or None,
+    DetectionStats). Keypoint metrics use the frames where FP32 and the quantized output both found a
+    person; the rest are counted as misses.
+    """
+    ref = [i for i, p in enumerate(fp_p) if p is not None]
+    if not ref:
+        raise ValueError("FP32 found no person in any probe frame (thresholds or frames)")
+    pq = [i for i in ref if quant_p[i] is not None]
+    pn = [i for i in ref if native_p[i] is not None]
+    if len(pn) < len(ref):
+        native_px = float("inf")                       # native lost a person FP32 found: not FP32-equal
+    else:
+        native_px = float(keypoint_error(np.stack([native_p[i].keypoints for i in pn]),
+                                         np.stack([fp_p[i].keypoints for i in pn])).max())
+    gate, cos = gate_and_cosine(fp_cut, native_cut, quant_cut, native_px, gate_rel)
+    det = dict(frames=len(fp_p), fp32_found=len(ref), quant_found=len(pq), misses=len(ref) - len(pq))
+    if not pq:
+        return gate, cos, None, None, None, DetectionStats(**det)
+    fk = np.stack([fp_p[i].keypoints for i in pq])
+    qk = np.stack([quant_p[i].keypoints for i in pq])
+    err = keypoint_error(qk, fk)                       # (M, 17) px
+    box_h = np.array([fp_p[i].box[3] - fp_p[i].box[1] for i in pq], np.float64)
+    pct = err / np.where(box_h > 0, box_h, np.nan)[:, None] * 100.0
+    errors = ErrorStats(**summarize(err), groups=group_medians(err, groups))
+    errors_pct = ErrorStats(**summarize(pct), groups=group_medians(pct, groups))
+    nk = np.stack([native_p[i].keypoints for i in pn]) if pn else None
+    score = ScoreStats(fp32_mean=float(fk[..., 2].mean()),
+                       native_mean=float(nk[..., 2].mean()) if nk is not None else float("nan"),
+                       quant_mean=float(qk[..., 2].mean()))
+    iou = box_iou(np.array([quant_p[i].box for i in pq]), np.array([fp_p[i].box for i in pq]))
+    det.update(box_iou_median=float(np.median(iou)),
+               person_score_fp32_mean=float(np.mean([fp_p[i].score for i in pq])),
+               person_score_quant_mean=float(np.mean([quant_p[i].score for i in pq])))
+    return gate, cos, errors, errors_pct, score, DetectionStats(**det)
 
 
 # ---------------------------------------------------------------- ONNX runs (per frame: batch 1)
@@ -147,21 +245,63 @@ def run_backbone(sess, frames: np.ndarray, mean: Sequence[float], std: Sequence[
     return {n: np.stack(v) for n, v in outs.items()}
 
 
-def run_tail(sess, cuts: Mapping[str, np.ndarray]) -> Tuple[np.ndarray, np.ndarray]:
-    """{cut name: (N, R, C)} -> simcc_x (N, K, Wr), simcc_y (N, K, Hr)."""
+def run_tail(sess, cuts: Mapping[str, np.ndarray]) -> Dict[str, np.ndarray]:
+    """{cut name: (N, ...)} -> {tail output name: (N, ...)}, one frame at a time (batch-1 graphs)."""
     in_names = [i.name for i in sess.get_inputs()]
     if set(in_names) != set(cuts):
         raise ValueError(f"tail inputs {in_names} != cut tensors {sorted(cuts)}")
     out_names = [o.name for o in sess.get_outputs()]
-    pick = [out_names.index("simcc_x"), out_names.index("simcc_y")] \
-        if {"simcc_x", "simcc_y"} <= set(out_names) else [0, 1]
     n = len(next(iter(cuts.values())))
-    xs, ys = [], []
+    outs: Dict[str, List[np.ndarray]] = {o: [] for o in out_names}
     for i in range(n):
         res = sess.run(None, {k: np.ascontiguousarray(cuts[k][i:i + 1], np.float32) for k in in_names})
-        xs.append(res[pick[0]][0])
-        ys.append(res[pick[1]][0])
-    return np.stack(xs), np.stack(ys)
+        for o, y in zip(out_names, res):
+            outs[o].append(y[0])
+    return {o: np.stack(v) for o, v in outs.items()}
+
+
+def simcc_outputs(outs: Mapping[str, np.ndarray]) -> Tuple[np.ndarray, np.ndarray]:
+    """tail outputs -> simcc_x (N, K, Wr), simcc_y (N, K, Hr); by name, else the first two."""
+    names = list(outs)
+    if {"simcc_x", "simcc_y"} <= set(names):
+        return outs["simcc_x"], outs["simcc_y"]
+    return outs[names[0]], outs[names[1]]
+
+
+def yolo_output(outs: Mapping[str, np.ndarray]) -> np.ndarray:
+    """tail outputs -> output0 (N, 56, A); by name, else the only output."""
+    if "output0" in outs:
+        return outs["output0"]
+    if len(outs) == 1:
+        return next(iter(outs.values()))
+    raise ValueError(f"YOLO tail outputs {sorted(outs)}: expected output0")
+
+
+def split_cuts(split_rec: Mapping[str, Any]) -> Dict[str, Tuple[int, ...]]:
+    """split.json cut_tensors -> {tensor name: shape}. The record, not tail.onnx, is the source."""
+    cuts = {}
+    for t in split_rec.get("cut_tensors") or []:
+        name, shape = t.get("tensor"), t.get("shape")
+        if not name or not shape or not all(isinstance(v, int) for v in shape):
+            raise ValueError(f"split.json cut_tensors entry without tensor name or integer shape: {t}")
+        cuts[name] = tuple(shape)
+    if not cuts:
+        raise ValueError("split.json has no cut_tensors")
+    return cuts
+
+
+def check_cuts(cuts: Mapping[str, Sequence[int]], backbone, tail) -> None:
+    """The backbone's outputs and the tail's inputs must be the split's cut tensors; shapes the
+    tail declares (an RTM tail declares none) must equal the record's."""
+    bb = {o.name for o in backbone.get_outputs()}
+    if bb != set(cuts):
+        raise ValueError(f"backbone outputs {sorted(bb)} != split cut tensors {sorted(cuts)}")
+    for i in tail.get_inputs():
+        if i.name not in cuts:
+            raise ValueError(f"tail input {i.name!r} is not a split cut tensor {sorted(cuts)}")
+        shape = list(i.shape or [])
+        if shape and all(isinstance(v, int) for v in shape) and tuple(shape) != tuple(cuts[i.name]):
+            raise ValueError(f"tail input {i.name!r} declares {shape}, split.json says {list(cuts[i.name])}")
 
 
 # ---------------------------------------------------------------- one record
@@ -206,8 +346,9 @@ def identity(record_dir: Path, opt: Optional[Mapping[str, Any]] = None,
 
 def probe_record(record_dir: Path, root: Path, models: Mapping[str, Any], model_cache: Path,
                  gate_rel: float = GATE_REL, session: SessionFactory = ort_session,
-                 tags: Optional[Mapping[str, str]] = None) -> KptProbeResult:
-    from pipekit.inference.onnx_pose import simcc_decode
+                 tags: Optional[Mapping[str, str]] = None, person_conf: float = PERSON_CONF,
+                 nms_iou: float = NMS_IOU) -> KptProbeResult:
+    from pipekit.inference.onnx_pose import simcc_decode, yolo_pose_decode
     from pipekit.workflows.calib.store import FRAMES, set_dir, verify_set
 
     record_dir = Path(record_dir)
@@ -222,13 +363,14 @@ def probe_record(record_dir: Path, root: Path, models: Mapping[str, Any], model_
         raise ValueError(f"{model} not under models: in the config")
     spec = ModelSpec.from_entry(model, models[model], model_cache)
     base["layout"] = spec.layout
-    if spec.adapter != "simcc":
-        raise ValueError(f"adapter {spec.adapter!r}: kpt_probe handles simcc only (YOLO decode not built)")
+    if spec.adapter not in ("simcc", "yolov8_pose"):
+        raise ValueError(f"adapter {spec.adapter!r}: kpt_probe handles simcc and yolov8_pose")
 
     split = root / "splits" / model / split_key
-    for f in ("backbone.onnx", "tail.onnx"):
+    for f in ("backbone.onnx", "tail.onnx", "split.json"):
         if not (split / f).is_file():
             raise FileNotFoundError(f"{split / f} missing")
+    cuts = split_cuts(json.loads((split / "split.json").read_text()))
     pdir = set_dir(root, "probe", probe)
     cs = verify_set(pdir)                                  # re-hashes frames.npy
     if (want := opt.get("inputs", {}).get("probe_frames_sha256")) and want != cs.frames_sha256:
@@ -245,22 +387,39 @@ def probe_record(record_dir: Path, root: Path, models: Mapping[str, Any], model_
         raise ValueError(f"probe set has {len(frames)} frames, DFC outputs {n}")
 
     bb, tail = session(split / "backbone.onnx"), session(split / "tail.onnx")
-    cuts = {o.name: o.shape for o in bb.get_outputs()}
+    check_cuts(cuts, bb, tail)
     norm = opt["normalization"]
     fp_cut = run_backbone(bb, frames, norm["mean"], norm["std"])
     native_cut, quant_cut = match_outputs(native, cuts), match_outputs(quant, cuts)
-
-    hw = tuple(frames.shape[1:3])
-    kp = {name: simcc_decode(*run_tail(tail, c), hw)
-          for name, c in (("fp", fp_cut), ("native", native_cut), ("quant", quant_cut))}
+    runs = (("fp", fp_cut), ("native", native_cut), ("quant", quant_cut))
     groups = LAYOUTS[spec.layout]
-    gate, cos, errors, score = evaluate(fp_cut, native_cut, quant_cut, kp["fp"], kp["native"],
-                                        kp["quant"], groups, gate_rel)
+    notes = []
+
+    if spec.adapter == "simcc":
+        hw = tuple(frames.shape[1:3])
+        kp = {name: simcc_decode(*simcc_outputs(run_tail(tail, c)), hw) for name, c in runs}
+        gate, cos, errors, score = evaluate(fp_cut, native_cut, quant_cut, kp["fp"], kp["native"],
+                                            kp["quant"], groups, gate_rel)
+        yolo = {}
+    else:
+        conf = (models[model].get("calib_check") or {}).get("person_conf", person_conf)
+        top = {name: [(yolo_pose_decode(o, conf, nms_iou) or [None])[0] for o in yolo_output(run_tail(tail, c))]
+               for name, c in runs}
+        gate, cos, errors, errors_pct, score, det = evaluate_yolo(
+            fp_cut, native_cut, quant_cut, top["fp"], top["native"], top["quant"], groups, gate_rel)
+        yolo = dict(error_pct_box=errors_pct, detection=det)
+        if det.fp32_found < det.frames:
+            notes.append(f"FP32 found no person in {det.frames - det.fp32_found} frame(s)")
+        if errors is None:
+            notes.append("quantized output found no person in any frame")
+        elif det.misses:
+            notes.append(f"quantized output missed the person in {det.misses} frame(s)")
+
     return KptProbeResult(**base, status="ok" if gate.passed else "gate_failed", n_frames=n, gate=gate,
-                          row_cosine_median=cos, error_px=errors, score=score,
+                          row_cosine_median=cos, error_px=errors, score=score, **yolo,
                           message="; ".join(m for m in (
                               "" if gate.passed else "native differs from FP32: metrics not trustworthy",
-                              tag_note) if m),
+                              *notes, tag_note) if m),
                           tool=_tool_info())
 
 
@@ -304,6 +463,9 @@ COLUMNS = [
     Column("body", "error_px.groups.body", 7, _f2),
     Column("ankles", "error_px.groups.ankles", 7, _f2),
     Column("feet", "error_px.groups.feet", 7, _f2),
+    Column("%h_med", "error_pct_box.median", 6, _f2),
+    Column("iou", "detection.box_iou_median", 5, _f2),
+    Column("miss", "detection.misses", 4),
     Column("sc_fp", "score.fp32_mean", 6, _f2),
     Column("sc_q", "score.quant_mean", 6, _f2),
     Column("script_extra / message", ".", 60, lambda d: _last_cell(d), "<"),
@@ -312,7 +474,8 @@ COLUMNS = [
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="python -m capstone_tools.kpt_probe",
-                                description="keypoint screen of DFC optimize records against FP32 (read-only)")
+                                description="keypoint screen of DFC optimize records against FP32 (read-only); "
+                                            "SimCC (RTMPose, RTMW) and YOLOv8-pose")
     p.add_argument("records", nargs="+", type=Path, help="optimize record directories")
     p.add_argument("--env", type=Path, required=True, help="pipekit env file (ARTIFACT_ROOT, model cache)")
     p.add_argument("--config", type=Path, required=True, help="optimize YAML with the models: entries")
@@ -332,7 +495,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     settings = load_settings(args.env)
     root = Path(settings.artifact_root)
     model_cache = Path(getattr(settings, "model_cache", "."))
-    models = (yaml.safe_load(args.config.read_text()) or {}).get("models") or {}
+    config = yaml.safe_load(args.config.read_text()) or {}
+    models = config.get("models") or {}
+    person_conf = float((config.get("calib_check") or {}).get("person_conf", PERSON_CONF))
     tags = load_tags(args.tags)
     try:
         sink = make_sink(args.out, args.out_path, COLUMNS, also_table=args.also == "table")
@@ -340,12 +505,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         raise SystemExit(f"[kpt_probe] {e}")
     header = {"tool": _tool_info(), "config": str(args.config), "env": str(args.env),
               "artifact_root": str(root), "gate_rel": args.gate_rel, "tags": str(args.tags) if args.tags else None,
+              "person_conf": person_conf, "nms_iou": NMS_IOU,
               "records": [str(r) for r in args.records]}
     counts = {s: 0 for s in ("ok", "gate_failed", "error")}
     sink.open(header)
     try:
         for rec in args.records:
-            res = probe_or_error(rec, root, models, model_cache, args.gate_rel, tags=tags)
+            res = probe_or_error(rec, root, models, model_cache, args.gate_rel, tags=tags, person_conf=person_conf)
             counts[res.status] += 1
             sink.write(res)
             if res.status == "error" and args.out != "table" and args.also != "table":
