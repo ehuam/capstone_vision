@@ -2,11 +2,11 @@
 FP32 ONNX pose models behind one interface: frame in (uint8 RGB, already at the model's input
 size, as a calibration set or the deployment preprocessing makes it), people out.
 
-    YoloV8PoseModel  one-stage, letterboxed frame -> people (box, score, 17 keypoints)
-    SimCCModel       top-down, person crop -> one person (keypoints from SimCC x/y bins)
-    simcc_decode     the SimCC decode alone, for outputs that did not come from a full ONNX run
-                     (a split's tail on DFC outputs; later HEF outputs)
-    
+    YoloV8PoseModel   one-stage, letterboxed frame -> people (box, score, 17 keypoints)
+    SimCCModel        top-down, person crop -> one person (keypoints from SimCC x/y bins)
+    simcc_decode      the SimCC decode alone, for outputs that did not come from a full ONNX run
+                      (a split's tail on DFC outputs; later HEF outputs)
+    yolo_pose_decode  the YOLOv8-pose decode alone (threshold, NMS), for the same reason
 
 Normalization is the model entry's mean / std: (pixel - mean) / std, the same as the DFC model
 script, so FP32 here and the optimized HAR see the same numbers.
@@ -60,26 +60,11 @@ class YoloV8PoseModel(PoseModel):
         self.conf, self.iou = conf, iou
 
     def __call__(self, rgb: np.ndarray) -> List[Person]:
-        import cv2
         out = self.sess.run(None, {self.input_name: self.tensor(rgb)})[0][0]
-        if out.shape[0] > out.shape[1]:
-            out = out.T
-        if out.shape[0] != 56:
-            raise ValueError(f"{self.spec.name}: output has {out.shape[0]} channels, pose expects 56")
-        score = out[4]
-        keep = np.where(score >= self.conf)[0]
-        if keep.size == 0:
-            return []
-        cx, cy, w, h = out[0, keep], out[1, keep], out[2, keep], out[3, keep]
-        xywh = np.stack([cx - w / 2, cy - h / 2, w, h], 1)
-        idx = np.asarray(cv2.dnn.NMSBoxes(xywh.tolist(), score[keep].tolist(), self.conf, self.iou)).reshape(-1)
-        people = []
-        for i in idx:
-            a = keep[i]
-            x1, y1, bw, bh = xywh[i]
-            kpts = out[5:, a].reshape(17, 3).astype(np.float32)
-            people.append(Person(kpts, float(score[a]), (float(x1), float(y1), float(x1 + bw), float(y1 + bh))))
-        return sorted(people, key=lambda p: -p.score)
+        try:
+            return yolo_pose_decode(out, self.conf, self.iou)
+        except ValueError as e:
+            raise ValueError(f"{self.spec.name}: {e}") from None
 
 
 class SimCCModel(PoseModel):
@@ -117,3 +102,34 @@ def simcc_decode(sx: np.ndarray, sy: np.ndarray, hw: Tuple[int, int]) -> np.ndar
     x, y = sx.argmax(-1) / rx, sy.argmax(-1) / ry
     s = np.minimum(sx.max(-1), sy.max(-1))
     return np.stack([x, y, s], -1).astype(np.float32)
+
+
+def yolo_pose_decode(out: np.ndarray, conf: float = 0.5, iou: float = 0.45) -> List[Person]:
+    """
+    YOLOv8-pose output of one frame -> people, highest person score first.
+    out (56, A) or (A, 56): cx, cy, w, h, person score, 17 x (x, y, score), in input pixels.
+    Person score >= conf, then NMS at iou (cv2.dnn.NMSBoxes). Used by YoloV8PoseModel (full ONNX)
+    and by kpt_probe (a split's tail on DFC outputs; later HEF outputs), so both decode alike.
+    """
+    import cv2
+    out = np.asarray(out)
+    if out.ndim != 2:
+        raise ValueError(f"output {out.shape}: expected 2-D (56, A) or (A, 56)")
+    if out.shape[0] != 56 and out.shape[1] == 56:
+        out = out.T                                    # (A, 56) -> (56, A)
+    if out.shape[0] != 56:
+        raise ValueError(f"output {out.shape} has no axis of 56 channels (pose expects 56)")
+    score = out[4]
+    keep = np.where(score >= conf)[0]
+    if keep.size == 0:
+        return []
+    cx, cy, w, h = out[0, keep], out[1, keep], out[2, keep], out[3, keep]
+    xywh = np.stack([cx - w / 2, cy - h / 2, w, h], 1)
+    idx = np.asarray(cv2.dnn.NMSBoxes(xywh.tolist(), score[keep].tolist(), conf, iou)).reshape(-1)
+    people = []
+    for i in idx:
+        a = keep[i]
+        x1, y1, bw, bh = xywh[i]
+        kpts = out[5:, a].reshape(17, 3).astype(np.float32)
+        people.append(Person(kpts, float(score[a]), (float(x1), float(y1), float(x1 + bw), float(y1 + bh))))
+    return sorted(people, key=lambda p: -p.score)
