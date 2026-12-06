@@ -1,0 +1,103 @@
+#+TITLE: Session log 2026-12-05/06: YOLO grid complete (optimize, compile, keypoints), kpt_probe YOLO path
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-12-06 Sun>
+#+FILETAGS: :pipekit:hpc:compile:kpt_probe:yolo:session:
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+Snapshot log: starts where [[file:claude/session_log_2026-12-04_02.org]] ends (34 compiles done; n/m L3/L4 on the
+HPC) and runs alongside [[file:claude/session_log_2026-12-05.org]] (VM 103 work). Earlier logs are not edited.
+Host: VM 102 (=capstone-ws=), =torch-cuda=, =~/scripts/capstone_vision/setup=. Times: VM clock.
+Results: [[file:claude/yolo_grid_results_2026-12-06.org]]. Next test: [[file:claude/vm103_chip_sweep_test_plan_2026-12-06.org]].
+
+* 1. Summary
+- *The YOLO grid is complete*: 45 optimize records (L0-L4 x 3 ratios x n/s/m), 45 compiles, 45 keypoint
+  screens. =optimize_calib01.json=: 51 done, 0 failed.
+- *Context count is fixed by the model*: n and s 2, m 3, at every level and ratio.
+- *kpt_probe 0.3.0 / 0.3.1*: YOLOv8-pose path (DFC (N, H, W, C) layout, shared =yolo_pose_decode=, top person
+  per frame, % of box height, box IoU, misses); cut shapes from =split.json=; ratio and synthetic in the
+  result; synthetic records =skipped=. Tests pass on VM 102.
+- *Main finding*: heavy 4-bit at L0-L1 breaks detection (yolov8m finds nobody at r 0.6); L3 / L4 restore
+  every model to about 2.6-2.8 px; at L4 all three models sit at 2.4-2.5 px of their FP32.
+
+* 2. HPC: the last L3 / L4 tasks
+| Array | Result |
+|-------+--------|
+| 141065 (n/m L3) | 6 / 6 =COMPLETED=: n 38:55-40:00, m 1:48:00-1:49:48 |
+| 141067 (n/m L4) | n r0 2:11:51, m r0 6:13:43, n r0.3 2:02:02; the rest =COMPLETED= by 12-05 22:25 |
+- Slurm ran 141067_0 before the L3 tasks (both eligible, same priority); =scontrol hold 141067= after task 1
+  let L3 finish first; =scontrol release= afterwards.
+- Ingest in steps as tasks finished (rsync of =results/=, then =ingest=); the last at 22:25: =done 3=;
+  ledger 51 done, 0 running, 0 failed.
+- Shell variables lost in a new window (=--ledger: expected one argument=): =pipekit/envs/vars.sh= suggested.
+
+* 3. Compiles
+| Ledger | Done |
+|--------+------|
+| =compile_yolov8n_pose_640.json= | 15 |
+| =compile_yolov8s_pose_640.json= | 15 |
+| =compile_yolov8m_pose_640.json= | 15 (last two: L4 r0.3, r0.6) |
+- Planned in steps with =compile-plan --model= into the same ledgers (=added= only the new records).
+- One run started in a session that was never created (=c_s=, 12-04) and one with 0 running (=c_m3=): check
+  =running: 1= on every ledger after starting runs.
+- Context check (=re.search('"contexts": (\d+)')= over =compile.json=): yolov8n ={'2': 20}= (incl. 5 synthetic),
+  yolov8s ={'2': 15}=, yolov8m ={'3': 15}=; RTMPose E2 L2 4.
+- =split_ledger.history.json= (13 failed, 11-24 split bring-up) moved to =/data/ledgers/archive/=.
+
+* 4. How DFC compiles (explained in the session)
+Single-context attempt -> partition search (cut points into contexts that fit; scored by estimated throughput;
+"Found valid partition", then "Searching for a better partition") -> mapping (layers to clusters, memory,
+routes) -> kernels and HEF. Default settings return far sooner than =max= (the 30 h RTMW E2 run). References:
+DFC User Guide (multi-context, =performance_param=, =context_switch_param=, =resources_param=, =allocator_param=),
+Hailo community forum, =hailo profiler <compiled.har>=.
+
+* 5. kpt_probe: YOLO path
+** 5.1 Facts checked before code
+| Check | Result |
+|-------+--------|
+| YOLO =tail.onnx= | inputs: the 9 head convs with full shapes; output =output0 [1, 56, 8400]= (as the full model) |
+| =split.json= =cut_tensors= | ={tensor, producer_node, producer_op, shape}=; RTMPose =[1, 26, 48]=; YOLO nine =[1, C, H, W]= |
+| DFC YOLO outputs (=probe_outputs.npz=) | =native_0..8=, =quant_0..8=, =(32, H, W, C)= float16 |
+| RTM tail input =633= | declared without a shape (found 12-05) -> cut shapes from =split.json= |
+| thresholds | calib-check's: =calib_check.person_conf= 0.5 (config), NMS IoU 0.45 (=YoloV8PoseModel= default) |
+| =optimize.json= | =ratio_requested=, =ratio_achieved=, =synthetic= at the top level |
+** 5.2 Decisions
+| Decision | Why |
+|----------+-----|
+| error in px and as % of the FP32 box height (both fields) | crop px (RTM) and letterbox px (YOLO) are not comparable; % of height is |
+| reuse calib-check's thresholds | FP32 behaves as when the sets were checked |
+| top person per frame; a frame where the quantized model finds nobody is a miss | calib-check: one person in 100 % of frames |
+| cut shapes and names from =split.json=, checked against the backbone outputs and declared tail inputs | one rule for all models; the RTM tail declares none |
+| ratio and synthetic carried in the result; synthetic -> =skipped= (not an error) | the grid's second axis belongs in the code, like the level (Edgar) |
+| full files, not patches | files go into the repo on the Mac, committed, pulled on VM 102 (Edgar) |
+** 5.3 Code
+| File | Change |
+|------+--------|
+| =pipekit/inference/onnx_pose.py= | =yolo_pose_decode= factored out of =YoloV8PoseModel= (calib-check and kpt_probe decode alike); finds the 56-channel axis directly (the old check flipped outputs with fewer than 56 anchors; never hit with 8,400) |
+| =pipekit/eval/metrics.py= | =box_iou= |
+| =pipekit/models/kpt_eval.py= | =DetectionStats=; =error_pct_box=, =detection=, =ratio_requested=, =ratio_achieved=, =synthetic=; status =skipped=; schema 1 kept (optional fields) |
+| =capstone_tools/kpt_probe.py= (0.3.1) | =dfc_to_nchw=, =to_cut_layout=, =split_cuts=, =check_cuts=, generic =run_tail=, =evaluate_yolo=; columns =r=, =%h_med=, =iou=, =miss= |
+| =tests/test_kpt_eval.py= | YOLO decode and layout; YOLO end to end (0 px; 1 px shift = 12.5 % of an 8 px box; misses; no person); ratio and synthetic cases; =split.json= in the SimCC case |
+Tests on VM 102: =test_kpt_eval.py= and =test_calib_check.py= all passed.
+** 5.4 Runs
+yolov8s first (15 ok, 2 errors: synthetic records, then =skipped= in 0.3.1), then n and m: 45 ok, 0 gate
+failed, 7 skipped. Results and reading: [[file:claude/yolo_grid_results_2026-12-06.org]].
+
+* 6. Analysis direction (agreed)
+Jupyter on VM 102 (=jupyter lab --no-browser=, SSH tunnel from the Mac), reusing pipekit's library; notebooks
+first (grid table, keypoint overlays), scripts after. Keypoints can be drawn as skeletons over the probe crops
+(FP32 vs quantized). To check: pandas, matplotlib, jupyterlab in =torch-cuda=.
+
+* 7. Open items
+- [ ] Commit the kpt_probe 0.3.1 files (five) if not yet; tag the commit used for the grid JSONL.
+- [ ] VM 103 chip sweep: decide route (pilot by hand vs =bench= chip mode); HEF index; VM 102 idle window.
+- [ ] Notebook: grid table from records + JSONL; fidelity vs FPS / energy once the sweep exists.
+- [ ] H4: HEF outputs vs emulator on the probe frames (Python runner).
+- [ ] RTM series re-run with 0.3.1 (should equal 12-02: E2 5.06 px, E2 L2 6.52 px).
+- [ ] Eval clips (=clip-build=) for jitter; YOLO on eval_01.
+
+* Activity Log
+| Date       | Entry |
+|------------+-------|
+| 2026-12-05 | HPC L3 done, L4 hold/release; ingests; compiles of the new records; DFC placement explained |
+| 2026-12-06 | all 45 YOLO compiles; kpt_probe 0.3.0 (YOLO) and 0.3.1 (ratio, skipped); the three-model grid |
