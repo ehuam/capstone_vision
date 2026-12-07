@@ -9,8 +9,9 @@
 # OUTDIR/<UTC>_<label>/ per HEF:
 #   inputs.sha256      sha256 of the HEF and the input file
 #   parse_hef.txt      contexts, streams, formats (check against compile.json)
+#   cooldown.txt       COOL s of nothing, so heat from the previous HEF does not carry over
 #   idle_power.txt     measure-power, IDLE s, before the HEF is loaded
-#   warmup.txt         run, WARM s, discarded
+#   warmup.csv         run, WARM s, discarded as a measurement; its temperature = the HEF's starting temperature
 #   benchmark_<r>.csv  benchmark: hw_only, streaming, latency modes, T s each; FPS, chip latency, power
 #   run_<r>.csv        run: chip and overall latency, power, temperature, T s
 #   *.txt              each tool's console output (errors land here)
@@ -18,7 +19,9 @@
 #   counters_{start,end}.txt  /proc/stat cpu line and the hailo interrupt line, read between windows only
 # OUTDIR/env.txt: HailoRT version, module identity, PCIe link, CPU, kernel, settings.
 #
-# Settings (environment variables): T=15 REPS=3 IDLE=20 WARM=5 SP=1100 AF=256 PM=performance
+# Settings (environment variables): T=15 REPS=3 COOL=120 IDLE=20 WARM=5 SP=1100 AF=256 PM=performance
+# Power rises with chip temperature (pilot 2026-12-06: +0.2 W over about 20 C at the same FPS), so every HEF
+# starts after the same cool-down, and the list order should be randomized (hef_index --run-list).
 # Nothing samples during a timed window; the tools' own power and temperature sampling is part of the
 # measurement. Each hailortcli call ends its own power measurement; Ctrl-C stops the current call and the
 # script, and the next call starts clean.
@@ -26,7 +29,7 @@ set -uo pipefail
 
 LIST=${1:?usage: chip_pilot.sh LIST OUTDIR}
 OUT=${2:?usage: chip_pilot.sh LIST OUTDIR}
-T=${T:-15}; REPS=${REPS:-3}; IDLE=${IDLE:-20}; WARM=${WARM:-5}
+T=${T:-15}; REPS=${REPS:-3}; COOL=${COOL:-120}; IDLE=${IDLE:-20}; WARM=${WARM:-5}
 SP=${SP:-1100}; AF=${AF:-256}; PM=${PM:-performance}
 mkdir -p "$OUT"
 trap 'echo "[chip_pilot] interrupted"; exit 130' INT TERM
@@ -48,7 +51,7 @@ step() {              # step DIR NAME CMD...: console to DIR/NAME.txt, window an
 
 {
   echo "utc_start $(utc)"; echo "host $(hostname)"; uname -r
-  echo "settings T=$T REPS=$REPS IDLE=$IDLE WARM=$WARM SP=$SP AF=$AF PM=$PM"
+  echo "settings T=$T REPS=$REPS COOL=$COOL IDLE=$IDLE WARM=$WARM SP=$SP AF=$AF PM=$PM"
   hailortcli --version
   hailortcli fw-control identify
   for d in /sys/bus/pci/devices/*; do
@@ -75,8 +78,10 @@ while read -r label hef bin _rest; do
   sha256sum "$hef" "$bin" > "$d/inputs.sha256"
   counters "$d/counters_start.txt"
   step "$d" parse_hef  hailortcli parse-hef "$hef"
+  step "$d" cooldown   sleep "$COOL"
   step "$d" idle_power hailortcli measure-power --duration "$IDLE" --sampling-period "$SP" --averaging-factor "$AF"
-  step "$d" warmup     hailortcli run "$hef" -t "$WARM" --input-files "$bin" --power-mode "$PM" --dont-show-progress
+  step "$d" warmup     hailortcli run "$hef" -t "$WARM" --input-files "$bin" --power-mode "$PM" \
+       --measure-temp --dont-show-progress --csv "$d/warmup.csv"
   for r in $(seq 1 "$REPS"); do
     step "$d" "benchmark_$r" hailortcli benchmark "$hef" -t "$T" --input-files "$bin" --power-mode "$PM" \
          --sampling-period "$SP" --averaging-factor "$AF" --csv "$d/benchmark_$r.csv"
