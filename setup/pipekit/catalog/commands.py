@@ -2,15 +2,23 @@
 CLI: `python -m pipekit catalog-build --env pipekit/envs/ws.env [--config pipekit/config/catalog.yaml]`.
 Registered by importing this module (pipekit.app.WORKFLOWS). duckdb and PyYAML are imported when the command
 runs, so the CLI starts without them.
+
+Checks are reported through logging: errors at ERROR, warnings at WARNING, info (an older-schema source, a
+reference to a superseded record, a sweep without a manifest) at DEBUG, shown with --verbose. All of them are
+always in the catalog's checks.json and its v_problems view.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import logging
 from pathlib import Path
 
 from pipekit.core.cli import Command
+from pipekit.core.logging_config import get_logger
 from pipekit.core.settings import load_settings
+
+logger = get_logger(None, __name__)
 
 DEFAULT_CONFIG = Path("pipekit/config/catalog.yaml")
 
@@ -25,13 +33,14 @@ class CatalogBuildCommand(Command):
         parser.add_argument("--out-root", type=Path, help="override the config's out_root")
         parser.add_argument("--strict", action="store_true", help="fail (write nothing) on any error check")
         parser.add_argument("--force", action="store_true", help="rebuild even if this key exists")
-        parser.add_argument("--show", choices=("error", "warning", "info"), default="warning",
-                            help="print checks of this severity and worse (default warning)")
+        parser.add_argument("--verbose", action="store_true", help="also log info checks (DEBUG level)")
 
     def run(self, args: argparse.Namespace) -> int:
         import yaml
         from .build import CatalogConfig, build
 
+        if args.verbose:
+            logging.getLogger("pipekit.catalog").setLevel(logging.DEBUG)      # this package only
         settings = load_settings(args.env)
         if not args.config.is_file():
             raise FileNotFoundError(f"catalog config not found: {args.config}")
@@ -47,10 +56,9 @@ class CatalogBuildCommand(Command):
         print(f"[catalog] key {res.key} -> {res.path}{' (reused)' if res.reused else ''}")
         print(f"[catalog] sources {res.sources}; checks {json.dumps(res.checks)}")
         print("[catalog] rows " + ", ".join(f"{k} {v}" for k, v in res.counts.items() if v))
-        order = {"error": 0, "warning": 1, "info": 2}
         checks_file = res.path / "checks.json"
         if checks_file.is_file():
             for c in json.loads(checks_file.read_text()):
-                if order[c["severity"]] <= order[args.show]:
-                    print(f"  {c['severity']:7} {c['kind']:12} {c['subject']}: {c['message']}")
+                level = {"error": logging.ERROR, "warning": logging.WARNING}.get(c["severity"], logging.DEBUG)
+                logger.log(level, f"[catalog] {c['kind']} {c['subject']}: {c['message']}")
         return 1 if res.checks.get("error") else 0

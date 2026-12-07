@@ -122,7 +122,7 @@ def _git_commit(where: Path) -> Optional[str]:
 def assemble(col: Collector, cfg: CatalogConfig, key: str, code_sha: str, built_at: str) -> tuple[dict, list[dict]]:
     """Step 3 plus the provenance tables: the full set of rows to write, and the checks."""
     rows = col.rows
-    checks = run_checks(rows)
+    checks = run_checks(rows, col.superseded)
     rows["checks"] = checks
     counts = {name: len(rows.get(name) or []) for name in TABLES if name != "catalog_meta"}
     rows["catalog_meta"] = [row_for(TABLES["catalog_meta"], dict(

@@ -6,7 +6,9 @@ nothing here raises on bad data. The build writes the result as the checks table
     kind            severity                    finds
     source          error / info                a source the readers could not use (info: an older schema)
     primary_key     error                       two rows with the same key
-    foreign_key     per ForeignKey.severity     a row whose referenced row is missing (an orphan)
+    foreign_key     per ForeignKey.severity     a row whose referenced row is missing (an orphan); info when the
+                                                referenced record was moved to *_superseded/ (e.g. a kpt screen
+                                                of a superseded optimize record)
     contexts        warning                     chip (parse-hef), compile.log and compile.json disagree
     script_drift    error                       an optimize record's fields differ from its own script
     manifest        error / info                a sweep folder that fails its MANIFEST.sha256 (info: none)
@@ -44,8 +46,8 @@ def check_sources(rows: dict) -> list[dict]:
     return out
 
 
-def check_keys(rows: dict) -> list[dict]:
-    out = []
+def check_keys(rows: dict, superseded: dict[str, dict[str, str]] | None = None) -> list[dict]:
+    out, superseded = [], superseded or {}
     for name, spec in TABLES.items():
         data = rows.get(name) or []
         counts = Counter(_key(r, spec.primary_key) for r in data)
@@ -57,9 +59,14 @@ def check_keys(rows: dict) -> list[dict]:
             missing = sorted({_key(r, fk.columns) for r in data
                               if all(v is not None for v in _key(r, fk.columns)) and _key(r, fk.columns) not in ref},
                              key=str)
+            moved = superseded.get(fk.table, {})
             for k in missing:
-                out.append(_check(fk.severity, "foreign_key", name, k,
-                                  f"{dict(zip(fk.columns, k))} has no row in {fk.table}"))
+                if len(k) == 1 and k[0] in moved:
+                    out.append(_check("info", "foreign_key", name, k,
+                                      f"{dict(zip(fk.columns, k))} refers to a superseded record ({moved[k[0]]})"))
+                else:
+                    out.append(_check(fk.severity, "foreign_key", name, k,
+                                      f"{dict(zip(fk.columns, k))} has no row in {fk.table}"))
     return out
 
 
@@ -105,9 +112,9 @@ def check_chip(rows: dict) -> list[dict]:
     return out
 
 
-def run_checks(rows: dict) -> list[dict]:
+def run_checks(rows: dict, superseded: dict[str, dict[str, str]] | None = None) -> list[dict]:
     """Every check, sorted by severity, kind and subject; identical inputs give identical output."""
-    found = (check_sources(rows) + check_keys(rows) + check_contexts(rows) + check_script_drift(rows)
+    found = (check_sources(rows) + check_keys(rows, superseded) + check_contexts(rows) + check_script_drift(rows)
              + check_chip(rows))
     uniq = {c["check_id"]: c for c in found}
     return sorted(uniq.values(), key=lambda c: (SEVERITY_ORDER[c["severity"]], c["kind"], c["subject"] or ""))
