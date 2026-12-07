@@ -474,18 +474,38 @@ Findings:
    58.2 Mbps per frame; memory utilization 93.8 / 97.7 % in two clusters of one context.
 
 ** R6. Cost of the optimization levels
-| Model | L2 (QFT) | L3 (Adaround) r0 / 0.3 / 0.6 | L4 (Adaround) r0 / 0.3 / 0.6 |
-|-------+----------+------------------------------+------------------------------|
-| YOLOv8n | 317-320 s | 38:55 / 39:32 / 40:00 | 2:11:51 / 2:02:02 / (sacct) |
-| YOLOv8s | 382-391 s | 57:07 / 56:33 / 1:11:05 | 3:22:06 / 3:21:53 / 4:05:58 |
-| YOLOv8m | 572-589 s | 1:48:00 / 1:48:37 / 1:49:48 | 6:13:43 / (sacct) / (sacct) |
-(A100; L2 is the =optimize()= time, L3 / L4 the Slurm elapsed time per task. L0-L1 on VM 102's CPU take minutes; bias
-correction dominates L1, announcing up to 18.45 GB of scratch for YOLOv8n.)
-- QFT gains most from the GPU: 3 s per step on the CPU vs 173 ms on the A100 (7.6x); YOLOv8n L2 1,504 s -> 319 s.
-- Adaround trains one layer at a time: 26.6 s per layer for YOLOv8n, 44.2 s for YOLOv8s (synthetic calibration).
-- Ratio 0.6 costs 20-25 % more at both Adaround levels.
-- The cluster account allows one GPU at a time, so the 30 GPU contracts ran serially (about 17 GPU-hours for n and m at
-  L3 / L4 alone).
+DFC =optimize()= time in seconds, from each record (=optimize.json= -> =timings_s.optimize=), ratios 0 / 0.3 / 0.6.
+L0-L1 on VM 102's CPU (16 vCPU), L2-L4 on one A100. Real calibration (calib_01, 1,024 frames) only.
+| Model | L0 (CPU) | L1 (CPU) | L2 (A100, QFT) | L3 (A100, Adaround) | L4 (A100, Adaround) |
+|-------+----------+----------+----------------+---------------------+---------------------|
+| YOLOv8n | 118 / 167 / 173 | 1,331 / 1,307 / 1,182 | 320 / 319 / 317 | 2,218 / 2,267 / 2,297 | 7,790 / 7,194 / 7,638 |
+| YOLOv8s | 234 / 306 / 307 | 2,183 / 2,118 / 1,955 | 382 / 388 / 391 | 3,281 / 3,239 / 4,096 | 11,979 / 11,965 / 14,603 |
+| YOLOv8m | 462 / 585 / 613 | 4,158 / 4,217 / 4,913 | 589 / 574 / 572 | 6,247 / 6,288 / 6,366 | 22,195 / 20,900 / 21,068 |
+- *L4 costs about 3.5x L3* for every model (r0: n 3.51, s 3.65, m 3.55): the same Adaround with four times the
+  images (1,024 vs 256).
+- *L2 on the A100 is cheaper than L1 on the CPU*: bias correction on 16 vCPUs takes 20-80 min (YOLOv8m 69-82 min); QFT on
+  the A100 takes 5-10 min. Bias correction also announces up to 18.45 GB of scratch (YOLOv8n).
+- *Adaround scales with the model*: at L3 r0, 30.8 / 45.6 / 67.9 s per convolution layer (72 / 72 / 92 layers) for
+  n / s / m.
+- *The 4-bit ratio barely changes the GPU levels*, with one exception: YOLOv8s at ratio 0.6 costs 22-26 % more at L3
+  and L4. YOLOv8n and m do not show it (YOLOv8m L4 is about 6 % *faster* at 0.3 and 0.6 than at 0). One run each.
+- At L0 the ratio adds 4-bit assignment time (YOLOv8m 462 -> 613 s).
+- QFT gains most from the GPU: YOLOv8n L2 on the CPU took 1,504 s (Phase 0, synthetic calibration) against 320 s on
+  the A100.
+- *Calibration content changes the cost of some levels, not others* (YOLOv8n, real vs synthetic, same settings):
+  L2 320 vs 319 s (no change); L1 1,331 vs 953 s (+40 %); L3 2,218 vs 2,052 s (+8 %); L0 r0.3 167 vs 123 s (+36 %).
+  Timings measured on synthetic sets therefore understate bias correction and Adaround on real footage.
+- *GPU time for the grid*: 46.0 A100-hours of =optimize()= for the 27 GPU records (n 8.4 h, s 14.0 h, m 23.6 h). The
+  account allows one GPU at a time, so they ran serially.
+- Slurm elapsed time per task (=sacct=) adds 100-360 s to =optimize()= (container start, staging, emulation on the
+  probe set, export); the full per-task times are in the HPC logs.
+#+begin_comment
+Duplicates in the record tree come from synthetic-calibration runs (2026-11-28) and were excluded by bundle ID for the
+GPU levels (hpc-20261128T115146Z-ad6486, -121723Z-b363a2, -232016Z-41bfd8, -234348Z-e8da03). The CPU duplicates were
+resolved with .synthetic (2026-12-07): real yolov8n L0 r0 aebcb646ebdf1fbb (118.17 s), L0 r0.3 df17c7e93db90609
+(166.75 s), L1 r0 8f587ff2dc31c232 (1331.37 s); synthetic 5117569695373046, 99b01c8cdf2dbb7f, ab145daa82fd398f,
+10c6bca2269be8c7 (L2), 7816a1a4a2243a2c (L3). yolov8s / m duplicates to check the same way.
+#+end_comment
 
 ** R7. Edge accelerator: chip-mode sweep
 *** Preliminary reading (format check, 2026-12-05; VM 102 compiling on the same host)
