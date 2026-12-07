@@ -1,0 +1,14 @@
+# pipekit/config/videos_presentation.yaml
+videos:
+  - name: rtmpose_precision
+    take: /capstone/corpus/evaluation/<eval_01 take folder>
+    camera: front
+    window: {from: basic_half, to: end_still}        # segment labels, or seconds
+    layout: side_by_side
+    panels:
+      - {label: "FP32",          kind: fp32, model: rtmpose_m_halpe26_256x192}
+      - {label: "INT8",          kind: emu,  optimize_key: ef476a2dd11b0065}
+      - {label: "INT8 + dw16",   kind: emu,  optimize_key: 0bad58a7369457af}
+    overlays: [skeleton, {trail: {seconds: 0.5, joints: [ankles, feet]}}]
+    slow: {segment: end_still, factor: 0.5}
+    caption: provenance          # record keys; "emulated" or "chip, VM 103"
