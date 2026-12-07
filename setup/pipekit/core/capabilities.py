@@ -17,6 +17,10 @@ from typing import Iterable, Optional
 from pipekit.models.host import GPU, HostProfile
 
 _CG = Path('/sys/fs/cgroup')
+_PCI = Path('/sys/bus/pci/devices')
+_DEV = Path('/dev')
+HAILO_VENDOR = "0x1e60"
+HAILO_DEVICES = {"0x2864": "hailo8"}          # PCI device id -> tag (Hailo-8: 1e60:2864, VM 103 2026-12-05)
 
     
 def _cgroup_values(name:str) -> list[str]:
@@ -113,7 +117,26 @@ def _disK_free_gb(path: Optional[Path]) -> Optional[float]:
         return None
     
 
+def _accelerator_tags(pci: Path = _PCI, dev: Path = _DEV) -> frozenset[str]:
+    """
+    Tags for accelerators this process can open: a Hailo PCI device (vendor 0x1e60, the same test as
+    chip_pilot.sh) whose driver has made a /dev/hailo* node. Hailo-8 -> "hailo8"; an unknown Hailo device id
+    -> "hailo". Module identity (serial, firmware) is edgecheck's job, not the scheduler's.
+    """
+    if not any(dev.glob("hailo*")):
+        return frozenset()
+    found = set()
+    for d in sorted(pci.glob("*")):
+        try:
+            if (d / "vendor").read_text().strip() == HAILO_VENDOR:
+                found.add(HAILO_DEVICES.get((d / "device").read_text().strip(), "hailo"))
+        except OSError:
+            continue
+    return frozenset(found)
+
+
 def probe(tags: Iterable[str] = (), disk_path: Optional[Path] = None) -> HostProfile:
+    """declared tags (from the target or --tag) plus the accelerators detected here"""
     return HostProfile(
         hostname=socket.gethostname(),
         platform=f"{sys.platform}-{platform.machine()}",
@@ -122,7 +145,7 @@ def probe(tags: Iterable[str] = (), disk_path: Optional[Path] = None) -> HostPro
         gpus=_gpus(),
         deadline=_deadline(),
         scheduler="slurm" if "SLURM_JOB_ID" in os.environ else "none",
-        tags=frozenset(tags),
+        tags=frozenset(tags) | _accelerator_tags(),
         disk_free_gb=_disK_free_gb(disk_path),
     )
     
