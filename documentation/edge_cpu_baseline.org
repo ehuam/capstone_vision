@@ -1,0 +1,107 @@
+#+TITLE: Edge-CPU baseline (=cpu= mode): purpose, object, minimum measurements
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-12-06 Sun>
+#+FILETAGS: :edge:baseline:cpu:design:
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+Status: *design for agreement; no code.* Builds on decision D4 of the edge plan (ONNX Runtime CPU, engine
+as a parameter) and on the end-to-end mode design.
+
+* 1. Why we are doing it
+| Reason | Source |
+|--------+--------|
+| The proposal's *minimum* success criterion is an FP32 -> INT8 comparison on the Hailo-8 "against a CPU baseline"; without it the minimum is not met | proposal, Success Criteria |
+| The final abstract says latency, throughput and power are "benchmarked against an edge-CPU baseline" | abstract, last sentence |
+| The research question is what the accelerator *gains*; a gain needs a denominator. Chip FPS alone says how fast the Hailo is, not whether it was needed | proposal, Introduction |
+| It answers the practical question for a dancer's device: can the edge host run this model at camera rate (30 fps) without the accelerator? | application framing |
+| It separates the two things compression buys: speed from the accelerator vs fidelity lost to quantization. The CPU runs FP32, so its fidelity cost is zero by construction | method |
+
+* 2. What the object is
+One *baseline record per model per platform*, not per HEF: the CPU runs the unquantized model, so it has no
+optimization level or 4-bit ratio. Five models x one platform = 5 contracts on VM 103, then 5 on the board.
+
+| Item | Value |
+|------+-------|
+| Workflow | =bench=, mode set =[cpu]= (same contract type, bundle, ingest and identity block as the Hailo modes) |
+| One contract per | source FP32 ONNX (the file the split came from) x platform x module-free (no Hailo) x input set x params |
+| Engine | ONNX Runtime 1.18.0, =CPUExecutionProvider= (in =edge-94f7f312f9c9=); =engine= is a parameter so OpenVINO can be added later |
+| Model | full FP32 ONNX (backbone and head together), not the split; static shapes as used for the splits |
+| Record | =bench/<model>/<record_key>/bench.json= (marker last), =keypoints_<input>.npz=, =latency_<input>.npy=, =telemetry/=, =run_windows.json= |
+| Record key | ONNX sha256, input set sha256, params (threads, warm-up, repeats, frame budget), platform, edge environment ID |
+| Runs on | VM 103 (labelled /edge proxy/), then the UP Squared Pro (headline) |
+
+* 3. What is timed (so it compares with the Hailo end-to-end modes)
+| Step | CPU baseline | Hailo end-to-end | Why |
+|------+--------------+------------------+-----|
+| video decode, rotation, letterbox / crop, person detection | excluded | excluded | D2, D3: both start from the same prepared frame |
+| normalization (/255 or mean / std) and HWC -> NCHW | *included* | inside the HEF | on the chip it is a layer; leaving it out would favour the CPU |
+| network | full ONNX, =session.run= | chip + transfer + host tail | the work each platform must do |
+| decode to keypoints (SimCC argmax; YOLO DFL + NMS in numpy) | included | included | the same code on both sides |
+Timer: =time.monotonic_ns()= around the timed block, per frame; batch 1, one frame in flight (the =single=
+mode's definition), so CPU and Hailo latencies are the same quantity.
+
+* 4. Minimum measurements
+** 4.1 Per record (required)
+| Measurement | Definition | Why it is minimum |
+|-------------+------------+-------------------|
+| latency p50 / p95 / p99, mean, min, max (ms) | per-frame timed block over all measured frames | the abstract's p50 / p95; the comparison with Hailo latency |
+| throughput (FPS) | measured frames / sum of per-frame times | the throughput comparison; check against 30 fps |
+| frames measured, warm-up frames | counts | a percentile needs its sample size |
+| CPU busy and steal during each window | =/proc/stat= read at window start and end only (T1) | qualifies every timing; steal on VM 103 inflates latency |
+| peak RSS (MB) | =/proc/self/status= =VmHWM= at the end | 8 GB device; RTMW and YOLOv8m must fit |
+| session load time (s) | =InferenceSession()= creation | startup cost on eMMC (board) |
+| keypoints per frame | saved =.npz= | sanity check below; later the FP32 side of the same clip, on the device |
+** 4.2 Sanity gate (required, before a record counts)
+The device's FP32 keypoints on the probe frames must equal VM 102's FP32 reference (ONNX Runtime 1.32,
+numpy 2.4.6 vs the edge's 1.18 / 1.26.4) within a tolerance, e.g. max 0.5 px (one SimCC bin) / 1e-4
+relative on the outputs. Catches a wrong normalization, colour order or layout, and confirms ONNX Runtime
+without AVX computes the same model. A failure marks the record =gate_failed=.
+** 4.3 Identity (required; the existing block)
+CPU model and flags (AVX absent), cores, memory, kernel, ONNX Runtime and numpy versions, environment ID,
+ONNX sha256, thread settings, graph optimization level, platform name. No module serial (no Hailo).
+** 4.4 Not in the minimum
+| Item | Why not |
+|------+---------|
+| power / energy per frame | VM 103 cannot isolate CPU power (the guest has no RAPL; host RAPL is the whole machine). Board only, from the PoE port or a meter, joined by UTC (optional, as for Hailo board power) |
+| pipelined / paced modes | the CPU baseline is one frame in flight; pacing a model that is slower than 30 fps measures only the backlog |
+| eval-clip runs | minimum uses the probe set; clips add the FP32 side on the device later |
+| OpenVINO, INT8 on the CPU | out of scope (D4); a parameter for later |
+
+* 5. Run protocol
+| Step | Value |
+|------+-------|
+| input | the model's probe set (32 real frames, prepared as for the Hailo runs), cycled |
+| threads | =intra_op_num_threads=4= (all cores of the N4200 and of VM 103), =inter_op_num_threads=1=, sequential execution; recorded |
+| graph optimization | =ORT_ENABLE_ALL=; recorded |
+| warm-up | 10 frames, discarded |
+| measure | 3 repeats; each repeat runs at least 200 frames or 15 s, whichever comes *later*, capped at 120 s (slow models: at least 50 frames) |
+| between models | 20 s idle; nothing else running on the device (VM 102 idle during the window, as for the chip sweep) |
+| reported | median of the 3 repeats per statistic, and the spread |
+
+* 6. Comparison outputs (computed on VM 102)
+| Output | Formula |
+|--------+---------|
+| speed-up | CPU latency p50 / Hailo end-to-end latency p50, per model (and per HEF of that model) |
+| throughput ratio | Hailo FPS / CPU FPS |
+| camera-rate check | CPU FPS >= 30? Hailo FPS >= 30? |
+| fidelity cost | Hailo keypoint error vs FP32; CPU fidelity cost is 0 by definition (gate in 4.2) |
+| energy ratio (board only) | CPU board mJ / frame vs Hailo board mJ / frame (both from the same external power source) |
+Chip-mode FPS can stand in for the Hailo side until the end-to-end modes exist, labelled as chip-only.
+
+* 7. Fairness and limitations to state
+- ONNX Runtime is not an Intel-tuned runtime; without AVX it may be slower than OpenVINO could be. This
+  favours the Hailo; stated, not hidden.
+- VM 103's cores are host E-cores (Gracemont) at a higher clock than the N4200 (Goldmont): the proxy
+  *overstates* the CPU baseline (and understates the speed-up). Headline numbers come from the board.
+- Batch 1, one frame in flight on both sides.
+- The CPU runs FP32; it is the deployment alternative, not a quantized CPU model.
+
+* 8. Decisions needed
+| # | Decision | Proposed |
+|---+----------+----------|
+| B1 | threads: 4 only, or also 1 | 4 (minimum); 1 optional, shows how much the cores help |
+| B2 | include normalization in the timed block | yes (section 3) |
+| B3 | sanity tolerance | 0.5 px / 1e-4 relative |
+| B4 | repeat budget for slow models (RTMW 17.6 GMAC, YOLOv8m) | 50-frame minimum, 120 s cap |
+| B5 | run on VM 103 now or only on the board | both: VM 103 now (proxy), board for the headline |
