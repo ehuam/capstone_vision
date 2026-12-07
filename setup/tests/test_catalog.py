@@ -290,3 +290,15 @@ def test_duplicate_key_and_orphan(world):
     found = ck.run_checks(rows)
     assert any(c["kind"] == "primary_key" and c["table_name"] == "compile" and c["severity"] == "error" for c in found)
     assert any(c["kind"] == "foreign_key" and c["table_name"] == "kpt" and c["severity"] == "warning" for c in found)
+
+
+def test_reference_to_superseded_record_is_info(world):
+    cfg, base, _ = world
+    (cfg.artifact_root / f"optimized_superseded/{MODEL}/GONE").mkdir(parents=True)   # listed by name, never read
+    col = collect(cfg, base)
+    assert "GONE" in col.superseded["optimize"]
+    col.rows["kpt"][0]["optimize_key"] = "GONE"
+    found = ck.run_checks(col.rows, col.superseded)
+    fk = [c for c in found if c["kind"] == "foreign_key" and c["table_name"] == "kpt"]
+    assert len(fk) == 1 and fk[0]["severity"] == "info" and "superseded" in fk[0]["message"]
+    assert ck.summary(found)["warning"] == 1                              # only the contexts warning remains
