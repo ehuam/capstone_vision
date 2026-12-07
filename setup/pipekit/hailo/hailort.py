@@ -3,7 +3,12 @@ HailoRT 4.24 (hailo_platform) behind the small interface the bench runner uses. 
 imported when a function runs, never at module import, so VM 102 can import pipekit without it.
 
     HailoChip     one HEF on one VDevice: input UINT8 (normalization is inside the HEF), outputs dequantized
-                  FLOAT32; infer() (one frame in flight), submit() / collect() (async, a pool of `depth` bindings)
+                  FLOAT32; infer() (one frame in flight), submit() / collect() (async, a pool of `depth` bindings).
+                  Scheduler NONE and the network activated by the runner: VM 103 (2026-12-07) showed async requests
+                  fail with HAILO_STREAM_NOT_ACTIVATED under the default params (scheduling 0 = NONE, not
+                  activated); ROUND_ROBIN or NONE + activate() both work. One model on the chip needs no scheduler.
+                  Every request is checked: the first value of each output is set to NaN before it and must be
+                  overwritten after it, so a request that returns without running cannot be timed as one.
     PowerMeter    chip power on the module's sensor (OVERCURRENT_PROTECTION on the M.2 module): start / read /
                   stop. Measuring switches the protection off until stop(): callers stop in a finally (design 10)
     temperature   chip temperature (two sensors)
@@ -113,15 +118,18 @@ class HailoChip:
                  sampling_period_us: int = 1100, averaging: int = 256, timeout_ms: int = 10000):
         self.hef, self.depth, self.power_mode = Path(hef), int(depth), power_mode
         self.sp, self.av, self.timeout_ms = sampling_period_us, averaging, timeout_ms
-        self.vdevice = self.cfg = self._cfg_cm = self.device = None
+        self.vdevice = self.cfg = self._cfg_cm = self.device = self.model = None
+        self._active = False
         self.meter: Optional[PowerMeter] = None
 
     # ----- lifecycle -----
     def __enter__(self) -> "HailoChip":
         hp = _hp()
-        self.vdevice = hp.VDevice()
+        params = hp.VDevice.create_params()
+        params.scheduling_algorithm = hp.HailoSchedulingAlgorithm.NONE
+        self.vdevice = hp.VDevice(params)
         try:
-            model = self.vdevice.create_infer_model(str(self.hef))
+            model = self.model = self.vdevice.create_infer_model(str(self.hef))
             model.set_batch_size(1)
             self.power_mode_set = self._set_power_mode(model)
             model.input().set_format_type(hp.FormatType.UINT8)
@@ -133,6 +141,8 @@ class HailoChip:
             self.output_shapes = {n: tuple(int(v) for v in model.output(n).shape) for n in self.output_names}
             self._cfg_cm = model.configure()
             self.cfg = self._cfg_cm.__enter__()
+            self.cfg.activate()                                     # scheduler NONE: the runner activates
+            self._active = True
             self._slots = [self._bindings() for _ in range(self.depth)]
             self._free = deque(range(self.depth))
             self.device = self.vdevice.get_physical_devices()[0]    # keep it: a dropped Device is released,
@@ -152,12 +162,17 @@ class HailoChip:
                 self.meter.stop()
         finally:
             try:
-                if self._cfg_cm is not None:
-                    self._cfg_cm.__exit__(None, None, None)
+                if self._active:
+                    self._active = False
+                    self.cfg.deactivate()
             finally:
-                if self.vdevice is not None:
-                    self.vdevice.release()
-                self.vdevice = self.cfg = self._cfg_cm = self.device = None
+                try:
+                    if self._cfg_cm is not None:
+                        self._cfg_cm.__exit__(None, None, None)
+                finally:
+                    if self.vdevice is not None:
+                        self.vdevice.release()
+                    self.vdevice = self.cfg = self._cfg_cm = self.device = self.model = None
 
     def _set_power_mode(self, model) -> str:
         hp = _hp()
@@ -178,18 +193,31 @@ class HailoChip:
         return b, outs
 
     # ----- inference -----
+    @staticmethod
+    def _arm(outs: Dict[str, np.ndarray]) -> None:
+        for o in outs.values():
+            o.flat[0] = np.nan
+
+    @staticmethod
+    def _check(outs: Dict[str, np.ndarray]) -> None:
+        if missed := [n for n, o in outs.items() if np.isnan(o.flat[0])]:
+            raise RuntimeError(f"request returned without writing outputs {missed}")
+
     def infer(self, frame: np.ndarray) -> Dict[str, np.ndarray]:
         b, outs = self._slots[0]
         b.input().set_buffer(np.ascontiguousarray(frame))
+        self._arm(outs)
         self.cfg.run([b], self.timeout_ms)
+        self._check(outs)
         return {n: o.copy() for n, o in outs.items()}
 
     def submit(self, frame: np.ndarray) -> Any:
         if not self._free:
             raise RuntimeError(f"submit with {self.depth} frames in flight: collect one first")
         slot = self._free.popleft()
-        b, _ = self._slots[slot]
+        b, outs = self._slots[slot]
         b.input().set_buffer(np.ascontiguousarray(frame))
+        self._arm(outs)
         self.cfg.wait_for_async_ready(timeout_ms=self.timeout_ms)
         state: Dict[str, Any] = {"done_ns": 0, "error": None}
 
@@ -212,6 +240,7 @@ class HailoChip:
             job.wait(self.timeout_ms)
             if state["error"] is not None:
                 raise RuntimeError(f"async inference failed: {state['error']}")
+            self._check(self._slots[slot][1])
             outs = {n: o.copy() for n, o in self._slots[slot][1].items()}
         finally:
             self._free.append(slot)
@@ -224,4 +253,5 @@ class HailoChip:
         return {"input": {"name": self.input_name, "shape": list(self.input_shape), "format": "UINT8"},
                 "outputs": {n: {"shape": list(s), "format": "FLOAT32 (dequantized)"}
                             for n, s in self.output_shapes.items()},
-                "batch_size": 1, "depth": self.depth, "power_mode": self.power_mode_set}
+                "batch_size": 1, "depth": self.depth, "power_mode": self.power_mode_set,
+                "scheduling": "NONE, network activated by the runner"}
