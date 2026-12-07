@@ -10,12 +10,18 @@ it is empty or the literal "None" (the 2026-12-02 compile-plan bug); then from t
 The output is the join key between edge measurements (by HEF sha256 or compile key) and the keypoint
 grid (by optimize key).
 
+--run-list FILE writes the list chip_pilot.sh reads (one HEF per line: label, HEF path, input .bin, paths
+as on the edge host): the listed HEFs in a random order (--seed, recorded in the file's first line), with a
+drift HEF (--drift, a compile-key prefix) at the start, after every --drift-every HEFs, and at the end.
+Power rises with chip temperature, so the order must not line up with a model or a level.
+
 --export-probe DIR also writes each probe set the listed HEFs need as raw uint8 frames (N x H x W x 3,
 what hailortcli --input-files reads): DIR/<probe_set>.bin, plus DIR/SHA256SUMS.
 
 Run from setup/ (torch-cuda):
     python -m capstone_tools.hef_index --env pipekit/envs/ws.env [--model yolov8m_pose_640 ...] \\
         [--out jsonl --out-path ~/dfc-test/hef_index.jsonl --also table] [--export-probe ~/dfc-test/probe_bin]
+        [--run-list ~/dfc-test/sweep/list.txt --seed 1 --drift cc446bea --drift-every 12]
 """
 from __future__ import annotations
 
@@ -28,7 +34,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 from capstone_tools.sinks import Column, make_sink
 
-TOOL_NAME, TOOL_VERSION = "hef_index", "0.1.0"
+TOOL_NAME, TOOL_VERSION = "hef_index", "0.2.0"
 NO_TAG = ("", "None")                    # compile.json tags that mean "not set" (12-02 bug wrote "None")
 
 
@@ -115,6 +121,40 @@ def export_probe(root: Path, probe_sets: Iterable[str], out: Path) -> List[str]:
     return lines
 
 
+def label(row: Dict[str, Any]) -> str:
+    """e.g. yolov8m_L4_r0.6_0599291c (model without its input-size suffix, level, ratio, compile key prefix)."""
+    model = str(row.get("model_name")).replace("_pose_640", "")
+    return f"{model}_L{row.get('opt_level')}_r{row.get('ratio_requested')}_{str(row.get('compile_key'))[:8]}"
+
+
+def run_list(rows: Sequence[Dict[str, Any]], seed: int, drift: Optional[str], drift_every: int,
+             remote_data: str, remote_probe: str) -> List[str]:
+    """chip_pilot.sh lines: shuffled HEFs, the drift HEF at the start, every drift_every HEFs, and at the end."""
+    import random
+    ok = [r for r in rows if not r.get("error")]
+    order = list(ok)
+    random.Random(seed).shuffle(order)
+
+    def line(r, suffix=""):
+        return f"{label(r)}{suffix} {remote_data}/{r['hef']} {remote_probe}/{r['probe_set']}.bin"
+
+    out = [f"# hef_index {TOOL_VERSION} run list: {len(ok)} HEF(s), seed {seed}, drift {drift}, every {drift_every}"]
+    if not drift:
+        return out + [line(r) for r in order]
+    d = [r for r in ok if str(r["compile_key"]).startswith(drift)]
+    if len(d) != 1:
+        raise ValueError(f"--drift {drift!r} matches {len(d)} HEF(s); give a unique compile-key prefix")
+    k = 0
+    out.append(line(d[0], f"_drift{k}"))
+    for i, r in enumerate(order, 1):
+        out.append(line(r))
+        if drift_every and i % drift_every == 0 and i < len(order):
+            k += 1
+            out.append(line(d[0], f"_drift{k}"))
+    out.append(line(d[0], f"_drift{k + 1}"))
+    return out
+
+
 COLUMNS = [
     Column("compile", "compile_key", 16, align="<"),
     Column("model", "model_name", 26, align="<"),
@@ -140,6 +180,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out-path", type=Path, help="file for jsonl / json (jsonl without it: stdout)")
     p.add_argument("--also", choices=("table",), help="also print the table (with a file output)")
     p.add_argument("--export-probe", type=Path, metavar="DIR", help="write the needed probe sets as raw uint8 .bin")
+    p.add_argument("--run-list", type=Path, metavar="FILE", help="write chip_pilot.sh's list (shuffled, drift HEFs)")
+    p.add_argument("--seed", type=int, default=1, help="shuffle seed for --run-list (default 1)")
+    p.add_argument("--drift", metavar="KEY", help="compile-key prefix of the drift HEF (repeated through the run)")
+    p.add_argument("--drift-every", type=int, default=12, help="a drift HEF after every N HEFs (default 12)")
+    p.add_argument("--remote-data", default="bench/data", help="ARTIFACT_ROOT as copied to the edge (default bench/data)")
+    p.add_argument("--remote-probe", default="bench/probe_bin", help="probe .bin folder on the edge (default bench/probe_bin)")
     return p
 
 
@@ -164,6 +210,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print(f"[hef_index] {len(rows) - len(errors)} HEF(s), {len(errors)} error(s)", file=sys.stderr)
     if args.export_probe:
         export_probe(root, [r["probe_set"] for r in rows if r.get("probe_set")], args.export_probe)
+    if args.run_list:
+        lines = run_list(rows, args.seed, args.drift, args.drift_every, args.remote_data, args.remote_probe)
+        args.run_list.parent.mkdir(parents=True, exist_ok=True)
+        args.run_list.write_text("\n".join(lines) + "\n")
+        print(f"[hef_index] {args.run_list}: {len(lines) - 1} line(s)", file=sys.stderr)
     return 1 if errors else 0
 
 
