@@ -1,0 +1,135 @@
+#+TITLE: Edge bench runbook: edgecheck, then bench on every HEF (VM 103), with the host observer
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-12-07 Mon>
+#+FILETAGS: :edge:bench:edgecheck:runbook:vm103:tmux:observer:
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+Status: *code delivered 2026-12-07, not yet run.* Design: [[file:claude/edge_bench_design_overview.org]],
+[[file:claude/edge_benchmark_vm103_plan.org]]. Environment: =edge-ce7b1688306e= (OpenCV added 2026-12-07).
+Rule: *VM 102 idle while a bench runs* (active telemetry). Building and ingesting happen before and after.
+
+* 0. Settings agreed 2026-12-07
+| Item | Value |
+|------+-------|
+| modes | =single= (500 frames), =pipelined= (15 s, 4 in flight), =paced= (30 fps, 15 s); =cpu= later (separate contracts) |
+| per mode | 3 s warm-up (discarded), T1 window, T2 window (+ chip power and temperature), back to back |
+| per HEF | parse-hef; 120 s cooldown; 20 s idle chip power (no network loaded); HEF configured once |
+| input | the model's probe set, cycled; clips later through the same contracts with a new mode set |
+| outputs | =bench/<model>/<record_key>/=: =bench.json= (marker), =timings_<mode>_<level>.npz=, =probe_cut.npz= (float16), =keypoints_probe.npz=, =parse_hef.txt=, =run_windows.json= |
+| time | about 4 min per HEF, about 3.5 h for 50 |
+| order | seeded shuffle (=--seed=, not in the key) |
+| ledger | =/data/ledgers/edge.json= |
+
+* 1. Before the first bundle (VM 102, =setup/=, =torch-cuda=)
+#+begin_src sh
+cd ~/scripts/capstone_vision/setup && git pull && git log -1 --oneline
+python -m pytest tests/test_bench.py tests/test_edge_identity.py tests/test_edge_prereqs.py -q
+cat pipekit/eval/__init__.py          # must not import anything outside the edge venv (scipy, pandas, cv2 at top)
+#+end_src
+
+* 2. edgecheck (first, on every edge host)
+** 2.1 VM 102: plan and bundle
+#+begin_src sh
+python -m pipekit edgecheck-plan --ledger /data/ledgers/edge.json --target pipekit/targets/edgesim.yaml
+python -m pipekit bundle --ledger /data/ledgers/edge.json --target pipekit/targets/edgesim.yaml \
+    --env pipekit/envs/ws.env --label edgesim_edgecheck
+#+end_src
+Note the bundle id it prints (=edgesim-<UTC>-<hash>=).
+#+begin_src sh
+B=<bundle id>
+rsync -a /data/bundles/$B/ edgesim:~/bundles/$B/
+#+end_src
+** 2.2 VM 103: import audit, then run
+#+begin_src sh
+B=<bundle id>
+cd ~/bundles/$B/src/setup && ~/envs/edge-ce7b1688306e/bin/python -m pipekit --help 2>&1 | head -30
+#+end_src
+Expect warnings only for split / calib / optimize / catalog workflows; =edgecheck-plan= and =bench-plan= must be
+listed (their stages then load on the edge).
+#+begin_src sh
+~/bundles/$B/launch.sh
+cat ~/bundles/$B/results/*/task_result.json | grep -E '"status"|"error"'
+#+end_src
+** 2.3 VM 102: bring back and ingest
+#+begin_src sh
+rsync -a edgesim:~/bundles/$B/results/ /data/bundles/$B/results/
+python -m pipekit ingest --ledger /data/ledgers/edge.json --bundle /data/bundles/$B \
+    --env pipekit/envs/ws.env --work-root /data/work/edge
+python - <<'EOF'
+import json, glob
+for f in glob.glob("/data/edgecheck/edgesim/*/edgecheck.json"):
+    r = json.load(open(f)); print(f, r["verdict"], r["telemetry_levels"])
+    for c in r["checks"]:
+        print(f"  {c['result']:4} {c['key']}: expected {c['expected']!r} got {c['got']!r}")
+    print("  power probe:", r["power_probe"])
+EOF
+#+end_src
+A =fail= verdict fails the contract after writing the record; if ingest does not install a failed result,
+read =results/<key>/data/edgecheck/...= in the bundle. The power probe must show =avg_w=: it proves the power
+API and its enum names that bench relies on.
+
+* 3. bench smoke test: one HEF (about 4 min)
+#+begin_src sh
+python -m pipekit bench-plan --ledger /data/ledgers/edge.json --env pipekit/envs/ws.env \
+    --target pipekit/targets/edgesim.yaml --tags pipekit/config/tags_rtm_2026-12-01.yaml \
+    --probe rtmpose_m_halpe26_256x192=2340c25ef7f884b9 --probe rtmw_l_384x288=b69688e8dd3221dd \
+    --probe yolov8n_pose_640=a890e2e06847bd58 --probe yolov8s_pose_640=a890e2e06847bd58 \
+    --probe yolov8m_pose_640=a890e2e06847bd58
+python -m pipekit status --ledger /data/ledgers/edge.json          # expect 50 pending bench + 1 done edgecheck
+python -m pipekit bundle --ledger /data/ledgers/edge.json --target pipekit/targets/edgesim.yaml \
+    --env pipekit/envs/ws.env --label rtmpose_m_halpe26_256x192_L1_r0_997477f1_bench
+#+end_src
+Copy, run (section 2.2 commands), bring back and ingest (2.3). Then check against the sweep (RTMPose E1 L1,
+3 contexts: 95.6 FPS chip, 12.7 mJ / frame):
+#+begin_src sh
+python - <<'EOF'
+import json, glob
+for f in glob.glob("/data/bench/*/*/bench.json"):
+    r = json.load(open(f)); print(f, r["contexts"], r["contexts_record"], r["notes"], "idle", r["idle"].get("avg_w"))
+    for w in r["windows"]:
+        print(f"  {w['mode']:9} {w['level']} frames {w['frames']:5} fps {w['fps']} p50 {w['latency_ms']['p50']} "
+              f"p95 {w['latency_ms']['p95']} chip p50 {w['chip_ms']['p50']} tail p50 {w['tail_ms']['p50']} "
+              f"mJ {w['mj_per_frame']} steal {w['counters']['steal']}")
+EOF
+#+end_src
+
+* 4. The overnight run: 49 HEFs with the host observer
+** 4.1 VM 102: bundle the rest
+#+begin_src sh
+python -m pipekit bundle --ledger /data/ledgers/edge.json --target pipekit/targets/edgesim.yaml --env pipekit/envs/ws.env
+B=<bundle id>; rsync -a /data/bundles/$B/ edgesim:~/bundles/$B/
+#+end_src
+From here VM 102 stays idle until the run ends.
+** 4.2 Mac: tmux with two panes
+#+begin_src sh
+tmux new -s bench
+# pane 0: the host observer (nothing written on the host; the CSV lands on the Mac)
+cd ~/gitRepos/grad_school/capstone/capstone_vision
+ssh pve 'VMID=103 BDF=0000:01:00.0 INTERVAL=1 bash -s' < setup/pve/host_observer.sh > ~/capstone/observers/obs_$(date -u +%Y%m%dT%H%M%SZ).csv
+# Ctrl-b %  -> pane 1: the run on VM 103, detached from the ssh session
+ssh edgesim
+B=<bundle id>; cd ~/bundles/$B && nohup ./launch.sh > launch.log 2>&1 &
+tail -f ~/bundles/$B/launch.log
+#+end_src
+Start the observer first, the launch second; stop the observer (Ctrl-C in pane 0) after =launch.sh= ends.
+Progress: =ls ~/bundles/$B/results/ | wc -l= (one directory per finished HEF).
+** 4.3 After the run
+#+begin_src sh
+# VM 102
+rsync -a edgesim:~/bundles/$B/results/ /data/bundles/$B/results/
+python -m pipekit ingest --ledger /data/ledgers/edge.json --bundle /data/bundles/$B \
+    --env pipekit/envs/ws.env --work-root /data/work/edge
+python -m pipekit status --ledger /data/ledgers/edge.json
+# Mac
+rsync -a ~/capstone/observers/obs_<UTC>.csv vm102:/data/bench/observers/
+#+end_src
+A failed contract: =python -m pipekit reset --ledger /data/ledgers/edge.json --key <key>=, bundle it again.
+
+* 5. Not yet
+- Catalog readers for =bench.json= and the observer CSVs (next code batch).
+- =cpu= mode contracts (needs the FP32 ONNX files under =ARTIFACT_ROOT=).
+- Clip mode set (after W2).
+
+* Change Log
+- 2026-12-07: first version, with the edgecheck / bench code.
