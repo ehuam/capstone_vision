@@ -113,7 +113,7 @@ class HailoChip:
                  sampling_period_us: int = 1100, averaging: int = 256, timeout_ms: int = 10000):
         self.hef, self.depth, self.power_mode = Path(hef), int(depth), power_mode
         self.sp, self.av, self.timeout_ms = sampling_period_us, averaging, timeout_ms
-        self.vdevice = self.cfg = self._cfg_cm = None
+        self.vdevice = self.cfg = self._cfg_cm = self.device = None
         self.meter: Optional[PowerMeter] = None
 
     # ----- lifecycle -----
@@ -135,7 +135,8 @@ class HailoChip:
             self.cfg = self._cfg_cm.__enter__()
             self._slots = [self._bindings() for _ in range(self.depth)]
             self._free = deque(range(self.depth))
-            self.control = self.vdevice.get_physical_devices()[0].control
+            self.device = self.vdevice.get_physical_devices()[0]    # keep it: a dropped Device is released,
+            self.control = self.device.control                      # and its control with it            
             self.meter = PowerMeter(self.control, self.sp, self.av)
         except BaseException:
             self.close()
@@ -156,7 +157,7 @@ class HailoChip:
             finally:
                 if self.vdevice is not None:
                     self.vdevice.release()
-                self.vdevice = self.cfg = self._cfg_cm = None
+                self.vdevice = self.cfg = self._cfg_cm = self.device = None                
 
     def _set_power_mode(self, model) -> str:
         hp = _hp()
