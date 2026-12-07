@@ -225,6 +225,8 @@ __marimo__/
 # project specific
 corpus/ 
 setup/container/*.whl
+final_proposal/*.html
+final_proposal/*.pdf
 
 # --- LaTeX / latexmk build artifacts ---
 *.aux
