@@ -7,4 +7,4 @@ for kind, dirs in (('optimized', old_opt.values()), ('splits', old_spl.values())
     for d in sorted(dirs):
         model = d.split('/')[-2]
         print(f'mkdir -p /data/{kind}_superseded/{model} && mv {d} /data/{kind}_superseded/{model}/')
-EOF
+
