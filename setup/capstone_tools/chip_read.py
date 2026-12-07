@@ -15,6 +15,8 @@ Per HEF folder (<UTC>_<label>/):
 Drift HEFs (labels ending _drift<k>) are summarized again together: their FPS across the run, and power
 against temperature (least squares, W per C), which says how much heat alone moves power.
 
+Parsers (CSV rows, contexts, idle power) live in pipekit.hailo.cli_output since 0.1.1; output unchanged.
+
 Run from setup/ (torch-cuda):
     python -m capstone_tools.chip_read RUN_DIR --index ~/dfc-test/hef_index.jsonl \\
         [--out jsonl --out-path RUN_DIR/summary.jsonl --also table]
@@ -31,39 +33,10 @@ from statistics import mean
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from capstone_tools.sinks import Column, make_sink
+from pipekit.hailo.cli_output import parse_contexts, parse_idle, read_csv_row   # shared with the catalog and bench
 
-TOOL_NAME, TOOL_VERSION = "chip_read", "0.1.0"
+TOOL_NAME, TOOL_VERSION = "chip_read", "0.1.1"   # 0.1.1: parsers moved to pipekit.hailo.cli_output
 SPREAD_FLAG_PCT = 1.0            # FPS repeat spread above this is noted (pilot: about 0.2 %)
-
-
-def _num(v: Any) -> Optional[float]:
-    try:
-        return float(v) if v not in (None, "") else None
-    except ValueError:
-        return None
-
-
-def read_csv_row(path: Path) -> Dict[str, Optional[float]]:
-    """hailortcli --csv: a header and one row per network; the first data row, numeric where possible."""
-    with open(path, newline="") as f:
-        rows = list(csv.DictReader(f))
-    if not rows:
-        raise ValueError(f"{path}: no data row")
-    return {k: (_num(v) if k not in ("net_name", "status_description") else v) for k, v in rows[0].items()}
-
-
-def parse_contexts(text: str) -> Optional[int]:
-    """parse-hef: 'Multi Context - Number of contexts: 3'; a single-context HEF -> 1."""
-    if m := re.search(r"Number of contexts:\s*(\d+)", text):
-        return int(m.group(1))
-    if re.search(r"Single Context", text, re.I):
-        return 1
-    return None
-
-
-def parse_idle(text: str) -> Optional[float]:
-    m = re.search(r"Average value \(W\):\s*([0-9.]+)", text)
-    return float(m.group(1)) if m else None
 
 
 def _stats(vals: Sequence[Optional[float]]) -> Dict[str, Optional[float]]:
