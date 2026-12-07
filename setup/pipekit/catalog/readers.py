@@ -4,7 +4,8 @@ PyYAML (tags files, imported when needed). Every file read or hashed becomes a s
 
     read_records(root, col)        splits, optimize, compile under ARTIFACT_ROOT (marker-last: a directory
                                    without its marker is not seen); records load through their models'
-                                   from_dict (C9); compile.log is re-parsed with today's parse_compile_log
+                                   from_dict (C9); compile.log is re-parsed with today's parse_compile_log;
+                                   the *_superseded/ directories are listed by name only (col.superseded)
     read_tags(paths, col)          tags_*.yaml: optimize key -> tag
     read_kpt(paths, col)           kpt_probe JSONL (header lines skipped, result lines through
                                    KptProbeResult.from_dict)
@@ -27,6 +28,7 @@ from pipekit.hailo.model_script import check_against_record, summarize
 from pipekit.models.catalog import TABLES, empty_rows, row_for
 
 DRIFT_LABEL = re.compile(r"_drift\d+$")
+SUPERSEDED_DIRS = {"splits": "splits_superseded", "optimize": "optimized_superseded", "compile": "compiled_superseded"}
 
 
 class Collector:
@@ -35,6 +37,7 @@ class Collector:
     def __init__(self) -> None:
         self.rows = empty_rows()
         self._hashes: dict[str, str] = {}
+        self.superseded: dict[str, dict[str, str]] = {}    # table -> {record key: directory}, names only
 
     def file(self, path: Path, reader: str) -> tuple[str, str]:
         """Hash a file once and register it as a source (status ok until marked otherwise)."""
@@ -86,6 +89,8 @@ def read_records(root: Path, col: Collector) -> None:
     from pipekit.models.split_record import SplitRecord
 
     root = Path(root)
+    for table, folder in SUPERSEDED_DIRS.items():         # listed, never read: lets checks label old references
+        col.superseded[table] = {d.name: str(d) for d in sorted(root.glob(f"{folder}/*/*")) if d.is_dir()}
     for p in sorted(root.glob("splits/*/*/split.json")):
         rec, raw, src = _load(p, "split", col, SplitRecord.from_dict)
         if rec is None:
