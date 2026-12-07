@@ -6,8 +6,8 @@
 #+PROPERTY: header-args :eval no
 #+PROPERTY: header-args:dot :eval yes :exports results :cache yes :mkdirp yes
 
-Status: *design for review; record loading written (=from_dict= on the optimize, compile and split records,
-2026-12-07); catalog code not written.* A command that reads every record the pipeline has written (splits,
+Status: *catalog built (2026-12-07): =catalog-build= on VM 102, key =5f8994353bfd7086=, 1,351 sources, 0 errors,
+8 warnings; tests 44 passed. Tables for clips, references, evaluations and jitter wait for W2-W8.* A command that reads every record the pipeline has written (splits,
 optimize, compile, keypoint screens, chip sweeps; later bench, reference and evaluation records) and builds a
 database from them: DuckDB now, Postgres later from the same definitions. Analysis and figures, including the
 temporal-jitter plots, then run on that database (Jupyter on VM 102 or the Mac Studio) instead of on scattered
@@ -366,14 +366,15 @@ written ahead of the data.
 
 * 11. Order of work
 1. +Confirm the record models (8.2).+ Done 2026-12-07: =from_dict= on the three records, tests passing.
-2. =pipekit/hailo/cli_output.py=; =chip_read= switched to it, its output unchanged.
-3. =pipekit/hailo/model_script.py= (precision overrides).
-4. =models/catalog.py= (tables and the per-frame spec), readers for records and keypoints, DuckDB and Parquet
-   outputs, checks, =catalog-build=.
-5. Chip readers; =v_chip_summary= checked against =chip_read= and against
-   [[file:claude/chip_sweep_results_2026-12-07.org]] on =out_20261207T0013Z=.
+2. +=pipekit/hailo/cli_output.py=; =chip_read= switched to it, its output unchanged.+ Done 2026-12-07.
+3. +=pipekit/hailo/model_script.py= (precision overrides).+ Done 2026-12-07: 60 records, 0 drift.
+4. +=models/catalog.py=, readers for records and keypoints, DuckDB and Parquet outputs, checks,
+   =catalog-build=.+ Done 2026-12-07.
+5. +Chip readers; =v_chip_summary= checked against =chip_read=.+ Done 2026-12-07: equal to 5e-16 on all 56
+   folders; =v_drift= 15.9 mW per C, as =chip_read=.
 6. Views =v_config=, =v_fidelity_cost=, =v_h1_within_model=, =v_ratio_effect=, =v_precision_effect=,
-   =v_h2_contexts=; P6 and P7 in a first notebook.
+   =v_h2_contexts=: done 2026-12-07 (=v_precision_effect=: RTMPose-m L1, 8-bit 57.1 px median error against
+   5.1 px with 16-bit depthwise, at -19 % FPS). P6 and P7 in a first notebook: to do.
 7. With W2 / W3 / W4 / W8: =pipekit/eval/frames.py= (writer); readers for clips, segments, references,
    evaluations, jitter, fidelity, agreement and noise floor; =v_frames=, =v_trace=, =v_jitter_still=,
    =v_jitter_vs_error=, =v_agreement_curve=; P1-P5, P8.
@@ -398,6 +399,8 @@ written ahead of the data.
 - [X] (verify) Tags file format: flat mapping optimize key -> tag (2026-12-07).
 - [X] (decide) Schema-2 records: moved to =*_superseded/= with their 7 dependent compiles (2026-12-07).
 - [ ] p50 / p95 latency and the CPU baseline need =bench= records (W7); the chip sweep has averages only.
+- [ ] (decide) The 7 =kpt= rows that screened records now in =optimized_superseded/= are orphan warnings on
+      every build: leave them, or have the reader mark screens of superseded records as info.
 - [ ] Review of tables, the per-frame layout, views and plots; then code.
 
 * Change Log
@@ -418,3 +421,5 @@ written ahead of the data.
   view =v_agreement_curve=, plot P8, video V2 (6, 7); plot code from the repository on the Mac (7, 8.4);
   tags file verified (8.2); schema-2 records and their 7 dependent compiles moved to =*_superseded/= (8.2);
   packages installed in =torch-cuda= (8.4); p50 / p95 come from =bench= records (5.4); tests (10).
+- 2026-12-07: first build on VM 102 (key =5f8994353bfd7086=); order of work steps 2-6 done (11); the
+  superseded-screen warnings as an open item (12).
