@@ -3,8 +3,8 @@ extends: edge_base.yaml
 name: edgesim
 profile:
   cpus: 4
-  mem_gb: 7                      # declared for selection only; set from `free -g` on VM 103
-  disk_gb: 40                    # free at launch.scratch; set from `df -h ~/bench`
+  mem_gb: 7                      # VM 103, free -g (2026-12-07)
+  disk_gb: 50                    # free on / (holds ~/bench), df -BG (2026-12-07)
 launch:
   scratch: /home/max/bench/scratch     # same filesystem as ~/bench/bundles: inputs are hardlinked, not copied
 edge:

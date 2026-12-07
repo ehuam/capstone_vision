@@ -8,8 +8,8 @@ runtime:
   kind: venv
   # the offline edge venv, named by its environment ID = first 12 hex of sha256(edge.lock + local.lock).
   # Set both lines to the new ID after the OpenCV lock rebuild (cat edge.lock local.lock | sha256sum | cut -c1-12).
-  python: /home/max/envs/edge-ENVID/bin/python
-  environment_id: ENVID          # launch.sh refuses any other venv
+  python: /home/max/envs/edge-94f7f312f9c9/bin/python
+  environment_id: 94f7f312f9c9   # launch.sh refuses any other venv; change with the OpenCV rebuild
   # no dfc_bin: the edge has no DFC
 launch:
   kind: local
