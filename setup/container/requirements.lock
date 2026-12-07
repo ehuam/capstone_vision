@@ -143,7 +143,6 @@ python-dateutil==3.0.0
 python-json-logger==4.2.0
 pytz==2026.6
 pyyaml==6.0.3
-opencv-python-headless
 pyzmq==27.2.0
 referencing==0.37.0
 requests==2.34.2
