@@ -6,7 +6,7 @@ a dir without it is incomplete.
 """
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import MISSING, asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any, Optional
 
@@ -117,6 +117,26 @@ class CompileRecord:
     
     def to_dict(self) -> dict:
         return asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: dict) -> CompileRecord:
+        """
+        Inverse of to_dict (compile.json as read). Refuses another schema, unknown keys and missing keys;
+        a key with a default (tag) may be missing. Values are used as given (nested dicts stay dicts).
+        """
+        if not isinstance(d, dict):
+            raise ValueError(f"compile.json: expected a JSON object, got {type(d).__name__}")
+        got = d.get("schema")
+        if type(got) is not int or got != COMPILE_RECORD_SCHEMA:       # type check: True == 1 would pass otherwise
+            raise ValueError(f"compile.json: schema {got!r}, expected {COMPILE_RECORD_SCHEMA}")
+        unknown = sorted(set(d) - {f.name for f in fields(cls)})
+        if unknown:
+            raise ValueError(f"compile.json: unknown keys {unknown}")
+        required = {f.name for f in fields(cls) if f.default is MISSING and f.default_factory is MISSING}
+        missing = sorted(required - set(d))
+        if missing:
+            raise ValueError(f"compile.json: missing keys {missing}")
+        return cls(**d)
     
     
 @dataclass

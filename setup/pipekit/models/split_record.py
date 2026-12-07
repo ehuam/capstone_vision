@@ -4,7 +4,9 @@ everything need to reproduce and check a split (split.json)
 Built by pipekit.workflows.split.record.build_split_record
 split.json is written last and atomically by RecordSplit; a split dir without it is incomplete.
 """
-from dataclasses import asdict, dataclass
+from __future__ import annotations
+
+from dataclasses import MISSING, asdict, dataclass, fields
 
 SPLIT_RECORD_SCHEMA = 3 # 3: onnx / onnxsim / onnxruntime versions in record_key                     
 
@@ -40,4 +42,24 @@ class SplitRecord:
     
     def to_dict(self) -> dict:
         return asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: dict) -> SplitRecord:
+        """
+        Inverse of to_dict (split.json as read). Refuses another schema, unknown keys and missing keys
+        (no field has a default, so every key is required). Values are used as given (nested dicts stay dicts).
+        """
+        if not isinstance(d, dict):
+            raise ValueError(f"split.json: expected a JSON object, got {type(d).__name__}")
+        got = d.get("schema")
+        if type(got) is not int or got != SPLIT_RECORD_SCHEMA:       # type check: True == 1 would pass otherwise
+            raise ValueError(f"split.json: schema {got!r}, expected {SPLIT_RECORD_SCHEMA}")
+        unknown = sorted(set(d) - {f.name for f in fields(cls)})
+        if unknown:
+            raise ValueError(f"split.json: unknown keys {unknown}")
+        required = {f.name for f in fields(cls) if f.default is MISSING and f.default_factory is MISSING}
+        missing = sorted(required - set(d))
+        if missing:
+            raise ValueError(f"split.json: missing keys {missing}")
+        return cls(**d)
     
