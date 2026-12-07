@@ -201,7 +201,7 @@ class HailoChip:
                 if exc is not None:
                     state["error"] = exc
             except BaseException as e:
-+                state["error"] = e
+                state["error"] = e
 
         job = self.cfg.run_async([b], done)
         return slot, job, state
