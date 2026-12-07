@@ -1,6 +1,7 @@
 """
 task-run: run one bundled contract on this host and export its result.
-Runs under the target's python (stdlib only; in a container: the DFC venv python).
+Runs under the target's python (stdlib only; in a container: the DFC venv python; on the edge: the edge venv,
+with no DFC, so dfc_bin is None).
 
 results/<contract_key>/
   task_result.json   status (done | failed | ineligible), attempt, host, profile, outputs
@@ -16,6 +17,7 @@ import os
 import shutil
 import tempfile
 from pathlib import Path
+from typing import Optional
 
 from pipekit.core.bundle import write_sha256sums
 from pipekit.core.executor import Executor
@@ -50,7 +52,7 @@ def _export(results: Path, key: str, work: Path, data: Path, result: dict) -> Pa
     return final
 
 
-def task_run(bundle: Path, index: int, scratch: Path, results: Path, dfc_bin: Path) -> dict:
+def task_run(bundle: Path, index: int, scratch: Path, results: Path, dfc_bin: Optional[Path] = None) -> dict:
     meta = json.loads((bundle / "bundle.json").read_text())
     tdir = bundle / "tasks" / f"{index:04d}"
     task = json.loads((tdir / "task.json").read_text())

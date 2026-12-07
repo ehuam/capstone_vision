@@ -12,6 +12,12 @@ Bundle = everything one batch of contracts needs to run on another host (HPC, AW
   launch.sh                 rendered from the target's launch block
 
 Selection: pending contracts whose `requires` the target's declared profile meets.
+
+Targets are YAML files under pipekit/targets/. A target may `extends: <file>` (relative to its own directory):
+the base is loaded first and the target's mappings are merged into it, key by key (lists and values replace).
+The edge targets use this: edge_base.yaml holds what every edge shares, edgesim.yaml / upboard.yaml what differs.
+runtime.dfc_bin is optional for venv targets (the edge has no DFC); runtime.environment_id, when set, makes
+launch.sh refuse a PIPEKIT_PYTHON whose venv is not edge-<environment_id>.
 """
 import io
 import json
@@ -76,13 +82,39 @@ def _resolve_image(rt: dict, target_name: str) -> dict:
     return {**rt, "image": f"{str(rt['image_dir']).rstrip('/')}/{cur['name']}",
             "image_sha256": cur["sha256"], "image_ref": "current"}
 
-def load_target(path: Path) -> Target:
+def _merge(base: dict, over: dict) -> dict:
+    """mappings merged key by key, recursively; anything else in `over` replaces the base's value"""
+    out = dict(base)
+    for k, v in over.items():
+        out[k] = _merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
+    return out
+
+
+def read_target_yaml(path: Path, _seen: tuple = ()) -> dict:
+    """a target file with its `extends:` chain resolved; `extends` is replaced by the chain of file names"""
     import yaml
-    raw = yaml.safe_load(path.read_text())
+    path = Path(path).resolve()
+    if path in _seen:
+        raise ValueError(f"target extends cycle: {' -> '.join(p.name for p in (*_seen, path))}")
+    raw = yaml.safe_load(path.read_text()) or {}
+    parent = raw.pop("extends", None)
+    if parent is None:
+        return {**raw, "extends": [path.name]}
+    base = read_target_yaml(path.parent / parent, (*_seen, path))
+    chain = base.pop("extends")
+    return {**_merge(base, raw), "extends": [*chain, path.name]}
+
+
+def load_target(path: Path) -> Target:
+    raw = read_target_yaml(path)
+    for k in ("name", "profile", "runtime", "launch"):
+        if k not in raw:
+            raise ValueError(f"{path}: target needs {k!r} (after extends)")
     rt = _resolve_image(raw["runtime"], raw["name"])
     raw = {**raw, "runtime": rt}               #  bundle.json records the resolved image and hash     
     p = raw["profile"]
-    for k in ("python", "dfc_bin"):
+    required = ("python", "dfc_bin") if rt.get("kind", "venv") == "apptainer" else ("python",)
+    for k in required:
         if k not in rt:
             raise ValueError(f"{path}: runtime.{k} is required")
     gpus = tuple(GPU(i, g["name"], str(g["compute_cap"]), float(g["mem_gb"]), str(g.get("driver", "")))
@@ -161,7 +193,7 @@ def _archive(top: Path, rel: str, dest: Path) -> None:
 # ---------- scripts ----------
 RUN_ONE = """#!/usr/bin/env bash
 # Run task <index> of this bundle. The same on every target; the launcher sets:
-#   PIPEKIT_PYTHON  python that runs pipekit (stdlib only)    DFC_BIN  DFC venv bin dir
+#   PIPEKIT_PYTHON  python that runs pipekit (stdlib only)    DFC_BIN  DFC venv bin dir (unset/empty: no DFC)
 #   SCRATCH         local disk for the task (default $TMPDIR or /tmp)
 #   RESULTS         where results/<contract_key>/ is written (default <bundle>/results)
 #   WRAP            optional command prefix, e.g. "apptainer exec --nv <image>"
@@ -170,7 +202,7 @@ BUNDLE=$(cd "$(dirname "$0")" && pwd)
 cd "$BUNDLE/src/{pkg_parent}"
 exec ${{WRAP:-}} "${{PIPEKIT_PYTHON:?}}" -m pipekit task-run --bundle "$BUNDLE" --index "$1" \\
     --scratch "${{SCRATCH:-${{TMPDIR:-/tmp}}}}" --results "${{RESULTS:-$BUNDLE/results}}" \\
-    --dfc-bin "${{DFC_BIN:?}}"
+    ${{DFC_BIN:+--dfc-bin "$DFC_BIN"}}
 """
 LAUNCH_LOCAL = """#!/usr/bin/env bash
 # Local launcher, target {name}: check the bundle, then run {n} task(s), {parallel} at a time.
@@ -179,7 +211,7 @@ cd "$(dirname "$0")"
 sha256sum --quiet -c SHA256SUMS
 export PIPEKIT_PYTHON={python} DFC_BIN={dfc_bin} SCRATCH={scratch}
 mkdir -p "$SCRATCH"
-{wrap_lines}
+{env_check}{wrap_lines}
 seq 0 {last} | xargs -P {parallel} -I{{}} bash ./run_one.sh {{}}
 
 """
@@ -243,6 +275,18 @@ def _q(v) -> str:
     return shlex.quote(str(v))
 
 
+ENV_CHECK = """case "$("$PIPEKIT_PYTHON" -c 'import sys; print(sys.prefix)')" in
+  *-{env_id}) ;;
+  *) echo "PIPEKIT_PYTHON is not the edge-{env_id} environment this bundle was built for" >&2; exit 1 ;;
+esac
+"""
+
+
+def _env_check(target: Target) -> str:
+    env_id = target.runtime.get("environment_id")
+    return ENV_CHECK.format(env_id=env_id) if env_id else ""
+
+
 def _image_hash(target: Target) -> str:
     rt = target.runtime
     if rt.get("kind", "venv") != "apptainer":
@@ -277,8 +321,8 @@ def _render(bdir: Path, target: Target, src: dict, n: int, bundle_id: str) -> No
     if kind == "local":
         files = {"launch.sh": LAUNCH_LOCAL.format(
             name=target.name, n=n, last=n - 1, parallel=int(L.get("parallel", 1)),
-            python=_q(rt["python"]), dfc_bin=_q(rt["dfc_bin"]), scratch=_q(L.get("scratch", "/tmp")),
-            wrap_lines=_wrap_lines(target, check_image=True),
+            python=_q(rt["python"]), dfc_bin=_q(rt.get("dfc_bin") or ""), scratch=_q(L.get("scratch", "/tmp")),
+            env_check=_env_check(target), wrap_lines=_wrap_lines(target, check_image=True),
         )}
     elif kind == "slurm":
         missing = [k for k in ("account", "partition", "qos", "time", "gres", "cpus", "mem") if k not in L]
@@ -292,7 +336,7 @@ def _render(bdir: Path, target: Target, src: dict, n: int, bundle_id: str) -> No
                 job_name=bundle_id[-6:], account=L["account"], partition=L["partition"], qos=L["qos"],
                 time=L["time"], gres=L["gres"], cpus=int(L["cpus"]), mem=L["mem"],
                 last=n - 1, max_parallel=max_parallel,
-                python=_q(rt["python"]), dfc_bin=_q(rt["dfc_bin"]), scratch=_q(L.get("scratch", "/tmp")),
+                python=_q(rt["python"]), dfc_bin=_q(rt.get("dfc_bin") or ""), scratch=_q(L.get("scratch", "/tmp")),
                 wrap_lines=_wrap_lines(target, check_image=False)),
         }
     else:

@@ -56,7 +56,7 @@ class TaskRunCommand(Command):
         parser.add_argument("--index", type=int, required=True)
         parser.add_argument("--scratch", type=Path, required=True)
         parser.add_argument("--results", type=Path, required=True)
-        parser.add_argument("--dfc-bin", type=Path, required=True)
+        parser.add_argument("--dfc-bin", type=Path, help="DFC venv bin dir; omitted on hosts without DFC (edge)")
 
     def run(self, args: argparse.Namespace) -> int:
         r = task_run(args.bundle, args.index, args.scratch, args.results, args.dfc_bin)
