@@ -1,0 +1,16 @@
+# VM 103 (capstone-edgesim): the edge proxy. Bundles are copied to ~/bench/bundles/<id>/ by hand.
+extends: edge_base.yaml
+name: edgesim
+profile:
+  cpus: 4
+  mem_gb: 7                      # declared for selection only; set from `free -g` on VM 103
+  disk_gb: 40                    # free at launch.scratch; set from `df -h ~/bench`
+launch:
+  scratch: /home/max/bench/scratch     # same filesystem as ~/bench/bundles: inputs are hardlinked, not copied
+edge:
+  platform: vm103
+  soft:
+    pcie: "8.0 GT/s PCIe x2"
+    module_serial: HLLWMB0214600100
+    virtualized: true
+  observers: [self, proxmox_host]      # host observer: tmux pane on the Mac, `ssh pve 'bash -s' < host_observer.sh`

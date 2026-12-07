@@ -1,0 +1,25 @@
+# What every edge target shares (VM 103 and the UP Squared Pro). Not a target by itself (no name):
+# a platform file says `extends: edge_base.yaml` and adds what differs. Design: claude/edge_bench_design_overview.org.
+profile:                         # declared; used only to choose contracts at bundle time
+  platform: linux-x86_64
+  gpus: []
+  tags: [hailo8]                 # bench / edgecheck contracts require it; probe() detects it on the host
+runtime:
+  kind: venv
+  # the offline edge venv, named by its environment ID = first 12 hex of sha256(edge.lock + local.lock).
+  # Set both lines to the new ID after the OpenCV lock rebuild (cat edge.lock local.lock | sha256sum | cut -c1-12).
+  python: /home/max/envs/edge-ENVID/bin/python
+  environment_id: ENVID          # launch.sh refuses any other venv
+  # no dfc_bin: the edge has no DFC
+launch:
+  kind: local
+  parallel: 1                    # one task at a time: the chip and the timing are never shared
+edge:                            # expectations edgecheck compares with the host (hard: refuse; soft: record)
+  hard:
+    os_release: "22.04"
+    python: "3.10"
+    hailort: "4.24.0"
+    firmware: "4.24.0"
+    device: {vendor: "0x1e60", device: "0x2864"}     # Hailo-8 on PCIe, /dev/hailo0 present
+  soft: {}                       # a platform adds link speed, module serial, storage
+  observers: [self]              # the run's own timestamps and counters; a platform adds external ones
