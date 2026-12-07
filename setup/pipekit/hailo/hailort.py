@@ -193,11 +193,15 @@ class HailoChip:
         self.cfg.wait_for_async_ready(timeout_ms=self.timeout_ms)
         state: Dict[str, Any] = {"done_ns": 0, "error": None}
 
-        def done(info, state=state):
-            state["done_ns"] = time.monotonic_ns()
-            exc = getattr(info, "exception", None)
-            if exc is not None:
-                state["error"] = exc
+        def done(completion_info=None, state=state, **_):
+            # runs on HailoRT's thread: an exception here aborts the whole process, so nothing may escape
+            try:
+                state["done_ns"] = time.monotonic_ns()
+                exc = getattr(completion_info, "exception", None)
+                if exc is not None:
+                    state["error"] = exc
+            except BaseException as e:
++                state["error"] = e
 
         job = self.cfg.run_async([b], done)
         return slot, job, state
