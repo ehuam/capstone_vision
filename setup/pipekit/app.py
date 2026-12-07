@@ -17,6 +17,8 @@ WORKFLOWS = (
     "pipekit.workflows.calib.commands",
     "pipekit.workflows.optimize.plan",
     "pipekit.workflows.compile.plan",
+    "pipekit.workflows.edgecheck.plan",
+    "pipekit.workflows.bench.plan",    
     "pipekit.core.bundle_cli",
     "pipekit.catalog.commands",          # catalog-build (duckdb imported only when it runs)
 )

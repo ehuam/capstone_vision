@@ -27,7 +27,8 @@ from pipekit.models.contract import Status, utc_now
 from pipekit.models.settings import HostSettings
 
 TASK_RESULT_SCHEMA = 1
-IN_RECORD = ("optimized.har", "probe_outputs.npz", "*.hef", "*_compiled.har")   # not copied twice
+IN_RECORD = ("optimized.har", "probe_outputs.npz", "*.hef", "*_compiled.har",   # not copied twice
+             "timings_*.npz", "probe_cut.npz", "keypoints_probe.npz")          # bench
 
 
 def _export(results: Path, key: str, work: Path, data: Path, result: dict) -> Path:
