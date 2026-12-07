@@ -1,0 +1,13 @@
+# Analysis catalog sources (python -m pipekit catalog-build --env pipekit/envs/ws.env).
+# Records (splits, optimized, compiled) are always read from ARTIFACT_ROOT (--env); *_superseded/ never.
+# Relative globs are taken from the directory the command runs in (setup/). Design: claude/catalog_design.org.
+out_root: /data/analysis/catalogs           # one directory per catalog key
+
+kpt_jsonl:                                  # kpt_probe results (--out jsonl); header lines are skipped
+  - ~/dfc-test/kpt/*.jsonl
+
+chip_sweeps:                                # chip_pilot.sh folders copied back from VM 103 (read-only)
+  - /data/bench/chip_sweeps/out_*
+
+tags:                                       # optimize key -> tag, for records made before tags existed
+  - pipekit/config/tags_*.yaml
