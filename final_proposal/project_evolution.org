@@ -1,0 +1,253 @@
+#+TITLE: How the project evolved: from a camera network to 50 HEFs on the edge (2026-10-25 to 2026-12-06)
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-12-06 Sun>
+#+FILETAGS: :history:evolution:timeline:decisions:lessons:
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+Where the project started, what it ran into, what was decided and why, and where it is now. Built from the build
+runbooks, session logs, results documents and plans written along the way. Companions: the report draft
+(=capstone_report_draft.org=) and the proposal comparison (=proposal_to_final_changes.org=).
+
+* 1. In one paragraph
+The project started as infrastructure: a camera network, a hypervisor and two VMs, a broken GPU, a capture path that
+could not carry raw video, and a room too dark to freeze motion. By the proposal revision (11-10) the rig worked, the
+compiler ran only on the CPU, and the model choice was still open. The pose models with feet turned out not to compile
+whole; splitting them at exact tensor boundaries made them compile, and quantizing them showed they collapsed. Hand-run
+experiments became a provenance tool (pipekit) once copied commands started producing silently wrong results, and that
+tool carried the work to a GPU cluster and then to the edge. The corpus shrank from two genres and several dancers to
+one genre and one subject; the model set grew from one primary YOLO to five models; the sweep grew from 19 compiles to
+50. On 12-06 the last piece of the abstract still running is the chip sweep of those 50 HEFs on the edge proxy.
+
+* 2. Phases at a glance
+| # | Dates | Phase | Started with | Ended with |
+|---+-------+-------+--------------+------------|
+| 1 | 10-25 to 11-01 | Lab and network | cameras looping on DHCP; no VMs | two VMs, Hailo-8 in VM 103, stable eGPU in VM 102, DFC CPU-only, first HEF at 1,739 FPS |
+| 2 | 11-01 to 11-12 | Capture path and light | Mac Studio over MoCA at 12-14 fps | VM 102 as capture host, on-camera H.265, VBR, a lighting kit, flicker test passed |
+| 3 | 11-10 to 11-13 | Proposal revision and first models | model choice open; GPU risk | RTMPose and RTMW parsed through host tails; first L0 HAR; database and harness designs |
+| 4 | 11-24 to 11-25 | Rig locked, compiler probed | exposure, framing, camera names unsettled | locked capture settings; levels 0-1 proven on CPU; recorder driven by session files |
+| 5 | 11-27 to 11-28 | pipekit and the HPC | commands run by hand | optimize / compile / bundle / ingest workflows; first A100 jobs; TF32 found and gated |
+| 6 | 11-30 to 12-01 | Protocol and calibration session | plan with two genres | Bachata-only protocol; calib_01; calibration sets with a check gate; first real L0 for all five models |
+| 7 | 12-01 to 12-03 | The RTM collapse | RTM backbones below 0 dB SNR | cause located; E2 recipe on both RTM models; kpt_probe; RTMW E2 compiled at =max= in 30 h |
+| 8 | 12-03 to 12-04 | GPU levels and the evaluation session | 12 GPU contracts left, one GPU | YOLOv8s grid complete; eval_01 recorded; 34 compiles |
+| 9 | 12-05 to 12-06 | Edge and the full grid | VM 103 untouched since 11-01 | offline edge environment, first chip readings, 45-cell YOLO grid with keypoints, 50-HEF chip sweep running |
+
+* 3. Timeline
+** Phase 1 --- Lab and network (10-25 to 11-01)
+| Date | Event | Decision / consequence |
+|------+-------+------------------------|
+| 10-25 | VLAN 85 (isolated layer 2) for the cameras | no gateway, no routing |
+| 10-26 | cameras looped on DHCP: the home-made DHCP server wrote the address at the wrong offset (=ciaddr= instead of =yiaddr=) and macOS sent broadcasts out the wrong interface | fixed; static IPs flashed to the cameras' EEPROM |
+| 10-26 | two-VM design on the MS-01: VM 102 workstation, VM 103 edge proxy; UP Squared Pro (N4200) chosen as the edge target | "one VM at a time" rule |
+| 10-27 | VM 103 built: =custom-edge-goldmont= CPU (Westmere + SHA-NI, no AVX), 4 E-cores, 8 GB; Hailo-8 passed through at Gen3 x2; HailoRT 4.24.0; chrony | the proxy can be stricter than the board, never looser |
+| 10-29 | VM 102 built; RTX 4070 Ti SUPER eGPU over Thunderbolt failed 6 of 7 first initializations | a structured diagnosis (AER registers, one change at a time) |
+| 11-01 | card swap: RTX 5070 Ti stable in the same enclosure and path; the 4070 Ti SUPER was defective | 5070 Ti kept |
+| 11-01 | DFC 3.34.0 installed CPU-only (its TensorFlow / CUDA cannot run on Blackwell); MobileNetV2 -> HEF -> 1,739 FPS, 2.13 ms, 2.46 W on VM 103 | the compile-to-edge path works end to end |
+| 11-01 | the Mac Studio reached the cameras over MoCA: 720p + depth at 12-14 fps, about 390 Mbps ceiling | capture moves to VM 102 |
+
+** Phase 2 --- Capture path and light (11-03 to 11-12)
+| Date | Event | Decision / consequence |
+|------+-------+------------------------|
+| 11-03 | VM 102 as capture host: raw dual 720p + depth limited to about 580 Mbps (need about 880) | RGB encoded on the camera; depth lossless |
+| 11-03 | recorder pilot (T000-T002): first second undecodable (warm-up ate the keyframe), timer bug, B-frames | discard until the first keyframe; per-camera timer; no B-frames; 5-min dual take with 0 gaps |
+| 11-03 | encoder in CBR: I-frames starved, P-frames padded | VBR; a 1 Hz control added to the jitter method |
+| 11-03 | footage nearly black; auto-exposure pinned at 30 ms and maximum gain | lighting is a requirement: about 5 ms, flicker-free, 1,000-2,000 lux |
+| 11-03 | lighting kit chosen (Halo 300x x2, Octa Domes, stands, meter; about $1,670) | acceptance tests inside the return window |
+| 11-09 | rig moved to a TP-Link aggregation switch; a third camera (a new S2) added | |
+| 11-10 | pilot-data specification and a harness sketch; VM 104 PostgreSQL design with frozen records | designed, not built |
+| 11-10 | TensorFlow 2.18 probe on the 5070 Ti fails at the first kernel | GPU levels need another host: proposal's primary risk |
+| 11-10 | proposal revised; Model Zoo v2.20.0 worktree; stock YOLOv8s-pose parses for the Hailo-8 | model decision still pending (feet) |
+| 11-12 | raw-throughput root cause: drops at the switch's uplink port; flow control raised the ceiling to about 772 Mbps; the encoded workload (about 245 Mbps) passes | raw capture abandoned for good |
+| 11-12 | flicker test passed (CV 0.02 %); pilot settings 5,000 us / ISO 200 | |
+
+** Phase 3 --- Proposal revision and first models (11-11 to 11-13)
+| Date | Event | Decision / consequence |
+|------+-------+------------------------|
+| 11-12 | RTMPose-m Halpe-26 and RTMW-l run in FP32 and place heels and toes | foot direction without fine-tuning: both join the study |
+| 11-12 | neither model parses whole: the SimCC head's MatMul maps to a channel convolution on the chip | split into a chip backbone and a host tail, exact in FP32 |
+| 11-12 | RTMW's first cut missed a second head branch (tail larger than backbone) | boundary search from every head entry node |
+| 11-12 | first Halpe-26 backbone optimized: DFC fell back to level 0 (no GPU, under 1,024 frames) | naive PTQ baseline; later a compile at =max= reported 1 context and a 724 FPS estimate (pilot data) |
+| 11-12 | multi-dancer study plan (6 dancers by level, consent tiers, IRB gate) | fallback: single subject if IRB is not in time |
+| 11-12 / 13 | results schema and a run recorder (=runrec.py=, =ingest.py=) for PostgreSQL | superseded by pipekit's records |
+
+** Phase 4 --- Rig locked, compiler probed (11-24 to 11-25)
+| Date | Event | Decision / consequence |
+|------+-------+------------------------|
+| 11-24 | cameras renamed =front= / =side=, S1 parked; rotation =cw= on both; focus 116 | |
+| 11-24 | framing in four iterations; feet must never clip | mark moved, lights out of frame |
+| 11-24 | blur test: 5,000 us / ISO 150 scored higher on foot keypoints than 2,500 us / ISO 300 | exposure locked |
+| 11-24 | a camera returned on a 100 Mbit/s link and dropped frames | the recorder runs a real-load link check before every take |
+| 11-24 | DFC Phase 0 on CPU: L0 works through the Python API, normalization gate passes, 4-bit ratio applies (0.31); L1 runs on CPU (bias correction) | only L2-L4 need a GPU |
+| 11-24 | environment faults: GPU visible to DFC, DFC installed inside =onnx-tools= by mistake, DFC subprocesses inheriting another venv | =dfc_env()= sets every DFC subprocess's environment explicitly |
+| 11-24 | plan: levels 0-1 on VM 102, level 2 on AWS, 3-4 if time | AWS later replaced by the HPC |
+| 11-25 | recorder driven by session YAML (dataclasses, strict keys); HPC capabilities checked | |
+
+** Phase 5 --- pipekit and the HPC (11-27 to 11-28)
+| Date | Event | Decision / consequence |
+|------+-------+------------------------|
+| 11-27 | pipekit gains eligibility-based claims, attempt files, calibration-set store | |
+| 11-28 | optimize workflow (DFC worker, four stages, gates) and compile workflow (log parser) | |
+| 11-28 | the ratio gate caught a model script missing its 4-bit line | the renderer refuses incomplete scripts |
+| 11-28 | one bundle format for every target (HPC, AWS, local): code at a commit, inputs, checksums, private ledgers; ingest by attempt ownership | |
+| 11-28 | Apptainer image built three times (runtime base lacked JIT tools, then cuDNN 9.2 vs 9.3) | image =fd22ba98ba76= |
+| 11-28 | first A100 job: YOLOv8n L2 in 319 s vs 1,504 s on the CPU | the HPC is the GPU host |
+| 11-28 | YOLOv8s L3 failed the normalization gate: TF32 on the A100; earlier GPU gates had compared identical arrays | emulation in true float32, an emulation gate, a gate that fails on nothing compared |
+| 11-28 | synthetic compiles: YOLOv8n 2 contexts, RTMPose 3; ratio 0.3 saves neither | first sign that contexts are a model property |
+| 11-28 | open question: "how do we make sure our quantizations and new files are working as intended?" | answered by gates, checks and records |
+
+** Phase 6 --- Protocol and calibration session (11-30 to 12-01)
+| Date | Event | Decision / consequence |
+|------+-------+------------------------|
+| 11-30 | recording protocol revised: Bachata only; basic, turns, grapevine; one outfit and shoes; 60 s takes at 135 BPM | corpus halved |
+| 12-01 | calib_01 recorded (10 takes, 1 excluded); recording starts about 13 s after Enter, not 5 | the end still is the jitter reference |
+| 12-01 | calibration set builder (motion-balanced selection, detector check); six sets built | |
+| 12-01 | calib-check: colour order cannot be measured from scores; RTMW scores are not on a 0-1 scale | colour declared from each model's pipeline; per-model rules; a gate in optimize |
+| 12-01 | record schema 3: tool versions and the worker's hash in the keys | a code change can never hide under an old key |
+| 12-01 | first real L0 for all five models: YOLO 7.8-10.5 dB minimum SNR; RTM backbones below 0 dB | investigation opened |
+
+** Phase 7 --- The RTM collapse (12-01 to 12-03)
+| Date | Event | Decision / consequence |
+|------+-------+------------------------|
+| 12-01 | RTMPose at L0: 102 px median keypoint error; layout and normalization ruled out | ScaleNorm moved to the host (not the cause) |
+| 12-01 | L1 and per-layer noise analysis: damage at the pointwise conv after each depthwise conv | one-change experiments E1-E5 |
+| 12-01 | E2 (16-bit depthwise) is the only change that helps, and only with bias correction; 16-bit regular convs hurt; equalization is a no-op | |
+| 12-02 | =kpt_probe= built: keypoint error against FP32 through the same tail | keypoints decide, SNR only screens |
+| 12-02 | experiment tags, outside all keys | |
+| 12-02 | RTMW with E2: 1.00 px | the recipe transfers |
+| 12-02 | compiles: RTMPose 3 -> 4 contexts with E2; RTMW L1 5; RTMW E2 fails at default (mapping timeout) | retry at =max= |
+| 12-02 | a compile-schema bug would have failed every compile; a tag bug wrote ="None"= | fixed; records not edited |
+| 12-02 / 03 | the =max= compile left to run as a "standardized milestone" | 30 h 10 min, 8 contexts, five partitions |
+| 12-03 | YOLO CPU sweep (L0-L1 x ratios, n / s / m) done | |
+
+** Phase 8 --- GPU levels and the evaluation session (12-03 to 12-04)
+| Date | Event | Decision / consequence |
+|------+-------+------------------------|
+| 12-03 | first real-data GPU batch failed in seconds: calib-check records not in the bundle | bundle input list fixed |
+| 12-03 | the emulation gate was found missing from the code | restored before the long batch |
+| 12-03 | the account is limited to one GPU | GPU work is serial |
+| 12-03 | L3 and L4 start identical algorithms; L4 takes 3.6x as long | the model script is the evidence of the level |
+| 12-03 | RTMPose E2 at L2 (QFT): closer features, not closer keypoints | E2 at L1 kept |
+| 12-03 | Edgar: jitter needs contiguous frames; the sets are single frames | eval session must deliver continuous takes; edge benchmark runs on clips |
+| 12-03 | edge benchmark plan (decisions D1-D8); two Hailo-8 modules, one per platform | |
+| 12-04 | eval_01 recorded: 12 kept, 14 excluded; sequences changed to how the moves are danced | labels set before each take, never corrected after |
+| 12-04 | YOLOv8s grid complete; n / m L3 / L4 sent to the HPC; 34 compiles on VM 102 | every YOLO model keeps one context count at every level and ratio |
+
+** Phase 9 --- Edge and the full grid (12-05 to 12-06)
+| Date | Event | Decision / consequence |
+|------+-------+------------------------|
+| 12-05 | status documents; abstract reviewed for over-claims; final abstract | "3D" out of the title |
+| 12-05 | VM 103 brought up: tools checked, power sensor is the overcurrent protection, interrupt counters restart per device opening | D9-D12: chip protocol, identity, telemetry levels, names |
+| 12-05 | offline edge Python environment from hashed locks (16 wheels, =edge-94f7f312f9c9=); ONNX Runtime runs the tail without AVX in 0.44 ms | |
+| 12-05 | first chip reading: RTMPose E2 77 FPS, 12.6 ms, 1.18 W; FPS x latency about 1 | hypothesis: throughput follows contexts |
+| 12-05 | remaining work organized as workflows driven by one study file | plan, not built |
+| 12-06 | HPC done (51 optimize contracts, 0 failed); 45 YOLO compiles; kpt_probe YOLO path | the 45-cell grid with keypoints |
+| 12-06 | heavy 4-bit at L0-L1 loses the person (YOLOv8m worst); Adaround repairs it | |
+| 12-06 | chip-mode sweep of 50 HEFs started on VM 103 | results pending |
+
+* 4. How each part of the design changed
+** 4.1 Capture
+| Then | Now | Turning point |
+|------+-----+---------------|
+| Mac Studio as capture host | VM 102 one switch hop from the cameras | MoCA ceiling (11-01) |
+| raw RGB + depth | H.265 on the camera, lossless depth | 580-772 Mbps ceiling (11-03, 11-12) |
+| CBR | VBR | starved keyframes (11-03) |
+| room light, auto exposure | two monolights, 5,000 us / ISO 150 locked | 30 ms exposures (11-03); blur test (11-24) |
+| CLI flags per take | session YAML, labels per half measure, link check, notes | 11-25, 12-01, 12-04 |
+| opening still as reference | end still | recorder start-up measured at 12-13 s (12-01) |
+
+** 4.2 Corpus and study design
+| Then | Now | Turning point |
+|------+-----+---------------|
+| Bachata and Salsa, five moves per genre | Bachata, three moves | protocol revision (11-30) |
+| several dancers by level, consent tiers | one subject (P01) | IRB timeline |
+| 1,500 sparse frames | 1,024 motion-balanced frames from 9 takes | DFC set-size guidance; builder design (12-01) |
+| sets are enough | eval needs continuous takes for jitter | 12-03 realization |
+
+** 4.3 Models
+| Then | Now | Turning point |
+|------+-----+---------------|
+| YOLOv8s primary; RTMPose maybe | five models | foot keypoints required (11-12) |
+| stock models compile whole | backbone on the chip, exact tail on the CPU | parse failures (11-12) |
+| uniform 8-bit | selective 16-bit depthwise (RTM) | collapse diagnosis (12-01 / 02) |
+
+** 4.4 Compute
+| Then | Now | Turning point |
+|------+-----+---------------|
+| GPU levels on the 5070 Ti | CPU for L0-L1, A100 for L2-L4 | Blackwell unsupported (11-01, 11-10) |
+| AWS L4 instance | Hofstra HPC in Apptainer | cluster access (11-25 / 28) |
+| one VM at a time | VM 102 compiles while VM 103 runs (chip numbers robust; host numbers noted) | schedule pressure (12-05) |
+
+** 4.5 Provenance and tooling
+| Then | Now | Turning point |
+|------+-----+---------------|
+| folders and hand commands | contracts, ledgers, content-addressed records | 11-24 / 28 |
+| PostgreSQL on VM 104 with frozen rows (designed 11-10) | JSON records and ledgers on disk; database deferred | the files already carry the provenance |
+| =runrec.py= wrapper (11-13) | pipekit stages with telemetry | |
+| heredocs pasted into the VM | files committed on the Mac, pulled when nothing runs | swapped and empty files (12-01) |
+| one-off checks | gates in the pipeline (normalization, emulation, level, ratio, gpu, calib-check) | ratio and TF32 incidents (11-28) |
+| record hashes as names | tags outside every key | "which one was E3?" (12-02) |
+
+** 4.6 Edge
+| Then | Now | Turning point |
+|------+-----+---------------|
+| =hailortcli benchmark= by hand | chip-mode protocol: idle, warm-up, 3 x 15 s per tool, real frames, CSV | hand checks (12-05) |
+| copy files to the edge | bundles with checksums, offline venv from hashed locks | HPC experience |
+| one Hailo-8 | two modules, serial in every record | board needs its own (12-03) |
+| OpenVINO baseline | ONNX Runtime (engine a parameter) | no AVX on the N4200 |
+
+* 5. Designs that were dropped or deferred
+| Design | When | Why |
+|--------+------+-----|
+| Mac Studio capture | 11-01 | MoCA bandwidth |
+| raw dual-stream capture | 11-03 / 12 | 1 GbE path |
+| CBR encoding | 11-03 | keyframe starvation |
+| VM 104 PostgreSQL, frozen-record schema, =runrec= / =ingest= | 11-10 to 11-13 | pipekit records cover provenance; deferred |
+| multi-dancer study | 11-12 | IRB timeline |
+| Salsa, body rolls, Suzy Q | 11-30 | workload |
+| AWS for GPU levels | 11-28 | HPC available |
+| pilot calibration set (480 frames) | 12-01 | real sets from calib_01 |
+| PyTorch FP32 reference | 12-01 | the same ONNX on ONNX Runtime, equivalent to the splits |
+| OpenVINO baseline | 12-03 | ONNX Runtime already in the edge environment |
+| S facing in evaluation | 12-04 | needs synchronized cameras |
+
+* 6. What stayed the same
+- The research question: accuracy lost against throughput and energy gained, plus temporal stability.
+- The target: Hailo-8 with a low-power x86 host; the proxy-then-board approach.
+- The compiler: DFC 3.34.0, HailoRT 4.24.0, Model Zoo v2.20.0, one release set everywhere.
+- The capture parameters fixed in the proposal (H.265, GOP 30, no B-frames, lossless depth, locked exposure).
+- Disjoint calibration and evaluation sessions; pilot data never used for results.
+- Fidelity relative to FP32, not ground truth.
+
+* 7. How the questions evolved
+| When | Question | Where it went |
+|------+----------+---------------|
+| 11-12 | how does DFC see activation ranges? how does its visualizer work? | the per-layer noise analysis and profiler became the diagnosis tools (12-01) |
+| 11-24 | can levels 1-4 run on CPU at all? | L0-L1 yes, L2 slowly, L3-L4 on the A100 |
+| 11-28 | how do we know the quantizations and files are right? | gates, checks, content-addressed records |
+| 12-01 | why are the RTM backbones below 0 dB? | depthwise -> pointwise pairs; E2 |
+| 12-02 | is backbone SNR the right metric? | no: keypoint error |
+| 12-03 | can jitter be measured on selected frames? | no: continuous eval takes |
+| 12-05 | does 4-bit save contexts? does =max= pay off? where is each model's bottleneck? (questions list) | 4-bit: no; =max=: RTMW E2 only so far; bottleneck: partial |
+| 12-06 | does throughput follow the context count? | the chip sweep |
+
+* 8. Lessons that shaped the method
+1. *A check that can pass with nothing compared is not a check.* The GPU normalization gate passed on identical arrays.
+2. *Pin and record every numeric default that can change results* (TF32, calibration size, compiler level).
+3. *Measure instead of estimating*: the recorder's start delay (13 s, not 5), the lux reading (an aperture suggestion,
+   not lux), the link speed after a reboot.
+4. *Locate before fixing*: layout and normalization were proven before blaming quantization; one change per experiment.
+5. *The metric that decides must be the one the study reports*: SNR ranked the RTM experiments; keypoints decided.
+6. *Names are not identities*: tags outside keys; models identified by the prepared ONNX hash, not the HAR.
+7. *Never edit a record or a manifest*: corrections are new runs, new takes, or notes.
+8. *Copy code as files, not pastes*; check every ledger after starting several runs.
+9. *A timeout is a budget, not a verdict*: RTMW E2 "failed" at default and compiled at =max=.
+
+* 9. Where it stands (2026-12-06)
+| Done | Running | Not started |
+|------+---------+-------------|
+| rig, lighting, corpus (calib_01, eval_01) | chip sweep of 50 HEFs on VM 103 | eval clips and FP32 references on them |
+| five exact splits | board assembly (second Hailo-8) | jitter, 3D error, agreement rate |
+| 45 YOLO + RTM optimize records, all gates | | end-to-end modes, CPU baseline |
+| 50 real HEFs | | board runs, board power |
+| emulator fidelity for every record | | side-by-side video |
+| edge environment and protocol | | |
