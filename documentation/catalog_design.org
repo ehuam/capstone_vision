@@ -1,18 +1,20 @@
 #+TITLE: Catalog: one queryable database built from the pipeline's records (design)
 #+AUTHOR: Edgar Huamantla
-#+DATE: <2026-12-06 Sun>
+#+DATE: <2026-12-07 Mon>
 #+FILETAGS: :catalog:duckdb:postgres:analysis:jitter:visualization:pipekit:design:plan:
 #+STARTUP: overview
 #+PROPERTY: header-args :eval no
 #+PROPERTY: header-args:dot :eval yes :exports results :cache yes :mkdirp yes
 
-Status: *design for review; no code written.* A command that reads every record the pipeline has written
-(splits, optimize, compile, keypoint screens, chip sweeps; later bench, reference and evaluation records) and
-builds a database from them: DuckDB now, Postgres later from the same definitions. Analysis and figures,
-including the temporal-jitter plots, then run on that database (Jupyter on VM 102 or the Mac Studio) instead of
-on scattered JSON files. Per-frame keypoints stay in Parquet files owned by their records; the catalog holds
-summaries and queries the per-frame files in place.
-Related: [[file:claude/yolo_grid_results_2026-12-06.org]], [[file:claude/vm103_chip_sweep_test_plan_2026-12-06.org]],
+Status: *design for review; record loading written (=from_dict= on the optimize, compile and split records,
+2026-12-07); catalog code not written.* A command that reads every record the pipeline has written (splits,
+optimize, compile, keypoint screens, chip sweeps; later bench, reference and evaluation records) and builds a
+database from them: DuckDB now, Postgres later from the same definitions. Analysis and figures, including the
+temporal-jitter plots, then run on that database (Jupyter on VM 102 or the Mac Studio) instead of on scattered
+JSON files. Per-frame keypoints stay in Parquet files owned by their records; the catalog holds summaries and
+queries the per-frame files in place.
+Related: [[file:claude/chip_sweep_results_2026-12-07.org]] (the first sweep the catalog must reproduce),
+[[file:claude/yolo_grid_results_2026-12-06.org]], [[file:claude/vm103_chip_sweep_test_plan_2026-12-06.org]],
 [[file:claude/edge_bench_design_overview.org]], [[file:claude/remaining_work_plan_2026-12-05.org]] (W2-W9),
 [[file:claude/edge_benchmark_vm103_plan.org]] (section 8: clips, jitter), =capstone_db_setup.org= and
 =vm104_db_host_setup.org= (the Postgres design of 2026-11-10).
@@ -22,14 +24,17 @@ Conventions: "(verify)" check against the code before relying on it; "(decide)" 
 * 1. Motivation
 | Today | Problem |
 |-------+---------|
-| about 150 records as JSON under =/data= (split, optimize, compile), keypoint screens as JSONL in =~/dfc-test/kpt/=, chip sweeps as folders of CSV and text on VM 103 | every question is a new script that walks folders and re-joins keys by hand |
-| tables in the results docs typed from tool output | not regenerable; a re-run means re-typing |
+| about 150 records as JSON under =/data= (split, optimize, compile), keypoint screens as JSONL in =~/dfc-test/kpt/=, chip sweeps as folders of CSV and text | every question is a new script that walks folders and re-joins keys by hand |
+| tables in the results docs typed or generated once from tool output | not regenerable; a re-run means re-typing |
 | =chip_read= and =kpt_probe= each print one view | the thesis figure needs both joined: fidelity against chip cost per configuration |
+| configuration facts are spread over records: the 16-bit depthwise setting is a line in the optimize script, a compile script sits in the compile record, tags are missing on older records | the 2026-12-07 sweep needed four manual lookups to say which RTM compile was which |
 | temporal jitter is a primary result, but nothing yet stores per-frame keypoints in a form plots can use | the jitter figures (a joint over time, the still-segment point cloud, jitter against per-frame error) need per-frame data joined to configurations and segments |
 | the Postgres design (VM 104) | a host to build, a schema written before pipekit, a publisher to write: one to two days, not before 2026-12-10 |
 What the catalog gives:
 - *One join, done once*: split -> optimize -> compile -> chip, optimize -> keypoints, and later clip -> reference
   -> evaluation, by the keys the records already carry.
+- *Configuration as columns*: level, 4-bit ratio, 16-bit layers, compile script, split, tag, read from the
+  records once.
 - *SQL and pandas* over everything, with no server (DuckDB is a library and one file).
 - *Per-frame data without copying it*: DuckDB reads the records' Parquet files in place through views.
 - *Regenerable figures*: notebooks and later the =report= step read the catalog and its views, never raw files.
@@ -40,12 +45,14 @@ What the catalog gives:
 |---+-------------+-------------|
 | C1 | The records stay the source of truth; the catalog is derived and disposable | rebuilt from scratch every time; never edited; no backup needed |
 | C2 | Every row traces back to the file it came from | =source_path= and =source_sha256= on every row; a =sources= table |
-| C3 | Nothing is lost silently | a file that does not parse is listed with its error; orphans and mismatches are reported on every build |
+| C3 | Nothing is lost silently | a file that does not parse, or that its model refuses, is listed with the reason; orphans and mismatches are reported on every build |
 | C4 | The same inputs give the same catalog | a catalog key from the source hashes and the schema version |
 | C5 | Backend-neutral definitions | tables defined once; DuckDB, Parquet and later Postgres are outputs |
-| C6 | Light on the hosts | reads JSON, CSV and Parquet only; no DFC, HailoRT, torch or ONNX; never runs during a timed edge window |
+| C6 | Light on the hosts | reads JSON, CSV, text and Parquet only; no DFC, HailoRT, torch or ONNX; never runs during a timed edge window |
 | C7 | Repeats are kept, not averaged at load | summaries are views; the spread between repeats is a result (H1) |
 | C8 | Per-frame data is written once by its record and never copied into the catalog | per-frame Parquet files belong to reference and evaluation records; the catalog lists them in =sources= and reads them through views |
+| C9 | Records load through their own models | a record is read with its class's =from_dict=; the catalog never re-implements a record's format (section 8.2) |
+| C10 | A measured fact beats a recorded one | contexts come from =parse-hef= on the chip; the compile record's value is a cross-check (section 5.2) |
 
 * 3. Architecture
 #+begin_src dot :file figures/catalog_architecture.pdf
@@ -59,14 +66,15 @@ digraph catalog {
   src4 [label="tags files", shape=folder];
   src5 [label="reference and evaluation\nrecords (later)", shape=folder];
   pf   [label="per_frame.parquet\n(in those records)", shape=folder, fillcolor="#EAF6EA"];
+  models  [label="record models\nfrom_dict"];
   readers [label="readers\n(one per source type)"];
   specs   [label="table specs\nmodels/catalog.py"];
-  checks  [label="checks\nkeys, orphans, contexts"];
+  checks  [label="checks\nkeys, orphans, contexts,\nschemas"];
   duck    [label="DuckDB file\ntables + views", fillcolor="#E8F0FA"];
   parq    [label="Parquet per table", fillcolor="#E8F0FA"];
   pg      [label="Postgres (later)", fillcolor="#FFF6E5"];
   nb      [label="notebooks, report\nplots, video"];
-  src1 -> readers; src2 -> readers; src3 -> readers; src4 -> readers; src5 -> readers;
+  src1 -> models -> readers; src2 -> readers; src3 -> readers; src4 -> readers; src5 -> readers;
   src5 -> pf [style=dashed];
   specs -> readers [style=dashed]; readers -> checks;
   checks -> duck; checks -> parq; parq -> pg [style=dashed];
@@ -76,9 +84,10 @@ digraph catalog {
 #+end_src
 | Part | Does | Why separate |
 |------+------+--------------|
+| record models | =OptimizeRecord.from_dict=, =CompileRecord.from_dict=, =SplitRecord.from_dict=, =CalibSet.from_dict=, =KptProbeResult.from_dict= | each class owns its format and its schema rule (C9) |
 | table specs | columns, types, primary key, foreign keys, docs, per table; also the per-frame Parquet schema | one definition for every backend (C5); the code convention puts schemas in =models/= |
 | readers | turn one kind of file into rows of one or more tables | each knows one format; a new record type is a new reader |
-| checks | primary keys unique, foreign keys resolve, contexts agree, schema versions known, per-frame files match their declared schema | C3, before anything is written |
+| checks | primary keys unique, foreign keys resolve, contexts agree, schemas current, per-frame files match their declared schema | C3, before anything is written |
 | outputs (sinks) | DuckDB now; Parquet; Postgres later | the =capstone_tools.sinks= pattern: a backend is a new output, not a rewrite |
 | views | joins and summaries in portable SQL; external views over per-frame Parquet | analysis reads views; a changed summary is a changed view, not a rebuild of the readers |
 ** 3.1 Why a command and not a ledger workflow
@@ -99,12 +108,12 @@ output, staging and marker-last writing, a manifest of its inputs.
 | Step | Does | Output |
 |------+------+--------|
 | 1. resolve | read the catalog config: artifact root, keypoint JSONL paths, chip sweep roots, tags files, per-frame roots | the list of source globs |
-| 2. scan | list and hash every source file (per-frame Parquet included: hashed, not loaded) | =sources= rows (path, sha256, bytes, reader, status) |
-| 3. read | each reader parses its files; a failure marks the file =error= with the message and goes on | table rows in memory |
-| 4. check | key uniqueness, orphans, contexts (=parse-hef= vs =compile.json=), unknown schema versions, per-frame schema | a check report; =--strict= turns problems into a failed build |
+| 2. scan | list and hash every source file (per-frame Parquet included: hashed, not loaded); a chip sweep folder's =MANIFEST.sha256= is verified | =sources= rows (path, sha256, bytes, reader, status) |
+| 3. read | each reader parses its files; records go through =from_dict=; a refusal marks the file =skipped= (old schema) or =error= (anything else) with the message, and the build goes on | table rows in memory |
+| 4. check | key uniqueness, orphans, contexts (=parse-hef=, =compile.json=, a re-parse of =compile.log=), skipped schemas, per-frame schema | a check report; =--strict= turns problems into a failed build |
 | 5. key | catalog key = sha256 of {schema version, sorted (path, sha256)}, first 16 hex | an existing catalog with this key is reused |
 | 6. write | to =catalogs/.staging-<key>/=: =catalog.duckdb=, =parquet/<table>.parquet=, =checks.json=; =catalog.json= (manifest) last; rename to =catalogs/<key>/= | one directory per catalog |
-| 7. report | counts per table, errors, orphans, the key and path | console |
+| 7. report | counts per table, errors, skipped records, orphans, the key and path | console |
 Location (decide): =/data/analysis/catalogs/<key>/= on VM 102. Analysis on the Mac: =rsync= one catalog
 directory (a few MB) plus the per-frame files of the clips being plotted (a few MB per candidate and clip,
 estimate). The external views take the per-frame root as a setting, so the same catalog works on VM 102
@@ -118,18 +127,24 @@ DuckDB, =jsonb= in Postgres). Every table carries =source_path= and =source_sha2
 | Table | One row per | Key | Main columns |
 |-------+-------------+-----+--------------|
 | =catalog_meta= | catalog | - | key, schema version, built at, pipekit commit, config, counts |
-| =sources= | file read | path | sha256, bytes, reader, status (=ok=, =error=, =skipped=), message |
+| =sources= | file read | path | sha256, bytes, reader, status (=ok=, =error=, =skipped=), message (for =skipped=: the schema found and the one expected) |
 ** 5.2 Records (from =/data=)
 | Table | One row per | Key | Main columns | Joins |
 |-------+-------------+-----+--------------+-------|
-| =splits= | =split.json= | split key | model, net name, source ONNX sha256, tail sha256, end nodes, equivalence, tool versions, schema | - |
-| =split_cuts= | cut tensor of a split | split key + tensor | producer node, shape | =splits= |
-| =optimize= | =optimize.json= | optimize key | model, level, ratio requested / achieved, synthetic, tag, split key, calibration and probe set keys, DFC version, worker sha256, TF version, times, gates passed, schema | =splits= |
+| =splits= | =split.json= | split key | model, net name, source ONNX sha256, tail sha256, end nodes, host ops, max abs diff, tool versions, schema | - |
+| =split_cuts= | cut tensor of a split | split key + tensor | producer, producer op, shape | =splits= |
+| =optimize= | =optimize.json= | optimize key | model, level, ratio requested / achieved, synthetic, tag (=""= when the record predates it), split key (from =inputs=), calibration and probe set keys, calibration set size, DFC version, worker sha256, times, gates passed, precision overrides (the =quantization_param= lines of =script=), =dw16= (16-bit depthwise present), schema | =splits= |
 | =optimize_outputs= | output of an optimize record | optimize key + output index | SNR fp -> quant, native vs FP relative difference, DFC SNR | =optimize= |
-| =compile= | =compile.json= | compile key | model, optimize key, level, ratio, contexts, single-context failed, compiler script, compile seconds, HEF name, HEF sha256, HEF bytes, tag (as stored), DFC version, schema | =optimize= |
+| =compile= | =compile.json= | compile key | model, optimize key, level, ratio, compiler script lines (=inputs.compiler_script=), compiler extra args, =contexts_record= (as stored), =contexts_log= and =contexts_source= (a re-parse of the stored =compile.log= with today's =parse_compile_log=), single-context failed, compile seconds, HEF name, sha256 and bytes (from =files=), tag (as stored), DFC version, schema | =optimize= |
 | =calib_sets= | =calib.json= (calibration, probe; clips when W2 exists) | set key | role, source, shape, preprocessing kind and size, frames sha256; for clips: session, take, camera, first / last frame | =optimize= (by set key) |
 | =clip_items= | frame of a clip (when W2 exists) | clip key + item | frame, =seq=, =ts_dev=, =ts_host=, box, box source | =calib_sets= |
-| =tags= | entry of a tags file | record key + file | tag | =optimize= |
+| =tags= | entry of a tags file | record key + file | tag | =optimize=, =compile= |
+Contexts (C10): the chip's =parse-hef= count (=chip_hefs.contexts=) is the truth where a chip run exists; the
+re-parse of =compile.log= is the truth for a compile never run on a chip; =contexts_record= is kept for the
+cross-check only. The 2026-12-07 sweep shows why: RTMW =91e3ffdf= stores 7, its HEF and its log (re-parsed)
+say 8; the record predates the parser fix.
+Precision: =dw16= and the override lines are read from the optimize record's =script=, the model script DFC
+actually ran; the tag is not used for this (tags are missing or partial on older records).
 =clip_items= is per frame but small (about 1,800 rows per clip, one row per frame, not per joint); it lives in
 the catalog because every plot needs frame times and boxes.
 ** 5.3 Keypoint screens (=kpt_probe= JSONL)
@@ -142,12 +157,13 @@ picks the newest tool version per optimize key.
 ** 5.4 Chip sweeps (=chip_pilot.sh= folders; later =bench= records)
 | Table | One row per | Key | From |
 |-------+-------------+-----+------|
-| =chip_sessions= | sweep folder | session id (folder name) | =env.txt=: UTC start / end, host, kernel, HailoRT version, firmware, module serial and part, PCIe BDF / speed / width, CPU model, cores, AVX flags, settings (T, REPS, COOL, IDLE, WARM, SP, AF, PM) |
-| =chip_hefs= | HEF folder | session + folder | =inputs.sha256= (HEF and input sha256), label, drift flag, contexts (=parse_hef.txt=), idle power (=idle_power.txt=), starting temperature (=warmup.csv=) |
+| =chip_sessions= | sweep folder | session id (folder name) | =env.txt=: UTC start / end, host, kernel, HailoRT version, firmware, module serial and part, PCIe BDF / speed / width, CPU model, cores, AVX flags, settings (T, REPS, COOL, IDLE, WARM, SP, AF, PM); =MANIFEST.sha256= verified (true / false) and its file count |
+| =chip_hefs= | HEF folder | session + folder | =inputs.sha256= (HEF and input sha256), label, drift flag, contexts (=parse_hef.txt=, authoritative), idle power (=idle_power.txt=), starting temperature (=warmup.csv=) |
 | =chip_runs= | tool x repeat | HEF folder + tool + repeat | =benchmark_<r>.csv= (FPS, hw_only FPS, frames, chip latency, power min / average / max), =run_<r>.csv= (frames, chip and overall latency, power, temperature min / average / max) |
 | =chip_steps= | step | HEF folder + step | =steps.tsv=: UTC start / end, exit code (the windows for joining host or PoE logs) |
 | =chip_counters= | counter file | HEF folder + start / end | =counters_*.txt=: =/proc/stat= cpu line, hailo interrupt line as text; =comparable= false for interrupts in chip mode (the line resets with every opening of the device) |
-Join to the records: =chip_hefs.hef_sha256= = =compile.hef_sha256=; =hef_index.jsonl= is not needed for the join.
+Join to the records: =chip_hefs.hef_sha256= = =compile.hef_sha256=; =hef_index.jsonl= is not needed for the
+join (on 2026-12-07 all 56 folders matched both ways).
 ** 5.5 References, evaluations and jitter (when W4 and W8 exist)
 | Table | One row per | Key | Main columns | Joins |
 |-------+-------------+-----+--------------+-------|
@@ -182,20 +198,27 @@ no backend-specific functions. External views over Parquet are the one exception
 Postgres would use a foreign table or keep the per-frame files outside the database, section 9).
 | View | Content | Answers |
 |------+---------+---------|
-| =v_config= | one row per configuration: model, level, ratio (requested, achieved), tag (D12 rule: optimize tag, else tags file), synthetic, contexts, compile time, keys | the grid's identity |
+| =v_config= | one row per configuration: model, split, level, ratio (requested, achieved), =dw16= and precision overrides, compile script, tag, synthetic, contexts (C10 rule), compile time, keys | the grid's identity |
 | =v_chip_summary= | per HEF: mean and median FPS, spread % between repeats, chip and overall latency, power, idle, temperature start / mean / max, FPS x latency, energy per frame total and above idle | the =chip_read= summary, as SQL |
 | =v_drift= | the drift HEF across the sweep: FPS range, power against temperature (slope) | how much heat alone moves power |
 | =v_kpt_latest= | newest keypoint screen per optimize key | fidelity on the probe frames |
 | =v_fidelity_cost= | =v_config= + =v_kpt_latest= + =v_chip_summary=, real records only | the thesis figure: % of box height against FPS and against energy per frame |
-| =v_h1_within_model= | per model: spread of FPS, latency and power across its configurations against the repeat spread | H1 |
+| =v_h1_within_model= | per model and ratio: spread of FPS, latency and power across levels against the repeat spread | H1 |
+| =v_ratio_effect= | per model and level: FPS, energy per frame and HEF bytes at each 4-bit ratio, relative to r0.0 | the 4-bit ratio's chip cost |
+| =v_precision_effect= | pairs of configurations that differ only in precision overrides (same model, split, level, ratio, compile script): contexts, FPS, energy per frame, and fidelity when present | the cost and gain of 16-bit layers (RTMPose-m: +1 context, -19 % FPS) |
 | =v_h2_contexts= | per HEF: contexts, FPS, FPS x latency | H2 |
 | =v_frames= (external) | union of all per-frame files (=read_parquet= over the ref and eval roots), with =source= (=fp32=, =hef=, =emu=) and the record key | per-frame SQL without loading |
 | =v_trace= | =v_frames= + =clip_items= + =segments= + =v_config=: time (from =ts_dev=), segment label, configuration | the input of every time-series plot |
 | =v_jitter_still= | =jitter= rows of the end still: candidate vs FP32 per joint and group | the cleanest jitter numbers (true motion zero) |
 | =v_jitter_vs_error= | per configuration: median per-frame error (=fidelity=) and jitter ratio to FP32 (=jitter=), still and dance segments | does temporal degradation track per-frame degradation (the proposal's question) |
-| =v_problems= | orphans, failed steps, context mismatches, unparsed sources, per-frame files whose hash or schema does not match | what to fix before trusting a figure |
-Check by construction: on the 2026-12-06 sweep, =v_chip_summary= must equal =chip_read='s summary
-row for row (same files, same formulas).
+| =v_problems= | orphans, failed steps, context disagreements (chip, log, record), skipped and unparsed sources, per-frame files whose hash or schema does not match, sweep folders whose manifest failed | what to fix before trusting a figure |
+Tag rule in =v_config=: the compile record's tag, else the optimize record's, else the tags file, else empty.
+The compile tag comes first because it can name compile-only settings (=91e3ffdf=: optimize "E2 dw16",
+compile "E2 dw16 cmax"). Tags are labels only; every setting they name is also a column read from the
+records.
+Check by construction: on the 2026-12-07 sweep (=out_20261207T0013Z=), =v_chip_summary= must equal
+=chip_read='s summary row for row (same files, same formulas), and the tables of
+[[file:claude/chip_sweep_results_2026-12-07.org]] must come out of =v_config= + =v_chip_summary= unchanged.
 
 * 7. Visualizations
 All from the catalog and its views; static plots in matplotlib, saved as PDF (org and LaTeX), PNG for slides.
@@ -207,11 +230,12 @@ All from the catalog and its views; static plots in matplotlib, saved as PDF (or
 | P4 | jitter against per-frame error, one dot per configuration (x: median error vs FP32; y: jitter ratio INT8 / FP32) | =v_jitter_vs_error= | whether temporal degradation tracks per-frame degradation | the thesis figure for the temporal question |
 | P5 | spectrum of a joint's position in the still | =v_trace= | where the jitter's energy sits; a peak at 1 Hz would be the H.265 keyframes, not quantization | the codec control of the proposal |
 | P6 | fidelity against chip cost: % of box height against FPS and against energy per frame | =v_fidelity_cost= | the trade-off per configuration | the main result slide |
+| P7 | precision trade-off: for each pair in =v_precision_effect=, an arrow from the 8-bit to the 16-bit-layer configuration in the P6 plane | =v_precision_effect= | what 16-bit layers buy in accuracy and cost in FPS and energy | results; the mixed-precision slide |
 | V1 | video: the same seconds, FP32 skeleton beside INT8, a short trail behind ankles and wrists, the still slowed down | =v_trace= + the take's video | jitter in motion | the opening clip |
 Where they run:
 | Output | Host | Needs |
 |--------+------+-------|
-| P1-P6 | the Mac Studio (or VM 102) | a catalog directory and the per-frame files of the clips plotted |
+| P1-P7 | the Mac Studio (or VM 102) | a catalog directory and the per-frame files of the clips plotted |
 | V1 | VM 102 | the corpus videos (=decode.iter_frames=), the inverse mapping, OpenCV and ffmpeg (both in =torch-cuda=); overlays pluggable (stick figure now, others later) |
 Later the =report= step (W9) runs the same plotting functions as a command, so every figure in a document
 names the catalog key and the records it came from.
@@ -225,31 +249,45 @@ names the catalog key and the records it came from.
 | =pipekit.core.cli.Command= (registry) | =catalog-build= registers like =status=, =reset= | exists |
 | =pipekit.app.WORKFLOWS= | import =pipekit.catalog.commands= to register the command | one line to add |
 | =pipekit.core.logging_config= | logging | exists |
+| =pipekit.models.optimize.OptimizeRecord.from_dict= | parse =optimize.json= | exists (2026-12-07) |
+| =pipekit.models.compile.CompileRecord.from_dict= | parse =compile.json= | exists (2026-12-07) |
+| =pipekit.models.split_record.SplitRecord.from_dict= | parse =split.json= | exists (2026-12-07) |
 | =pipekit.models.kpt_eval.KptProbeResult.from_dict= | parse =kpt_probe= lines; rejects unknown keys and wrong schema | exists (0.3.1 optional fields included) |
 | =pipekit.models.calib.CalibSet.from_dict= | parse =calib.json= (and clip sets once role =clip= exists) | exists |
+| =pipekit.hailo.dfc_log.parse_compile_log= | re-parse each compile's stored =compile.log= for =contexts_log=, =contexts_source=, partitions, utilization | exists (counts compiled kernels since the RTMW =cmax= fix) |
 | =pipekit.models.inference.LAYOUTS= | group names for =kpt_groups= and =fidelity=; joint names for plots | exists |
 | =pipekit.eval.metrics= | the error and spread functions W8 uses; plots reuse them for labels and checks | exists |
 | =pipekit.workflows.calib.decode.iter_frames=, =prep= | V1: frames of a take, and the forward transforms the inverse mapping undoes | exists |
 | =capstone_tools.sinks= (pattern, not import) | the output abstraction mirrors =make_sink= / =Column= | pattern only: pipekit must not import =capstone_tools= (bundles ship =setup/pipekit= only) |
-** 8.2 Record models to confirm before writing readers (verify)
-| Record | Model | To confirm |
-|--------+-------+------------|
-| =optimize.json= | =pipekit.models.optimize= (=OptimizeRecord=) | a =from_dict= exists for schemas 1-3; field names of outputs, gates, probe set, calibration set, times |
-| =compile.json= | =pipekit.models.compile.CompileRecord= | a =from_dict=; =files= layout (HEF name -> sha256, bytes), =facts= keys (=contexts_source=, =partitions_selected=) |
-| =split.json= | =pipekit.models.split_record= | =from_dict=; =cut_tensors= entries (={tensor, producer_node, producer_op, shape}=); equivalence field |
-| tags file | =pipekit/config/tags_*.yaml= | plain mapping record key -> tag |
-Rule: where a model has =from_dict=, the reader uses it (a record the pipeline itself would reject is reported,
-not half-loaded); where it has none, the reader reads the JSON and checks the =schema= field against a known
-list, recording unknown versions as =skipped=.
+** 8.2 Record models (confirmed 2026-12-07)
+| Record | Model | Schema | Loading |
+|--------+-------+--------+---------|
+| =optimize.json= | =OptimizeRecord= | 3 | =from_dict=: schema must equal 3; unknown keys refused; missing keys refused except =tag= (default =""=). Split key in =inputs.split_key=; precision overrides in =script= |
+| =compile.json= | =CompileRecord= | 1 | =from_dict=, same rules (=tag= optional). HEF in =files= (name -> sha256, bytes); compile script in =inputs.compiler_script= (absent when empty); =facts= from =parse_compile_log= as it was at compile time |
+| =split.json= | =SplitRecord= | 3 | =from_dict=, every key required. =cut_tensors= entries ={tensor, producer, producer_op, shape}= |
+| tags file | =pipekit/config/tags_*.yaml= | - | plain mapping record key -> tag (verify) |
+Rule: every record goes through its class's =from_dict= (C9). A refusal for schema becomes a =skipped= source
+with both versions in the message; any other refusal an =error=. Neither stops the build.
+What the 2026-12-07 check found on VM 102 (=/data=):
+| Record | Loaded | Refused | Note |
+|--------+--------+---------+------|
+| optimize | 60 | 9 (schema 2) | none of the 9 is behind a benchmarked HEF |
+| compile | 57 | 0 | |
+| split | 7 | 5 (schema 2) | every benchmarked compile sits on a schema-3 split |
+The schema-2 records were written under earlier key rules and left in place (the compile stage still accepts
+optimize schemas 1-3 on purpose). The catalog lists them; moving them to =*_superseded/= is optional.
+Tests: =tests/test_record_from_dict.py= (round trip, schema, unknown and missing keys, missing =tag=, input
+not modified), 27 passing on VM 102.
 ** 8.3 Code to move or add first
 | Change | Where | Why |
 |--------+-------+-----|
 | move =read_csv_row=, =parse_contexts=, =parse_idle= (and an =env.txt= parser) out of =capstone_tools/chip_read.py= | =pipekit/hailo/cli_output.py= (new) | one parser for =chip_read=, the catalog and later =bench=; =chip_read= imports them (as =kpt_probe= imports =pipekit.eval=) |
+| precision overrides from a model script: the =quantization_param= lines and the =dw16= flag | =pipekit/hailo/model_script.py= (new, small) | the optimize reader, =v_config= and later reports all ask the same question of =script= |
 | table specs: =ColumnSpec=, =TableSpec= (name, type, nullable, doc, primary key, foreign keys), schema version; the per-frame Parquet spec | =pipekit/models/catalog.py= (new) | schemas in =models/= (code convention); one spec shared by the per-frame writers and the catalog |
 | readers, checks, build, views (SQL files) | =pipekit/catalog/= (new package): =readers.py=, =checks.py=, =build.py=, =views/*.sql=, =commands.py= | logic apart from schemas |
 | outputs | =pipekit/catalog/sinks.py=: =DuckDBSink=, =ParquetSink=; =PostgresSink= later | backend-neutral build |
 | per-frame writer | =pipekit/eval/frames.py= (new): writes =per_frame.parquet= from keypoint arrays and clip items, sorted by joint and item | W4 and W8 write the same layout; =pyarrow= imported lazily |
-| plots | =pipekit/report/plots.py= (new): P1-P6 as functions of a DuckDB connection and parameters | notebooks call them now; =report= calls them later |
+| plots | =pipekit/report/plots.py= (new): P1-P7 as functions of a DuckDB connection and parameters | notebooks call them now; =report= calls them later |
 | renderer | =pipekit/report/render.py= (new, VM 102): V1, overlays as small classes | the pluggable overlay idea (stick figure first) |
 | lazy imports | =duckdb=, =pyarrow=, =matplotlib= imported inside the functions that need them | the edge imports =pipekit= without them (import audit, edge plan 7.4) |
 ** 8.4 Environment
@@ -257,13 +295,13 @@ list, recording unknown versions as =skipped=.
 |-------+----------+------|
 | VM 102, build and per-frame writing | =duckdb=, =pyarrow=, =PyYAML=; pipekit from =setup/= | a separate =analysis= env with uv (egress briefly on), so =torch-cuda= stays as it is (decide: or add to =torch-cuda=); the video renderer runs in =torch-cuda= (OpenCV, ffmpeg) |
 | Mac Studio, analysis and plots | =duckdb=, =pandas=, =pyarrow=, =matplotlib=, =jupyterlab= | reads a copied catalog directory and per-frame files; pipekit's =report= package if the same plotting functions are used (decide: copy =setup/pipekit= read-only, or plot code in the notebooks until =report= exists) |
-| not needed anywhere in the catalog | DFC, HailoRT, torch, ONNX | C6 |
+| not needed anywhere in the catalog | DFC, HailoRT, torch, ONNX | C6 (re-parsing =compile.log= is text only) |
 ** 8.5 Data it depends on
 | Source | Where today | Note |
 |--------+-------------+------|
-| split, optimize, compile, calib / probe records | =/data/{splits,optimized,compiled,calib,probe}/= | marker-last: a directory without its marker is skipped, as every pipekit consumer does |
+| split, optimize, compile, calib / probe records | =/data/{splits,optimized,compiled,calib,probe}/= | marker-last: a directory without its marker is skipped, as every pipekit consumer does; =*_superseded/= not read |
 | keypoint screens | =~/dfc-test/kpt/*_grid.jsonl= on VM 102 | outside =/data= (=kpt_probe= writes nothing under =ARTIFACT_ROOT=); listed in the catalog config |
-| chip sweeps | =VM103:~/bench/sweep/out_<UTC>/= | copied to VM 102 after the sweep (decide: =/data/chip_pilot/out_<UTC>/=), sha256 checked |
+| chip sweeps | =/data/bench/chip_sweeps/out_<UTC>/= on VM 102 (decided 2026-12-07) | copied from VM 103 with =rsync=, checked against =MANIFEST.sha256= (written on VM 103), then made read-only; first: =out_20261207T0013Z= (1,177 files) |
 | tags files | =pipekit/config/tags_*.yaml= | in the repository |
 | =hef_index.jsonl= | =~/dfc-test/hef_index.jsonl= | not needed for joins; read as provenance of the run list if present |
 | clips, segments, references, evaluations, per-frame files | not yet: W2, W3, W4, W8 | the catalog's readers for them are written with those workflows; the tables and per-frame spec are fixed now so the writers follow them |
@@ -276,17 +314,19 @@ list, recording unknown versions as =skipped=.
 | per-frame data | stays in files; Postgres stores path and sha256 (as the 2026-11-10 design planned); a foreign table over Parquet only if it is ever needed |
 | freeze | the insert-only roles and trigger guard of =capstone_db_setup.org= apply unchanged |
 | identity | =chip_sessions= (and later =bench= identity blocks) map to that design's =environment=; =compile= + =optimize= to =model_build=; chip and bench rows to =eval_run=; =kpt=, =fidelity=, =jitter= to =fidelity= |
-| what changes in the 2026-11-10 design | =model_build= splits into =optimize= and =compile=; contexts, module serial, tags, ratio achieved, keypoint % of box height, segment-level jitter become columns |
+| what changes in the 2026-11-10 design | =model_build= splits into =optimize= and =compile=; contexts (with their source), precision overrides, compile script, module serial, tags, ratio achieved, keypoint % of box height, segment-level jitter become columns |
 The catalog is the place where the columns get settled; Postgres then needs a host and a copy, not a schema
 written ahead of the data.
 
 * 10. Tests
 | Test | What |
 |------+------|
-| fixtures | one real record of each type, one =kpt= JSONL line per model family, one short chip folder, a synthetic clip with per-frame files, copied into =tests/fixtures/catalog/= |
-| readers | each fixture -> the expected rows; a damaged file -> =sources.status= =error=, the build continues |
+| record models | =tests/test_record_from_dict.py= (exists, 27 passing) |
+| fixtures | one real record of each type (including a schema-2 optimize record and the =91e3ffdf= compile with its =compile.log=), one =kpt= JSONL line per model family, one short chip folder with its =MANIFEST.sha256=, a synthetic clip with per-frame files, copied into =tests/fixtures/catalog/= |
+| readers | each fixture -> the expected rows; a damaged file -> =sources.status= =error=; the schema-2 record -> =skipped=; the build continues |
+| precision | a script with =quantization_param({dw*}, precision_mode=a16_w16)= gives =dw16= true and the line; a script without it gives false and no lines |
 | key | the same fixtures give the same catalog key; one changed byte gives another |
-| checks | an orphan compile, a duplicate key, a contexts mismatch, a per-frame file with a wrong column are reported |
+| checks | an orphan compile, a duplicate key, a contexts disagreement (=91e3ffdf=: record 7, log 8, chip 8), a per-frame file with a wrong column, a failed manifest are reported |
 | views | =v_chip_summary= on the fixture equals =chip_read='s summary for the same folder |
 | per-frame | the writer's file round-trips through =v_frames=; sorting puts one joint's trace in one block |
 | jitter | synthetic tracks with known noise: the still segment's spread and velocity variance come out as set; a moving track with no noise gives zero jitter ratio |
@@ -294,26 +334,34 @@ written ahead of the data.
 | portability | every non-external view parses in DuckDB (and, later, in Postgres) |
 
 * 11. Order of work
-1. Confirm the record models (8.2).
+1. +Confirm the record models (8.2).+ Done 2026-12-07: =from_dict= on the three records, tests passing.
 2. =pipekit/hailo/cli_output.py=; =chip_read= switched to it, its output unchanged.
-3. =models/catalog.py= (tables and the per-frame spec), readers for records and keypoints, DuckDB and Parquet
+3. =pipekit/hailo/model_script.py= (precision overrides).
+4. =models/catalog.py= (tables and the per-frame spec), readers for records and keypoints, DuckDB and Parquet
    outputs, checks, =catalog-build=.
-4. Chip readers; =v_chip_summary= checked against =chip_read= on the 2026-12-06 sweep.
-5. Views =v_config=, =v_fidelity_cost=, =v_h1_within_model=, =v_h2_contexts=; P6 in a first notebook.
-6. With W2 / W3 / W4 / W8: =pipekit/eval/frames.py= (writer); readers for clips, segments, references,
+5. Chip readers; =v_chip_summary= checked against =chip_read= and against
+   [[file:claude/chip_sweep_results_2026-12-07.org]] on =out_20261207T0013Z=.
+6. Views =v_config=, =v_fidelity_cost=, =v_h1_within_model=, =v_ratio_effect=, =v_precision_effect=,
+   =v_h2_contexts=; P6 and P7 in a first notebook.
+7. With W2 / W3 / W4 / W8: =pipekit/eval/frames.py= (writer); readers for clips, segments, references,
    evaluations, jitter and fidelity; =v_frames=, =v_trace=, =v_jitter_still=, =v_jitter_vs_error=; P1-P5.
-7. V1 renderer on VM 102.
-8. Later: bench records (route A) as a reader into the chip tables plus identity; =PostgresSink=; =report=.
+8. V1 renderer on VM 102.
+9. Later: bench records (route A) as a reader into the chip tables plus identity; =PostgresSink=; =report=.
 
 * 12. Open
 - [ ] (decide) Catalog location (=/data/analysis/catalogs/=).
 - [ ] (decide) Build environment: new =analysis= env or packages added to =torch-cuda=.
-- [ ] (decide) Where the copied chip sweeps live on VM 102.
+- [X] (decide) Where the copied chip sweeps live on VM 102: =/data/bench/chip_sweeps/out_<UTC>/=, read-only,
+      checked against =MANIFEST.sha256= (2026-12-07).
 - [ ] (decide) Plot code on the Mac: a read-only copy of =setup/pipekit= (shared =report= functions) or
       notebook code until =report= exists.
 - [ ] (decide, edge plan 8.6) Jitter definition: velocity variance (proposal) with acceleration recorded;
       agreement threshold; trail length for V1.
-- [ ] (verify) Record models of 8.2.
+- [X] (verify) Record models of 8.2: =from_dict= added to the optimize, compile and split records
+      (2026-12-07).
+- [ ] (verify) Tags file format (=pipekit/config/tags_*.yaml=).
+- [ ] (decide) Move the 9 schema-2 optimize records and 5 schema-2 splits to =*_superseded/=, or leave them
+      listed as skipped.
 - [ ] Review of tables, the per-frame layout, views and plots; then code.
 
 * Change Log
@@ -321,3 +369,9 @@ written ahead of the data.
 - 2026-12-06: per-frame keypoints stay in Parquet owned by reference and evaluation records (C8, 3.2, 5.6);
   tables for clips, segments, references, evaluations, jitter and fidelity (5.2, 5.5); external and jitter
   views (6); visualizations P1-P6 and V1 (7); dependencies for the writer, plots and renderer (8).
+- 2026-12-07: records load through their models' =from_dict= (C9; 8.1, 8.2 confirmed, with the load check on
+  VM 102); contexts from the chip, the compile log re-parsed as cross-check (C10; 5.2); precision overrides,
+  =dw16= and compile script as columns (5.2); the compile tag first in the tag rule (6); views
+  =v_ratio_effect= and =v_precision_effect=, plot P7 (6, 7); chip sweep location decided and manifest checked
+  (4, 5.4, 8.5); =pipekit/hailo/model_script.py= added (8.3); the 2026-12-07 sweep as the reference for the
+  chip views (6, 11); tests for skipped schemas, precision and the contexts disagreement (10).
