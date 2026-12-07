@@ -564,3 +564,83 @@ documentation/runs/
   runrec.py                        command execution and run artifact capture
   ingest.py                        run-record ingestion into PostgreSQL
 #+end_example
+
+* New Additions
+* Current engineering additions: catalog and edge-measurement lifecycle
+
+** Derived analysis catalog
+
+=pipekit.catalog= is a separate analytical read model over existing pipeline outputs. It does not schedule work, claim contracts, or mutate the ledger. Its sources are split/optimize/compile records under =ARTIFACT_ROOT= and optional tags YAML, keypoint-probe JSONL, and chip-pilot sweep directories.
+
+The build has explicit phases:
+
+1. Resolve YAML config and host-specific artifact root.
+2. Collect source files and SHA-256 digests; parse records through their typed model loaders.
+3. Derive relational rows and run deterministic integrity/provenance checks.
+4. Calculate a content key from the catalog schema version, catalog/parser code digest, and sorted source path/digest pairs.
+5. Write DuckDB tables and SQL views, export one Parquet file per table, write =checks.json=, then write =catalog.json= last.
+6. Rename the staging directory to its content-keyed destination.
+
+This is an ETL/read-model pattern: upstream records remain the source of truth, and the catalog projects useful fields into queryable tables while retaining raw record JSON and source provenance. The source and code hashes make changes discoverable and allow an identical catalog to be reused. Build time and Git commit are informational metadata, not content-key inputs.
+
+Catalog schema is centralized in =pipekit.models.catalog=. Table and column specifications define types, keys, provenance columns, and expected relationships. Application-level checks—not database constraints—report duplicate keys and orphan references as catalog data. This supports partial datasets and diagnostics without silently dropping rows. Strict mode is an opt-in quality gate: any error-severity check prevents writing; normal mode writes the catalog with its checks attached.
+
+Checks include source parse status, duplicate primary keys, foreign-key orphans, disagreement between compile record/log/chip HEF context counts, model-script drift from optimization-record settings, chip sweep manifest mismatches, and non-zero chip-pilot step codes. Severity distinguishes broken lineage/configuration from expected missing links or informational legacy inputs.
+
+The DuckDB database is the interactive query surface; Parquet tables are portable columnar exports. DuckDB performs the Parquet writes directly, so PyArrow is not required for this export path. DuckDB and PyYAML are loaded lazily, allowing unrelated Pipekit commands to start without catalog-only dependencies.
+
+** Hailo parser sharing and provenance
+
+=pipekit.hailo.cli_output= is the common parsing boundary for HailoRT CLI and chip-pilot text/CSV output. It is implemented with the Python standard library and returns plain Python values. =capstone_tools.chip_read= and the catalog use the same parsers, reducing duplicated format assumptions and keeping interpretations of contexts, power, environment identity, counters, and run CSVs consistent.
+
+=pipekit.hailo.model_script= similarly centralizes parsing and interpretation of DFC model scripts. It extracts base settings, normalization, precision overrides, and extra lines, and compares script-derived settings with persisted optimization records. The script is treated as provenance for what DFC ran; tag fields are descriptive metadata, not a substitute for the script.
+
+These shared parsers are version-sensitive boundaries: upstream CLI output formats can change. Unrecognized text is retained where possible, and parsers expose missing values rather than inventing measurements. Parser changes that affect catalog rows participate in the catalog code hash.
+
+** Hardware measurement lifecycle
+
+The edge-measurement workflow separates artifact preparation, execution, and analysis:
+
+#+begin_example
+compiled records + optimize records
+    -> hef_index: verified HEF inventory and metadata
+    -> exported probe frames + seeded, shuffled chip-pilot run list
+    -> chip_pilot.sh measurements on target hardware
+    -> copied sweep directory with per-file hashes and step log
+    -> chip_read per-HEF summary and drift analysis
+    -> optional catalog ingestion for cross-run queries
+#+end_example
+
+=hef_index= joins compiled and optimized records, verifies the HEF digest by default, exports validated probe frames as raw uint8 NHWC data, and can create a seeded randomized order. Optional repeated drift-HEF measurements provide a reference throughout the run, reducing the chance that model ordering is confounded with temperature or other time-dependent effects.
+
+=chip_read= joins measurements back to indexed artifacts by HEF SHA-256. It reports benchmark/run repeats, spread, latency, power, idle power, temperature, energy per frame, failed steps, and context mismatches. Drift analysis summarizes drift-HEF throughput and estimates the power-versus-temperature slope when enough distinct observations exist. These calculations are descriptive measurements; they do not establish causal attribution on their own.
+
+Chip-pilot output directories are treated as immutable measurement bundles. The manifest checks file digests; =steps.tsv= preserves command-level return codes; and environment/counter files preserve host and device context. Catalog ingestion carries these sources into separate session, HEF, run, step, and counter tables.
+
+** Updated model-probe design
+
+=kpt_probe= now supports SimCC and YOLOv8-pose. Its core comparison keeps three paths distinct: FP32 ONNX output, DFC native output, and DFC quantized output. A native-versus-FP32 cut-level gate verifies that frames, normalization, and tensor-layout conversion are aligned before interpreting quantization metrics.
+
+SimCC metrics include keypoint error, grouped error statistics, confidence summaries, and row cosine. YOLO metrics additionally account for detections: box IoU, person scores, percentage-of-reference-box-height keypoint error, and missed detections. Keypoint error is calculated only on frames where the FP32 and quantized outputs both yield a person; the miss count records the remaining reference detections. Synthetic random-frame records are skipped because they have no meaningful person target.
+
+Cut tensor names and shapes come from the split record. Rank-3 SimCC and rank-4 YOLO tensors have separate DFC layout conversions. Ambiguous output-to-cut matches and ambiguous layouts fail explicitly rather than selecting a plausible tensor silently. =run_tail= returns a dictionary keyed by ONNX output name, allowing model-specific output selection downstream.
+
+** Metadata compatibility and contract identity
+
+Experiment tags are descriptive metadata. =Contract.tag= is serialized and defaults to empty for old ledger data, but does not participate in the contract key. This permits labeling experiments without invalidating otherwise identical work.
+
+Compile-only DFC script lines are different: non-empty =CompileParams.compiler_script= values affect compile parameters and therefore the compile contract identity. Empty scripts are omitted from canonical parameters to preserve existing contract keys for default compiles. The API rejects specifying the same model-script input both through this field and =compiler_extra=.
+
+Typed =OptimizeRecord.from_dict= and =CompileRecord.from_dict= loaders now validate object shape, schema version, required fields, and unknown keys. This makes record ingestion fail clearly when an incompatible record is encountered; catalog readers classify known old-schema records as skipped and preserve other failures as source errors.
+
+* Dependency and testing updates
+
+The broad environment manifests include dependencies for multiple workflows, so they should not be read as a minimal install list for every command. Relevant additions and boundaries include:
+
+- =duckdb=: catalog database and direct Parquet export; imported lazily.
+- =PyYAML=: catalog configuration and tag-file parsing; imported only on those paths.
+- =numpy= and =onnxruntime=: keypoint probing, probe-frame export, and ONNX inference paths.
+- Hailo DFC/HailoRT tooling: host- and target-specific workflow requirements; not needed by the pure Hailo text parsers.
+- Some DFC wheel references in environment manifests are local, host-specific paths and are not portable dependency declarations.
+
+Focused tests now cover catalog schemas/build/checks and sinks, chip-reader summaries, HEF indexing and run-list behavior, compile parameter compatibility, and contract tags. Existing tests also exercise model-script parsing and keypoint metrics/layout conversions. When changing source formats or promoted catalog columns, update the corresponding parser/reader tests and consider whether the catalog schema version should change.

@@ -618,3 +618,208 @@ Loads completed run directories into PostgreSQL. Requires =PG_DSN=; =RUNS_ROOT= 
 - Hailo workflows require a working DFC installation and configured =DFC_BIN=. Calibration selection/build/check also require the relevant ffmpeg, OpenCV, ONNX Runtime, and model artifacts.
 - Camera and DHCP utilities have real network/device effects. Confirm interface, host IP, camera selection, and required privileges before invoking them.
 - NumPy arrays passed to pose and calibration APIs are expected to follow the documented dtype, layout, channel order, and dimensions. In particular, calibration images are uint8 NHWC RGB; pose-model tensors are normalized NCHW float32 internally.
+
+
+* NEW ADDITIONS - NEED TO MERGED WITH ABOVE
+* Current additions: analysis catalog and edge-measurement tools
+
+This section documents APIs and behavior added since the earlier reference. In particular, =kpt_probe.run_tail= returns a mapping of output names to arrays; it does not return a pair of arrays.
+
+** Analysis catalog
+
+The catalog is a derived, read-only analysis product built from pipeline artifact records, optional tag and keypoint-result files, and optional chip-sweep directories. It does not use or mutate the Pipekit work ledger.
+
+Build it from =setup/=:
+
+#+begin_src sh
+python -m pipekit catalog-build \
+  --env pipekit/envs/ws.env \
+  --config pipekit/config/catalog.yaml \
+  --show warning
+#+end_src
+
+The YAML config accepts these keys:
+
+- =out_root=: destination directory. Defaults to =$ARTIFACT_ROOT/analysis/catalogs=.
+- =kpt_jsonl=: optional list of globs for keypoint-probe JSONL files.
+- =chip_sweeps=: optional list of globs for chip-sweep directories.
+- =tags=: optional list of globs for tag YAML files.
+
+Relative globs are resolved from the current working directory. Unknown config keys are rejected.
+
+Command options:
+
+- =--env PATH=: required host settings file; supplies =ARTIFACT_ROOT=.
+- =--config PATH=: config file; defaults to =pipekit/config/catalog.yaml=.
+- =--out-root PATH=: overrides the config's output root.
+- =--strict=: refuse to write when any error-severity check exists.
+- =--force=: rebuild an existing catalog with the same content key.
+- =--show error|warning|info=: print checks at this severity and higher; default is =warning=.
+
+The command reports the catalog key and path, source count, row counts, and check summary. It returns non-zero for a failed strict build or when the completed catalog contains error checks. DuckDB and PyYAML are loaded only when needed by the command.
+
+Example config:
+
+#+begin_src yaml
+out_root: /data/artifacts/analysis/catalogs
+kpt_jsonl:
+  - /data/results/kpt/*.jsonl
+chip_sweeps:
+  - /data/bench/out_*
+tags:
+  - pipekit/config/tags_*.yaml
+#+end_src
+
+*** Python API: =pipekit.catalog.build=
+
+- =CatalogConfig.from_dict(raw: dict, artifact_root: Path, base: Path) -> CatalogConfig=
+  Validates and converts the supported YAML fields. Relative =out_root= is resolved from =base=; an absent output root defaults under =artifact_root=.
+- =CatalogConfig.expand(patterns: list[str], base: Path, dirs: bool = False) -> list[Path]=
+  Expands configured globs, filters results to files (or directories when =dirs=True=), resolves paths, deduplicates, and returns a sorted list.
+- =CatalogConfig.to_dict() -> dict=
+  Returns the effective paths and configured source patterns for provenance.
+- =collect(cfg: CatalogConfig, base: Path) -> Collector=
+  Reads pipeline records under the configured artifact root and all configured tag files, keypoint JSONL files, and chip-sweep directories. Each encountered file is hashed and registered as a source.
+- =code_sha256(files=CODE_FILES) -> str=
+  Hashes the catalog schema/build/read/check/sink/view and shared Hailo parsing code that determines catalog content.
+- =catalog_key(col: Collector, code_sha: str) -> str=
+  Returns the first 16 hexadecimal characters of the hash over the catalog schema version, code hash, and sorted source paths and hashes.
+- =assemble(col: Collector, cfg: CatalogConfig, key: str, code_sha: str, built_at: str) -> tuple[dict, list[dict]]=
+  Runs checks, adds catalog metadata, and returns rows by table plus check rows.
+- =build(cfg: CatalogConfig, base: Path, strict: bool = False, force: bool = False, now: Optional[datetime] = None) -> BuildResult=
+  Collects, keys, validates, and materializes a catalog. With =strict=True=, error checks raise =RuntimeError= before writing. Otherwise, checks are included in the output and the catalog is built. A completed catalog with the same key is reused unless =force=True=.
+
+=BuildResult= has =key=, =path=, =reused=, =counts=, =checks=, and =sources= fields.
+
+*** Reader API: =pipekit.catalog.readers=
+
+=Collector= stores row lists per catalog table and tracks unique source files and their SHA-256 values.
+
+- =Collector.file(path: Path, reader: str) -> tuple[str, str]= hashes and registers a source once; returns its resolved path and digest.
+- =Collector.mark(path: str, status: str, message: str) -> None= records a source as =skipped= or =error= with a diagnostic.
+- =Collector.add(table: str, values: dict, source: tuple[str, str]) -> None= adds a schema-shaped row with source provenance.
+- =Collector.sources() -> list[tuple[str, str]]= returns sorted =[(path, sha256), ...]= pairs.
+- =read_records(root: Path, col: Collector) -> None= reads split, optimize, and compile records. Records are parsed through their typed =from_dict= methods; compile logs are parsed for additional facts. Invalid older-schema records are marked skipped; other read/parse failures are marked as errors rather than aborting the whole collection.
+- =read_tags(paths: Iterable[Path], col: Collector) -> None= reads YAML mappings of record key to tag.
+- =read_kpt(paths: Iterable[Path], col: Collector) -> None= reads result lines from keypoint-probe JSONL, validates them through =KptProbeResult.from_dict=, and records parse problems on the source.
+- =read_chip_session(folder: Path, col: Collector) -> None= reads a chip-pilot output directory, including environment details, HEF metadata, run CSVs, steps, counters, and manifest hashes.
+
+*** Checks, schema, and sinks
+
+=pipekit.catalog.checks.run_checks(rows: dict) -> list[dict]= returns deterministic check rows sorted by severity, kind, and subject. Checks cover unreadable/skipped sources, duplicate primary keys, missing foreign-key references, context-count disagreements, model-script drift, chip-sweep manifest mismatches, and failed chip-pilot steps. =summary(checks)= returns counts for =error=, =warning=, and =info=.
+
+=pipekit.models.catalog= declares =CATALOG_SCHEMA=, =TABLES=, column types, primary keys, foreign keys, and table provenance rules. Important tables include:
+
+- Pipeline artifacts: =splits=, =split_cuts=, =optimize=, =optimize_outputs=, and =compile=.
+- Experiment metadata and probes: =tags=, =kpt=, and =kpt_groups=.
+- Hardware measurements: =chip_sessions=, =chip_hefs=, =chip_runs=, =chip_steps=, and =chip_counters=.
+- Provenance and diagnostics: =catalog_meta=, =sources=, and =checks=.
+
+Rows retain source path and source digest where applicable; record tables also retain the original record as JSON in =raw=. Database constraints are described in the schema and checked by application code so that problems can be reported rather than silently discarded.
+
+- =table(name: str) -> TableSpec= returns a table specification or raises =KeyError= listing valid names.
+- =row_for(spec: TableSpec, values: dict, source_path=None, source_sha256=None) -> dict= fills absent columns with =None= and rejects unknown column names.
+- =ddl(spec: TableSpec, type_map: dict, not_null: bool = True) -> str= generates a backend-specific =CREATE TABLE= statement.
+- =empty_rows() -> dict[str, list[dict]]= creates empty row lists for every table.
+
+=pipekit.catalog.sinks.load(conn, rows, backend, tables=None, views=True) -> dict[str, int]= creates tables, inserts rows, creates SQL views when requested, and returns row counts. =write_duckdb(path, rows)= writes the production DuckDB file; =export_parquet(db_path, out_dir)= writes one Parquet file per table and returns a table-to-filename mapping. Parquet export uses DuckDB directly and does not require PyArrow.
+
+Each successful build is written to a staging directory and moved into its content-keyed destination only after files and the final =catalog.json= marker are written. The marker contains build metadata, row counts, checks, and output-file hashes. =built_at= and the available Git commit are provenance fields, not part of the content key.
+
+** Shared Hailo output parsers: =pipekit.hailo.cli_output=
+
+These standard-library parsers convert HailoRT CLI and chip-pilot text/CSV output into dictionaries. Missing values are generally =None=; malformed data that cannot satisfy the expected format may raise =ValueError=.
+
+- =read_csv_rows(path: Path) -> list[dict]= reads all HailoRT CSV rows, converting numeric fields to numbers and empty/unparseable numeric values to =None=.
+- =read_csv_row(path: Path) -> dict= returns the first data row; raises =ValueError= if none exists.
+- =parse_contexts(text: str) -> Optional[int]= returns the context count, including =1= for a single-context HEF.
+- =parse_hef(text: str) -> dict= extracts architecture, network groups, networks, input/output streams, context count, and unparsed lines.
+- =parse_measure_power(text: str) -> dict= extracts duration, sample count, minimum/maximum/average watts, sample interval, and overcurrent warning.
+- =parse_idle(text: str) -> Optional[float]= returns average watts from measure-power output.
+- =parse_identify(text: str) -> dict= extracts device, firmware, architecture, serial, part, and product identifiers.
+- =parse_env(text: str) -> dict= parses a chip-pilot environment/identity block, including settings, PCIe, CPU, CLI version, and unparsed lines.
+- =parse_counters(text: str) -> dict= parses timestamp, CPU counters, and the Hailo interrupt line if present.
+- =parse_steps(text: str) -> list[dict]= parses tab-separated step records and converts return codes to integers where possible.
+- =parse_sha256_lines(text: str) -> list[dict]= parses sha256sum-style lines into digest/path entries.
+
+** Edge measurement summarizer: =capstone_tools.chip_read=
+
+Run with =python -m capstone_tools.chip_read RUN_DIR --index HEF_INDEX.jsonl=. The command is read-only with respect to the artifact root.
+
+- =load_index(path: Path) -> dict[str, dict]= loads JSONL index entries keyed by =hef_sha256=.
+- =read_hef_dir(d: Path, index: Mapping[str, Mapping[str, Any]]) -> dict= summarizes one HEF measurement folder and joins it to the index by HEF digest.
+- =read_run(run_dir: Path, index: Mapping[str, Mapping[str, Any]]) -> list[dict]= summarizes all child directories containing =inputs.sha256=.
+- =drift_summary(rows: Sequence[Mapping[str, Any]]) -> dict= summarizes repeated drift-HEF FPS and, when there are at least two distinct temperatures, fits power against temperature with a least-squares slope.
+- =build_parser() -> ArgumentParser= defines the CLI; =main(argv=None) -> int= writes selected output and returns non-zero when rows have failed steps, context disagreements, or missing index entries.
+
+The per-HEF summary includes identity, contexts, repeat count, average FPS and spread, hardware/overall latency, power, idle power, temperatures, energy per frame, above-idle energy per frame, failed steps, and notes. Repeat spread is =(max - min) / mean * 100=. The CLI supports =--out table|jsonl|json=, =--out-path PATH=, and =--also table=.
+
+** HEF inventory and edge inputs: =capstone_tools.hef_index=
+
+Run with =python -m capstone_tools.hef_index --env ENV_FILE=. The utility indexes compiled HEFs and can prepare their probe inputs and a randomized edge run list.
+
+- =sha256_file(path: Path, chunk: int = 1 << 20) -> str= computes a streaming SHA-256 digest.
+- =hef_entry(files: dict) -> tuple= requires exactly one =.hef= entry in a compile record's files; raises =ValueError= otherwise.
+- =index_record(compile_json: Path, root: Path, verify: bool = True) -> dict= reads one compile record, checks the HEF exists, optionally verifies its digest against the record, joins its optimization record, and returns an index row. Missing or changed artifacts raise an error.
+- =build_index(root: Path, models=(), include_synthetic=False, verify=True) -> list[dict]= finds compile records, applies the model filter, captures per-record errors as row data, optionally excludes synthetic records, and returns a stable sorted list.
+- =export_probe(root: Path, probe_sets: Iterable[str], out: Path) -> list[str]= verifies each probe set and writes its frames as raw =uint8 (N,H,W,3)= binary files plus a =SHA256SUMS= file.
+- =label(row: dict) -> str= creates a readable edge-run label.
+- =run_list(rows, seed: int, drift: Optional[str], drift_every: int, remote_data: str, remote_probe: str) -> list[str]= shuffles valid rows with a seeded RNG and formats chip-pilot entries. If a drift compile-key prefix is supplied, it must uniquely match one row; drift entries are inserted at the beginning, periodically, and at the end.
+
+CLI options include repeatable =--model=, =--include-synthetic=, =--no-verify=, output selection (=--out=, =--out-path=, =--also=), =--export-probe DIR=, and =--run-list FILE=. Run-list controls include =--seed=, =--drift=, =--drift-every=, =--remote-data=, and =--remote-probe=.
+
+** Hailo model scripts: =pipekit.hailo.model_script=
+
+The parser treats a DFC model script as one command per line, optionally assigned to a variable, with comments and blank lines ignored. Argument text is retained rather than evaluated as Python.
+
+- =parse_script(text: Optional[str]) -> tuple[list[ScriptCommand], list[str]]= returns commands in order and non-command lines.
+- =script_extra(text: Optional[str]) -> tuple[str, ...]= returns non-base script lines, excluding blank/comment lines and Pipekit's base commands.
+- =split_top_level(args: str) -> list[str]= splits comma-separated arguments while respecting nested parentheses, brackets, and braces.
+- =base_settings(text: Optional[str]) -> dict= extracts optimization/compression settings, 4-bit ratio, calibration-set size, and normalization where parseable.
+- =precision_overrides(text: Optional[str]) -> list[dict]= extracts =quantization_param= precision modes, selectors, activation/weight bit widths when encoded as =aN_wM=, and source line information.
+- =summarize(text: Optional[str]) -> dict= combines command names, base settings, extras, precision overrides, derived 16-bit flags, normalization presence, and unparsed lines.
+- =check_against_record(text: Optional[str], record: dict) -> list[str]= compares script settings with optimization-record fields and reports differences.
+
+** Keypoint probe updates: =capstone_tools.kpt_probe=
+
+The tool supports SimCC and YOLOv8-pose models. It compares FP32 ONNX execution, DFC native outputs, and quantized outputs using the same probe frames and normalization as the optimization record. YOLO detection uses the configured person-confidence threshold (default =0.5=) and NMS IoU (default =0.45=).
+
+Layout and output helpers:
+
+- =dfc_to_cut(arr, cut_shape) -> ndarray= converts DFC rank-3 cut output =(N,1,C,R)= to the split cut layout =(N,R,C)=; accepts already-converted rank-3 arrays.
+- =dfc_to_nchw(arr, cut_shape) -> ndarray= converts DFC rank-4 =(N,H,W,C)= to =(N,C,H,W)=; accepts already-NCHW arrays and rejects ambiguous shapes rather than guessing.
+- =to_cut_layout(arr, cut_shape) -> ndarray= dispatches by cut tensor rank.
+- =match_outputs(dfc, cuts) -> dict= associates every DFC output with exactly one cut tensor by shape; refuses missing or ambiguous matches.
+- =run_backbone(sess, frames, mean, std) -> dict[str, ndarray]= runs batch-1 FP32 backbone inference over uint8 NHWC frames and returns arrays keyed by cut output name.
+- =run_tail(sess, cuts) -> dict[str, ndarray]= runs batch-1 FP32 tail inference and returns arrays keyed by tail output name.
+- =simcc_outputs(outs) -> tuple[ndarray, ndarray]= selects SimCC X/Y outputs by name when available, otherwise uses the first two outputs.
+- =yolo_output(outs) -> ndarray= selects =output0= or the only output; raises if multiple unnamed alternatives exist.
+- =split_cuts(split_rec) -> dict[str, tuple[int, ...]]= reads named cut tensors and integer shapes from a split record.
+- =check_cuts(cuts, backbone, tail) -> None= verifies graph output/input names and declared tail shapes against the split record.
+
+Evaluation functions:
+
+- =gate_and_cosine(fp_cut, native_cut, quant_cut, native_px, gate_rel=GATE_REL)= returns a gate result and per-cut median row cosine values. The gate checks native-versus-FP32 cut agreement; it is a validity check for the comparison, not a quantization-quality score.
+- =evaluate(...)= SimCC evaluation returning gate, cosine values, keypoint error statistics, and score statistics.
+- =evaluate_yolo(...)= YOLO evaluation returning gate, cosine values, pixel error statistics, percentage-of-box-height error statistics, score statistics, and detection/miss statistics. Keypoint errors use frames where FP32 and quantized results both contain a person; missed detections are counted separately.
+
+Record-level functions:
+
+- =load_tags(path: Optional[Path]) -> dict[str, str]= loads a YAML mapping of optimization record keys to tags.
+- =resolve_tag(opt, tags) -> tuple[str, str]= prefers the tag in =optimize.json= and returns a note if a supplied tag file disagrees.
+- =identity(record_dir, opt=None, tags=None) -> dict= extracts record, model, split, probe-set, optimization, synthetic, tag, and script-extra identity fields.
+- =probe_record(record_dir, root, models, model_cache, gate_rel=..., session=..., tags=None, person_conf=..., nms_iou=...) -> KptProbeResult= runs the probe, validates required artifacts and probe-set hashes, skips synthetic records, and returns a typed result for supported adapters.
+- =probe_or_error(record_dir, *args, **kwargs) -> KptProbeResult= converts a record-level failure to a result entry for batch reporting.
+- =main(argv=None) -> int= runs the CLI over supplied record directories and writes table, JSONL, or JSON output. A failed gate or uncheckable record causes non-zero status; synthetic records are reported as skipped.
+
+** Contract tags and compile-only model scripts
+
+=Contract.tag= is informational metadata (default empty) and is serialized with the contract, but is deliberately excluded from =Contract.key=. Older ledger entries without a tag load with an empty tag. Tags label experiments without changing work identity.
+
+=CompileParams= now includes =compiler_script: tuple[str, ...]=, representing DFC model-script lines used only during compilation. Non-empty lines are written to =compile_script.alls= and passed to the compiler as =--model-script=. They are included in canonical parameters when present; an empty script is omitted to preserve existing default compile contract keys. Supplying both =compiler_script= and a =--model-script= option in =compiler_extra= is rejected.
+
+=CompileParams.from_params(raw)= rejects unknown fields and unsupported hardware architectures. =to_params()= converts tuples to lists and omits the empty compile script.
+
+=compile-plan= now supports repeatable =--record= filters, repeatable =--compiler-script LINE= options, and =--tag=. The tag defaults to the optimization record's tag. Existing model and synthetic-record filters remain available.
+
+=OptimizeRecord.from_dict= and =CompileRecord.from_dict= validate that input is an object with the expected schema, all required fields, and no unknown fields. Defaulted tag fields may be absent, preserving compatibility with older records.

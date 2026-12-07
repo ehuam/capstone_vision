@@ -225,11 +225,14 @@ python -m pytest tests/test_catalog.py -q
 * 8. Catalog build (replaces 1.5, 2.3's verify, 4.1, 5 on every build)
 #+begin_src sh
 python -m pipekit catalog-build --env pipekit/envs/ws.env
-python -m pipekit catalog-build --env pipekit/envs/ws.env --show info      # also the info checks
+python -m pipekit catalog-build --env pipekit/envs/ws.env --verbose        # also the info checks (DEBUG)
 python -m pipekit catalog-build --env pipekit/envs/ws.env --strict         # write nothing on an error check
 #+end_src
-Output: the key, the path (=/data/analysis/catalogs/<key>/=), rows per table and the checks. The same sources
-and code give the same key; a second run says =(reused)=.
+Output: the key, the path (=/data/analysis/catalogs/<key>/=), rows per table, then the checks through logging
+(errors, warnings; info only with =--verbose=). Every check is also in the catalog's =checks.json= and
+=v_problems=. The same sources and code give the same key; a second run says =(reused)=; a code change gives a
+new key. 2026-12-07 first build: key =5f8994353bfd7086=, 0 errors, 8 warnings (the =91e3ffdf= contexts warning,
+and 7 screens of superseded records, which are info from the next build on).
 Copy to the Mac:
 #+begin_src sh
 rsync -a vm102:/data/analysis/catalogs/<key>/ ~/capstone/catalogs/<key>/
@@ -245,3 +248,4 @@ con.sql("SELECT * FROM v_precision_effect").show()
 
 * Change Log
 - 2026-12-07: first version (sweep =out_20261207T0013Z=, record checks, model-script scan, catalog-build).
+- 2026-12-07: catalog-build =--show= replaced by =--verbose=; first build's result (8).
