@@ -114,10 +114,14 @@ output, staging and marker-last writing, a manifest of its inputs.
 | 5. key | catalog key = sha256 of {schema version, sorted (path, sha256)}, first 16 hex | an existing catalog with this key is reused |
 | 6. write | to =catalogs/.staging-<key>/=: =catalog.duckdb=, =parquet/<table>.parquet=, =checks.json=; =catalog.json= (manifest) last; rename to =catalogs/<key>/= | one directory per catalog |
 | 7. report | counts per table, errors, skipped records, orphans, the key and path | console |
-Location (decide): =/data/analysis/catalogs/<key>/= on VM 102. Analysis on the Mac: =rsync= one catalog
-directory (a few MB) plus the per-frame files of the clips being plotted (a few MB per candidate and clip,
-estimate). The external views take the per-frame root as a setting, so the same catalog works on VM 102
-(=/data/...=) and on the Mac (a local copy).
+Location (decided 2026-12-07): =/data/analysis/catalogs/<key>/= on VM 102, where every source already lives
+(records under =/data=, chip sweeps copied back to =/data/bench/chip_sweeps/=). Analysis on the Mac: copy one
+catalog directory by hand (a few MB) plus the per-frame files of the clips being plotted (a few MB per
+candidate and clip, estimate), e.g. =rsync -a vm102:/data/analysis/catalogs/<key>/ ~/capstone/catalogs/<key>/=.
+Because the key is derived from the inputs (step 5), a rebuild from the same sources gives the same key and
+the same content: a copy on the Mac never goes stale silently, and a new key means the sources changed. The
+external views take the per-frame root as a setting, so the same catalog works on VM 102 (=/data/...=) and on
+the Mac (a local copy).
 
 * 5. Tables
 Column names in =snake_case=; types limited to text, double, bigint, boolean, timestamp and json (text in
@@ -293,7 +297,7 @@ not modified), 27 passing on VM 102.
 ** 8.4 Environment
 | Where | Packages | Note |
 |-------+----------+------|
-| VM 102, build and per-frame writing | =duckdb=, =pyarrow=, =PyYAML=; pipekit from =setup/= | a separate =analysis= env with uv (egress briefly on), so =torch-cuda= stays as it is (decide: or add to =torch-cuda=); the video renderer runs in =torch-cuda= (OpenCV, ffmpeg) |
+| VM 102, build, per-frame writing, video | =duckdb=, =pyarrow=, =PyYAML= added to =torch-cuda=; pipekit from =setup/= | decided 2026-12-07: =torch-cuda= is the general-purpose env; strict, locked envs are kept for what can influence measurements (the edge benchmark env, =edge.lock=), not for collating data. The video renderer runs there too (OpenCV, ffmpeg) |
 | Mac Studio, analysis and plots | =duckdb=, =pandas=, =pyarrow=, =matplotlib=, =jupyterlab= | reads a copied catalog directory and per-frame files; pipekit's =report= package if the same plotting functions are used (decide: copy =setup/pipekit= read-only, or plot code in the notebooks until =report= exists) |
 | not needed anywhere in the catalog | DFC, HailoRT, torch, ONNX | C6 (re-parsing =compile.log= is text only) |
 ** 8.5 Data it depends on
@@ -349,8 +353,9 @@ written ahead of the data.
 9. Later: bench records (route A) as a reader into the chip tables plus identity; =PostgresSink=; =report=.
 
 * 12. Open
-- [ ] (decide) Catalog location (=/data/analysis/catalogs/=).
-- [ ] (decide) Build environment: new =analysis= env or packages added to =torch-cuda=.
+- [X] (decide) Catalog location: =/data/analysis/catalogs/<key>/= on VM 102; copied by hand to the Mac
+      (2026-12-07).
+- [X] (decide) Build environment: =torch-cuda=, with =duckdb= and =pyarrow= added (2026-12-07).
 - [X] (decide) Where the copied chip sweeps live on VM 102: =/data/bench/chip_sweeps/out_<UTC>/=, read-only,
       checked against =MANIFEST.sha256= (2026-12-07).
 - [ ] (decide) Plot code on the Mac: a read-only copy of =setup/pipekit= (shared =report= functions) or
@@ -375,3 +380,5 @@ written ahead of the data.
   =v_ratio_effect= and =v_precision_effect=, plot P7 (6, 7); chip sweep location decided and manifest checked
   (4, 5.4, 8.5); =pipekit/hailo/model_script.py= added (8.3); the 2026-12-07 sweep as the reference for the
   chip views (6, 11); tests for skipped schemas, precision and the contexts disagreement (10).
+- 2026-12-07: decided: catalogs on VM 102 under =/data/analysis/catalogs/<key>/=, copied by hand to the Mac
+  (4); build in =torch-cuda= (8.4).
