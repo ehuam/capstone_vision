@@ -12,7 +12,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from capstone_tools.hef_index import build_index, export_probe   # noqa: E402
+from capstone_tools.hef_index import build_index, export_probe, run_list   # noqa: E402
 from pipekit.workflows.calib.store import write_set               # noqa: E402
 
 
@@ -65,6 +65,23 @@ def main():
         assert np.array_equal(raw, frames) and len(lines) == 1
         assert (root / "bin" / "SHA256SUMS").read_text().split()[1] == f"{cs.set_key}.bin"
         print("probe export ok: raw uint8 (N, H, W, 3), one file per set, SHA256SUMS")
+
+        ok = [r for r in rows if not r.get("error")]                   # c1, c2
+        lines = run_list(rows, seed=3, drift="c1", drift_every=1, remote_data="bench/data", remote_probe="bench/probe_bin")
+        assert lines[0].startswith("#") and "seed 3" in lines[0]
+        body = [l.split() for l in lines[1:]]
+        assert [b[0].rsplit("_", 1)[-1] for b in body if "_drift" in b[0]] == ["drift0", "drift1", "drift2"]
+        assert body[0][0] == "m_L4_r0.6_c1_drift0" and body[-1][0] == "m_L4_r0.6_c1_drift2"
+        assert sorted(b[0] for b in body if "_drift" not in b[0]) == ["m_L1_r0.0_c2", "m_L4_r0.6_c1"]
+        assert body[1][1] in ("bench/data/compiled/m/c1/m.hef", "bench/data/compiled/m/c2/m.hef")
+        assert body[1][2] == f"bench/probe_bin/{cs.set_key}.bin"
+        assert run_list(rows, 3, "c1", 1, "a", "b") == run_list(rows, 3, "c1", 1, "a", "b")      # seed: same order
+        try:
+            run_list(rows, 3, "c", 1, "a", "b")
+            raise AssertionError("ambiguous drift prefix accepted")
+        except ValueError:
+            pass
+        print("run list ok: shuffled by seed, drift HEF at start / between / end, edge paths")
     print("all passed")
 
 
