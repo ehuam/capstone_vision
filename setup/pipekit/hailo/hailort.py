@@ -136,7 +136,7 @@ class HailoChip:
             self._slots = [self._bindings() for _ in range(self.depth)]
             self._free = deque(range(self.depth))
             self.device = self.vdevice.get_physical_devices()[0]    # keep it: a dropped Device is released,
-            self.control = self.device.control                      # and its control with it            
+            self.control = self.device.control                      # and its control with it
             self.meter = PowerMeter(self.control, self.sp, self.av)
         except BaseException:
             self.close()
@@ -157,7 +157,7 @@ class HailoChip:
             finally:
                 if self.vdevice is not None:
                     self.vdevice.release()
-                self.vdevice = self.cfg = self._cfg_cm = self.device = None                
+                self.vdevice = self.cfg = self._cfg_cm = self.device = None
 
     def _set_power_mode(self, model) -> str:
         hp = _hp()
