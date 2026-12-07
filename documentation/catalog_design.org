@@ -168,16 +168,24 @@ picks the newest tool version per optimize key.
 | =chip_counters= | counter file | HEF folder + start / end | =counters_*.txt=: =/proc/stat= cpu line, hailo interrupt line as text; =comparable= false for interrupts in chip mode (the line resets with every opening of the device) |
 Join to the records: =chip_hefs.hef_sha256= = =compile.hef_sha256=; =hef_index.jsonl= is not needed for the
 join (on 2026-12-07 all 56 folders matched both ways).
+Latency percentiles: =hailortcli= reports averages only, so the chip tables carry mean latency, FPS and power.
+p50 / p95 (asked for in the abstract and the presentation feedback) and the ONNX Runtime CPU baseline come
+from =bench= records (W7, route A: per-frame timestamps through the HailoRT Python API), read into the same
+tables plus a per-frame latency file owned by the bench record, as for keypoints (C8).
 ** 5.5 References, evaluations and jitter (when W4 and W8 exist)
 | Table | One row per | Key | Main columns | Joins |
 |-------+-------------+-----+--------------+-------|
 | =refs= | FP32 reference record (W4): one model on one clip | ref key | model, clip key, ONNX sha256, ONNX Runtime version, frames, per-frame file path and sha256 | =calib_sets= (clip) |
 | =evals= | evaluation record (W8): one candidate on one clip against its reference | eval key | candidate kind (=hef= / =emu=), compile or optimize key, platform, module serial, clip key, ref key, frames, misses, per-frame file path and sha256, policies (jitter definition, agreement threshold, depth sampling) | =compile= / =optimize=, =refs= |
 | =segments= | segment of a take (W3) | take + camera + index | label (=still=, =sway=, =basic_half=, =turn_right=, ...), first / last frame, source (labels + onset) | =clip_items= |
-| =jitter= | candidate (or FP32) x clip x segment x joint | eval or ref key + segment index + joint | frames used; position spread x / y (px, % of box height); velocity variance (px/s, % of box height per s); acceleration variance (recorded); ratio to FP32; later the same in mm | =evals=, =refs=, =segments= |
-| =fidelity= | candidate x clip x segment x joint group | eval key + segment index + group | median / p95 error (px, % of box height), agreement rate, detection rate; later 3D error (mm) | =evals=, =segments= |
-=jitter= and =fidelity= are small (one row per segment and joint or group, not per frame) and come from the
-evaluation records' summaries, so the catalog never recomputes a metric: W8 computes, the catalog collects.
+| =jitter= | candidate (or FP32) x clip x segment x joint | eval or ref key + segment index + joint | frames used; RMS frame-to-frame motion; velocity variance; position spread x / y; acceleration RMS; share of motion power above 3 Hz; each in px, % of box height and (with depth) mm; each for FP32, the candidate, and the ratio candidate / FP32 (section 5.7) | =evals=, =refs=, =segments= |
+| =fidelity= | candidate x clip x segment x joint group | eval key + segment index + group | error to FP32: median, p90, p95, max (px, % of box height, mm); detection rate; agreement at the group's noise-floor threshold | =evals=, =segments= |
+| =agreement= | candidate x clip x segment x joint group x threshold | eval key + segment index + group + threshold | share of frames within the threshold of FP32, thresholds 1-20 % of box height in steps of 1 (the PCK-style curve); area under the curve per group | =fidelity= |
+| =noise_floor= | FP32 reference x clip x joint group | ref key + group | FP32's own wander in the end still: 95th percentile distance from its mean position (px, % of box height, mm); frames used | =refs= |
+=jitter=, =fidelity=, =agreement= and =noise_floor= are small (one row per segment and joint or group, not per
+frame) and come from the reference and evaluation records' summaries, so the catalog never recomputes a
+metric: W4 and W8 compute, the catalog collects. Every candidate metric is computed and kept (section 5.7):
+which ones the thesis shows can change without re-running an evaluation.
 ** 5.6 Per-frame Parquet files (owned by W4 and W8 records; not catalog tables)
 One file per record: =refs/<key>/per_frame.parquet= (FP32) and =evals/<key>/per_frame.parquet= (candidate).
 Long format, one row per frame and joint:
@@ -195,6 +203,18 @@ Long format, one row per frame and joint:
 Written sorted by =joint=, then =item=, so a single joint's trace reads as one contiguous block. The schema
 is a =TableSpec= in =models/catalog.py= (versioned), shared by the writers (W4, W8) and the catalog's checks.
 Size (estimate): RTMW, 1,800 frames x 133 joints = 240,000 rows, a few MB compressed; YOLO about 30,000 rows.
+** 5.7 Jitter and agreement: definitions (decided 2026-12-07)
+| Item | Definition | Why |
+|------+------------+-----|
+| reference | FP32 on the same frames, never zero | the dancer breathes, sways slightly or stands stiff; H.265 adds its own noise; only the difference to FP32 belongs to quantization |
+| baseline segment | the end still of every take (about 15 s per take at 135 BPM in a 60 s recording, estimate; the protocol guarantees at least about 2 s); its first 1 s after the onset of stillness is trimmed (the dancer settling) | true motion is smallest there, so jitter is least confounded with movement |
+| other segments | every segment (=still=, =sway=, half measures, turns, grapevines) gets the same metrics; the short stills of M2 and M3 (4 counts, about 1.8 s) as a secondary check | the proposal's question is whether degradation grows with motion |
+| time step | from =ts_dev= (device timestamps), so a dropped frame is a longer step, not a jump | frame index alone would turn a drop into false jitter |
+| jitter metrics (all kept) | RMS frame-to-frame motion (headline, follows the proposal's velocity variance); velocity variance; position spread; acceleration RMS; share of motion power above 3 Hz | the presentation choice can change without recomputation |
+| units | px, % of box height (=box_h= per frame), mm when depth is joined | px for the chip story, % of box height across models and distances, mm for the abstract's 3D claim |
+| agreement, step 1: the curve | share of frames within d of FP32 for d = 1-20 % of box height; area under the curve | no single threshold has to be defended; the standard PCK-style presentation |
+| agreement, step 2: the headline threshold | per joint group (body, ankles, feet, face, hands), FP32's own 95th-percentile wander in the end still (=noise_floor=) | a candidate point closer to FP32 than FP32's own wobble cannot be told apart from it; feet and hands get their own values |
+| agreement, step 3: visual check | V2: frames sampled across the error range with circles at 2, 5 and 10 % of box height around the FP32 point, the candidate point green inside and red outside; judged by eye | confirms or moves the step-2 threshold; labelled in the thesis as a visual check |
 
 * 6. Views
 Portable SQL only (both DuckDB and Postgres): =percentile_cont(0.5) WITHIN GROUP (ORDER BY ...)= for medians,
@@ -213,7 +233,8 @@ Postgres would use a foreign table or keep the per-frame files outside the datab
 | =v_h2_contexts= | per HEF: contexts, FPS, FPS x latency | H2 |
 | =v_frames= (external) | union of all per-frame files (=read_parquet= over the ref and eval roots), with =source= (=fp32=, =hef=, =emu=) and the record key | per-frame SQL without loading |
 | =v_trace= | =v_frames= + =clip_items= + =segments= + =v_config=: time (from =ts_dev=), segment label, configuration | the input of every time-series plot |
-| =v_jitter_still= | =jitter= rows of the end still: candidate vs FP32 per joint and group | the cleanest jitter numbers (true motion zero) |
+| =v_jitter_still= | =jitter= rows of the end still: FP32, candidate and their ratio per joint and group | the cleanest jitter numbers (true motion smallest) |
+| =v_agreement_curve= | =agreement= per configuration and group, with the group's =noise_floor= threshold marked | the curve figure and the headline agreement rate |
 | =v_jitter_vs_error= | per configuration: median per-frame error (=fidelity=) and jitter ratio to FP32 (=jitter=), still and dance segments | does temporal degradation track per-frame degradation (the proposal's question) |
 | =v_problems= | orphans, failed steps, context disagreements (chip, log, record), skipped and unparsed sources, per-frame files whose hash or schema does not match, sweep folders whose manifest failed | what to fix before trusting a figure |
 Tag rule in =v_config=: the compile record's tag, else the optimize record's, else the tags file, else empty.
@@ -235,12 +256,14 @@ All from the catalog and its views; static plots in matplotlib, saved as PDF (or
 | P5 | spectrum of a joint's position in the still | =v_trace= | where the jitter's energy sits; a peak at 1 Hz would be the H.265 keyframes, not quantization | the codec control of the proposal |
 | P6 | fidelity against chip cost: % of box height against FPS and against energy per frame | =v_fidelity_cost= | the trade-off per configuration | the main result slide |
 | P7 | precision trade-off: for each pair in =v_precision_effect=, an arrow from the 8-bit to the 16-bit-layer configuration in the P6 plane | =v_precision_effect= | what 16-bit layers buy in accuracy and cost in FPS and energy | results; the mixed-precision slide |
-| V1 | video: the same seconds, FP32 skeleton beside INT8, a short trail behind ankles and wrists, the still slowed down | =v_trace= + the take's video | jitter in motion | the opening clip |
+| P8 | agreement curves: share of frames within d of FP32 against d (1-20 % of box height), one line per configuration, per joint group, the noise-floor threshold as a vertical line | =v_agreement_curve= | agreement without one arbitrary threshold | results; the threshold argument |
+| V1 | video: the same seconds, FP32 skeleton beside INT8, a short trail (0.5 s, proposed) behind ankles and wrists, the still slowed down | =v_trace= + the take's video | jitter in motion | the opening clip |
+| V2 | threshold check: frames sampled across the error range (small to large disagreement), circles at 2, 5 and 10 % of box height around the FP32 point, the candidate point green inside and red outside | =v_trace= + =fidelity= + the take's video | where disagreement starts to look wrong | agreement step 3 (5.7) |
 Where they run:
 | Output | Host | Needs |
 |--------+------+-------|
-| P1-P7 | the Mac Studio (or VM 102) | a catalog directory and the per-frame files of the clips plotted |
-| V1 | VM 102 | the corpus videos (=decode.iter_frames=), the inverse mapping, OpenCV and ffmpeg (both in =torch-cuda=); overlays pluggable (stick figure now, others later) |
+| P1-P8 | the Mac Studio (or VM 102), from the repository checkout (=git pull=; the plotting functions live in =pipekit/report/plots.py=) | a catalog directory and the per-frame files of the clips plotted |
+| V1, V2 | VM 102 | the corpus videos (=decode.iter_frames=), the inverse mapping, OpenCV and ffmpeg (both in =torch-cuda=); overlays pluggable (stick figure now, others later) |
 Later the =report= step (W9) runs the same plotting functions as a command, so every figure in a document
 names the catalog key and the records it came from.
 
@@ -269,17 +292,20 @@ names the catalog key and the records it came from.
 | =optimize.json= | =OptimizeRecord= | 3 | =from_dict=: schema must equal 3; unknown keys refused; missing keys refused except =tag= (default =""=). Split key in =inputs.split_key=; precision overrides in =script= |
 | =compile.json= | =CompileRecord= | 1 | =from_dict=, same rules (=tag= optional). HEF in =files= (name -> sha256, bytes); compile script in =inputs.compiler_script= (absent when empty); =facts= from =parse_compile_log= as it was at compile time |
 | =split.json= | =SplitRecord= | 3 | =from_dict=, every key required. =cut_tensors= entries ={tensor, producer, producer_op, shape}= |
-| tags file | =pipekit/config/tags_*.yaml= | - | plain mapping record key -> tag (verify) |
+| tags file | =pipekit/config/tags_rtm_2026-12-01.yaml= | - | verified 2026-12-07: flat mapping optimize key -> tag, 12 entries, all keys are optimize records (RTMPose and RTMW, made before =optimize.json= carried a tag) |
 Rule: every record goes through its class's =from_dict= (C9). A refusal for schema becomes a =skipped= source
 with both versions in the message; any other refusal an =error=. Neither stops the build.
-What the 2026-12-07 check found on VM 102 (=/data=):
-| Record | Loaded | Refused | Note |
-|--------+--------+---------+------|
-| optimize | 60 | 9 (schema 2) | none of the 9 is behind a benchmarked HEF |
-| compile | 57 | 0 | |
-| split | 7 | 5 (schema 2) | every benchmarked compile sits on a schema-3 split |
-The schema-2 records were written under earlier key rules and left in place (the compile stage still accepts
-optimize schemas 1-3 on purpose). The catalog lists them; moving them to =*_superseded/= is optional.
+What the 2026-12-07 check found on VM 102 (=/data=), before and after moving the schema-2 records:
+| Record | Before: loaded / refused | After |
+|--------+--------------------------+-------|
+| optimize | 60 / 9 (schema 2) | 60 / 0 |
+| compile | 57 / 0 | 50 / 0 |
+| split | 7 / 5 (schema 2) | 7 / 0 |
+The schema-2 records were written under earlier key rules; none is behind a benchmarked HEF. They were moved
+to =*_superseded/<model>/= together with the 7 compiles built on them (the two synthetic RTMPose HEFs
+=45c8eb75=, =9afdd897= and five older =yolov8n= compiles), so no current record lost its parent. The ledgers
+that mention them (=compile_synth=, =optimize_synth=, =bundle_test=) stay as history. Record of the move:
+=one_off_scripts/supersede_2026-12-07.py= (generator) and =supersede_2026-12-07_moves.sh= (the 21 moves run).
 Tests: =tests/test_record_from_dict.py= (round trip, schema, unknown and missing keys, missing =tag=, input
 not modified), 27 passing on VM 102.
 ** 8.3 Code to move or add first
@@ -291,14 +317,14 @@ not modified), 27 passing on VM 102.
 | readers, checks, build, views (SQL files) | =pipekit/catalog/= (new package): =readers.py=, =checks.py=, =build.py=, =views/*.sql=, =commands.py= | logic apart from schemas |
 | outputs | =pipekit/catalog/sinks.py=: =DuckDBSink=, =ParquetSink=; =PostgresSink= later | backend-neutral build |
 | per-frame writer | =pipekit/eval/frames.py= (new): writes =per_frame.parquet= from keypoint arrays and clip items, sorted by joint and item | W4 and W8 write the same layout; =pyarrow= imported lazily |
-| plots | =pipekit/report/plots.py= (new): P1-P7 as functions of a DuckDB connection and parameters | notebooks call them now; =report= calls them later |
-| renderer | =pipekit/report/render.py= (new, VM 102): V1, overlays as small classes | the pluggable overlay idea (stick figure first) |
+| plots | =pipekit/report/plots.py= (new): P1-P8 as functions of a DuckDB connection and parameters | notebooks call them now; =report= calls them later |
+| renderer | =pipekit/report/render.py= (new, VM 102): V1 and V2, overlays as small classes (skeleton, trail, threshold circles) | the pluggable overlay idea (stick figure first) |
 | lazy imports | =duckdb=, =pyarrow=, =matplotlib= imported inside the functions that need them | the edge imports =pipekit= without them (import audit, edge plan 7.4) |
 ** 8.4 Environment
 | Where | Packages | Note |
 |-------+----------+------|
-| VM 102, build, per-frame writing, video | =duckdb=, =pyarrow=, =PyYAML= added to =torch-cuda=; pipekit from =setup/= | decided 2026-12-07: =torch-cuda= is the general-purpose env; strict, locked envs are kept for what can influence measurements (the edge benchmark env, =edge.lock=), not for collating data. The video renderer runs there too (OpenCV, ffmpeg) |
-| Mac Studio, analysis and plots | =duckdb=, =pandas=, =pyarrow=, =matplotlib=, =jupyterlab= | reads a copied catalog directory and per-frame files; pipekit's =report= package if the same plotting functions are used (decide: copy =setup/pipekit= read-only, or plot code in the notebooks until =report= exists) |
+| VM 102, build, per-frame writing, video | =duckdb= 2.0.1, =pyarrow= 26.0.1, =pandas= 3.1.2 added to =torch-cuda= on 2026-12-07 (numpy and torch unchanged); =PyYAML= 6.0.4 and =matplotlib= 3.11.2 already there; pipekit from =setup/= | decided 2026-12-07: =torch-cuda= is the general-purpose env; strict, locked envs are kept for what can influence measurements (the edge benchmark env, =edge.lock=), not for collating data. The video renderer runs there too (OpenCV, ffmpeg) |
+| Mac Studio, analysis and plots | =duckdb=, =pandas=, =pyarrow=, =matplotlib=, =jupyterlab= | reads a copied catalog directory and per-frame files; runs the plotting functions from the repository checkout on the Mac (decided 2026-12-07: code is edited on the Mac and pulled on VM 102, so the Mac already has it); lazy imports keep =import pipekit= free of DFC and torch |
 | not needed anywhere in the catalog | DFC, HailoRT, torch, ONNX | C6 (re-parsing =compile.log= is text only) |
 ** 8.5 Data it depends on
 | Source | Where today | Note |
@@ -333,7 +359,8 @@ written ahead of the data.
 | checks | an orphan compile, a duplicate key, a contexts disagreement (=91e3ffdf=: record 7, log 8, chip 8), a per-frame file with a wrong column, a failed manifest are reported |
 | views | =v_chip_summary= on the fixture equals =chip_read='s summary for the same folder |
 | per-frame | the writer's file round-trips through =v_frames=; sorting puts one joint's trace in one block |
-| jitter | synthetic tracks with known noise: the still segment's spread and velocity variance come out as set; a moving track with no noise gives zero jitter ratio |
+| jitter | synthetic tracks with known noise: the still segment's spread and velocity variance come out as set; a moving track with no noise gives zero jitter ratio; a dropped frame (a longer =ts_dev= step) does not raise jitter |
+| agreement | synthetic candidate offsets of known size: the curve steps at the right threshold; the area under the curve matches by hand; =noise_floor= of a synthetic FP32 track with known spread comes out as set |
 | plots | each plot function runs on the fixture catalog and writes a file (no visual check in tests) |
 | portability | every non-external view parses in DuckDB (and, later, in Postgres) |
 
@@ -348,8 +375,9 @@ written ahead of the data.
 6. Views =v_config=, =v_fidelity_cost=, =v_h1_within_model=, =v_ratio_effect=, =v_precision_effect=,
    =v_h2_contexts=; P6 and P7 in a first notebook.
 7. With W2 / W3 / W4 / W8: =pipekit/eval/frames.py= (writer); readers for clips, segments, references,
-   evaluations, jitter and fidelity; =v_frames=, =v_trace=, =v_jitter_still=, =v_jitter_vs_error=; P1-P5.
-8. V1 renderer on VM 102.
+   evaluations, jitter, fidelity, agreement and noise floor; =v_frames=, =v_trace=, =v_jitter_still=,
+   =v_jitter_vs_error=, =v_agreement_curve=; P1-P5, P8.
+8. V1 and V2 renderer on VM 102; the headline threshold confirmed or moved from V2.
 9. Later: bench records (route A) as a reader into the chip tables plus identity; =PostgresSink=; =report=.
 
 * 12. Open
@@ -358,15 +386,18 @@ written ahead of the data.
 - [X] (decide) Build environment: =torch-cuda=, with =duckdb= and =pyarrow= added (2026-12-07).
 - [X] (decide) Where the copied chip sweeps live on VM 102: =/data/bench/chip_sweeps/out_<UTC>/=, read-only,
       checked against =MANIFEST.sha256= (2026-12-07).
-- [ ] (decide) Plot code on the Mac: a read-only copy of =setup/pipekit= (shared =report= functions) or
-      notebook code until =report= exists.
-- [ ] (decide, edge plan 8.6) Jitter definition: velocity variance (proposal) with acceleration recorded;
-      agreement threshold; trail length for V1.
+- [X] (decide) Plot code on the Mac: from the repository checkout (2026-12-07).
+- [X] (decide, edge plan 8.6) Jitter: against FP32 on the same frames, end still as the baseline, all metrics
+      kept (5.7, 2026-12-07).
+- [X] (decide) Agreement: the curve, a noise-floor threshold per joint group, and a visual check (5.7,
+      2026-12-07).
+- [ ] (decide) Noise-floor percentile (95th proposed) and the 1 s settling trim; V1 trail length (0.5 s
+      proposed); V2 sampling (how many frames per error band).
 - [X] (verify) Record models of 8.2: =from_dict= added to the optimize, compile and split records
       (2026-12-07).
-- [ ] (verify) Tags file format (=pipekit/config/tags_*.yaml=).
-- [ ] (decide) Move the 9 schema-2 optimize records and 5 schema-2 splits to =*_superseded/=, or leave them
-      listed as skipped.
+- [X] (verify) Tags file format: flat mapping optimize key -> tag (2026-12-07).
+- [X] (decide) Schema-2 records: moved to =*_superseded/= with their 7 dependent compiles (2026-12-07).
+- [ ] p50 / p95 latency and the CPU baseline need =bench= records (W7); the chip sweep has averages only.
 - [ ] Review of tables, the per-frame layout, views and plots; then code.
 
 * Change Log
@@ -382,3 +413,8 @@ written ahead of the data.
   chip views (6, 11); tests for skipped schemas, precision and the contexts disagreement (10).
 - 2026-12-07: decided: catalogs on VM 102 under =/data/analysis/catalogs/<key>/=, copied by hand to the Mac
   (4); build in =torch-cuda= (8.4).
+- 2026-12-07: jitter and agreement definitions (5.7): FP32 reference, end still as baseline, all metrics
+  kept, agreement curve + noise-floor threshold + visual check; tables =agreement= and =noise_floor= (5.5);
+  view =v_agreement_curve=, plot P8, video V2 (6, 7); plot code from the repository on the Mac (7, 8.4);
+  tags file verified (8.2); schema-2 records and their 7 dependent compiles moved to =*_superseded/= (8.2);
+  packages installed in =torch-cuda= (8.4); p50 / p95 come from =bench= records (5.4); tests (10).
