@@ -1,0 +1,247 @@
+#+TITLE: Ad-hoc checks and one-off scripts: runbook
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-12-07 Mon>
+#+FILETAGS: :runbook:checks:chip:sweep:records:catalog:pipekit:
+#+STARTUP: overview
+
+Status: *the commands run by hand on 2026-12-07, collected so they can be rerun.* Each section says where it
+runs, what it checks and what a pass looks like. Several of them are now done automatically by
+=catalog-build= (section 8); those are marked "now in catalog-build" and stay here for spot checks.
+Related: [[file:claude/session_log_2026-12-07.org]], [[file:claude/chip_sweep_results_2026-12-07.org]],
+[[file:claude/catalog_design.org]], [[file:claude/vm103_chip_sweep_test_plan_2026-12-06.org]].
+Conventions: commands are piece by piece; =OUT= is the sweep folder name, =AR= the artifact root (=/data=).
+Run Python snippets from =setup/= in =torch-cuda= unless stated.
+
+* 1. Chip sweep finished: completion checks (VM 103, read-only)
+Do nothing else on VM 102 / 103 until the sweep has finished.
+** 1.1 Find the sweep folder
+#+begin_src sh
+cd ~/bench/sweep && ls -d out_*
+OUT=$(ls -d out_* | tail -1); echo "$OUT"
+#+end_src
+** 1.2 One folder per list entry
+#+begin_src sh
+grep -Ecv '^\s*(#|$)' list.txt
+ls -d "$OUT"/*/ | wc -l
+#+end_src
+Pass: the two numbers are equal (2026-12-07: 56 = 56, 50 HEFs + 6 drift repeats).
+** 1.3 Every folder has its six timing CSVs
+#+begin_src sh
+for d in "$OUT"/*/; do n=$(ls "$d"benchmark_*.csv "$d"run_*.csv 2>/dev/null | wc -l); [ "$n" -ne 6 ] && echo "$n $d"; done; echo done
+#+end_src
+Pass: only =done=.
+** 1.4 No empty or truncated CSV; size
+#+begin_src sh
+find "$OUT" -name '*.csv' -size -50c
+du -sh "$OUT"
+#+end_src
+Pass: the =find= prints nothing.
+** 1.5 Every step exited 0 (now in catalog-build: kind =steps=)
+#+begin_src sh
+head -5 "$(ls "$OUT"/*/steps.tsv | head -1)"
+awk -F'\t' 'FNR>1 && $4!=0 {print FILENAME": "$1" rc="$4}' "$OUT"/*/steps.tsv; echo done
+#+end_src
+Pass: only =done=. Columns of =steps.tsv=: =step=, =utc_start=, =utc_end=, =rc=.
+** 1.6 Step counts and the sweep's span
+#+begin_src sh
+awk -F'\t' 'FNR>1 {print $1}' "$OUT"/*/steps.tsv | sort | uniq -c
+head -2 "$(ls "$OUT"/*/steps.tsv | head -1)" | tail -1 | cut -f2; tail -1 "$(ls "$OUT"/*/steps.tsv | tail -1)" | cut -f3
+#+end_src
+
+* 2. Copy the sweep to VM 102 and seal it
+** 2.1 Manifest on VM 103
+#+begin_src sh
+cd ~/bench/sweep/"$OUT"
+find . -type f ! -name MANIFEST.sha256 -print0 | sort -z | xargs -0 sha256sum > MANIFEST.sha256
+wc -l MANIFEST.sha256
+#+end_src
+2026-12-07: 1,177 files.
+** 2.2 SSH from VM 102 (alias =edgesim=)
+#+begin_src sh
+ssh edgesim 'ls ~/bench/sweep/out_20261207T0013Z | head -3'
+#+end_src
+** 2.3 Pull, verify, count, seal (VM 102; now in catalog-build: kind =manifest=)
+#+begin_src sh
+mkdir -p /data/bench/chip_sweeps
+rsync -a edgesim:bench/sweep/out_<UTC>/ /data/bench/chip_sweeps/out_<UTC>/
+du -sh /data/bench/chip_sweeps/out_<UTC>
+cd /data/bench/chip_sweeps/out_<UTC>
+sha256sum -c --quiet MANIFEST.sha256 && echo OK
+find . -type f ! -name MANIFEST.sha256 | wc -l
+chmod -R a-w /data/bench/chip_sweeps/out_<UTC>
+#+end_src
+Pass: =OK= and the manifest's line count. The trailing slashes copy the folder's contents into a folder of the
+same name.
+** 2.4 A tarball to share (text and CSV only, about 200 KB)
+#+begin_src sh
+cd /data/bench/chip_sweeps
+tar czf ~/out_<UTC>.tgz out_<UTC>
+ls -lh ~/out_<UTC>.tgz
+#+end_src
+
+* 3. Chip summary
+** 3.1 chip_read (VM 102)
+#+begin_src sh
+python -m capstone_tools.chip_read /data/bench/chip_sweeps/out_20261207T0013Z --index ~/dfc-test/hef_index.jsonl | tail -5
+#+end_src
+2026-12-07: drift HEF 6 runs, FPS 52.29-52.41 (0.24 %), 15.9 mW per C over 72-77 C; "1 with problems" is
+RTMW =91e3ffdf= (HEF 8 contexts, record 7), expected (exit status 1 for this sweep).
+** 3.2 Regression after a parser change
+Run 3.1 before and after; the table and the drift line must be identical. (2026-12-07: chip_read 0.1.0 and
+0.1.1 identical on all 56 folders; the catalog's =v_chip_summary= agrees to 5e-16.)
+
+* 4. Records
+** 4.1 Every record loads through its model (now in catalog-build: kind =source=)
+#+begin_src sh
+python - <<'EOF'
+import json
+from pathlib import Path
+from pipekit.models.optimize import OptimizeRecord
+from pipekit.models.compile import CompileRecord
+from pipekit.models.split_record import SplitRecord
+for cls, pat in ((OptimizeRecord, "optimized/*/*/optimize.json"), (CompileRecord, "compiled/*/*/compile.json"), (SplitRecord, "splits/*/*/split.json")):
+    ok = 0
+    for p in sorted(Path("/data").glob(pat)):
+        try:
+            cls.from_dict(json.loads(p.read_text())); ok += 1
+        except Exception as e:
+            print(f"{p}: {e}")
+    print(cls.__name__, "loaded", ok)
+EOF
+#+end_src
+Pass (2026-12-07, after the move in 4.3): no refusals; 60 optimize, 50 compile, 7 split.
+** 4.2 Do benchmarked compiles sit on current splits? (prints nothing when they do)
+#+begin_src sh
+for k in $(python3 -c "import json; [print(json.loads(l)['optimize_key']) for l in open('/home/max/dfc-test/hef_index.jsonl') if l.strip()]"); do f=$(ls $AR/optimized/*/$k/optimize.json); s=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['inputs']['split_key'])" "$f"); python3 -c "import json,sys,glob; d=json.load(open(glob.glob('/data/splits/*/'+sys.argv[1]+'/split.json')[0])); d['schema']!=3 and print(sys.argv[1], 'schema', d['schema'])" "$s"; done
+#+end_src
+** 4.3 Older-schema records: dependants, ledgers, and the move to =*_superseded/=
+Dependants (a compile on an old optimize record, an optimize record on an old split):
+#+begin_src sh
+python - <<'EOF'
+import json, glob
+old_opt = {p.split('/')[-2] for p in glob.glob('/data/optimized/*/*/optimize.json') if json.load(open(p)).get('schema') != 3}
+old_spl = {p.split('/')[-2] for p in glob.glob('/data/splits/*/*/split.json') if json.load(open(p)).get('schema') != 3}
+print('old optimize', len(old_opt), 'old splits', len(old_spl))
+for p in glob.glob('/data/compiled/*/*/compile.json'):
+    k = json.load(open(p))['optimize_key']
+    if k in old_opt: print('compile on old optimize:', p)
+for p in glob.glob('/data/optimized/*/*/optimize.json'):
+    d = json.load(open(p))
+    if d.get('schema') == 3 and d['inputs'].get('split_key') in old_spl: print('optimize on old split:', p)
+EOF
+#+end_src
+Ledgers that mention given keys (history; not edited):
+#+begin_src sh
+grep -rlE '<key1>|<key2>|...' /data/ledgers | head
+#+end_src
+The move: =one_off_scripts/supersede_2026-12-07.py= writes the =mkdir= / =mv= lines (old optimize records, old
+splits, and the compiles built on the old optimize records); review, count, run:
+#+begin_src sh
+python one_off_scripts/supersede_2026-12-07.py > ~/supersede_<date>.sh
+cat ~/supersede_<date>.sh; grep -c ' mv ' ~/supersede_<date>.sh
+bash ~/supersede_<date>.sh
+cp ~/supersede_<date>.sh one_off_scripts/supersede_<date>_moves.sh
+#+end_src
+2026-12-07: 21 moves (9 optimize, 5 split, 7 compile). The generator finds nothing once the move is done.
+** 4.4 Tags files: format and which records they name
+#+begin_src sh
+ls pipekit/config/ | grep -i tag
+head -20 pipekit/config/tags_*.yaml
+python - <<'EOF'
+import glob, yaml
+from pathlib import Path
+opt = {p.parent.name for p in Path('/data/optimized').glob('*/*/optimize.json')}
+cmp = {p.parent.name for p in Path('/data/compiled').glob('*/*/compile.json')}
+for f in sorted(glob.glob('pipekit/config/tags_*.yaml')):
+    d = yaml.safe_load(open(f))
+    print(f, type(d).__name__, len(d))
+    ks = set(map(str, d))
+    print('  keys in optimize:', len(ks & opt), ' in compile:', len(ks & cmp), ' neither:', len(ks - opt - cmp))
+EOF
+#+end_src
+2026-12-07: one file, flat mapping, 12 keys, all optimize records.
+
+* 5. Model scripts: every record against its own script (now in catalog-build: kind =script_drift=)
+#+begin_src sh
+python - <<'EOF'
+import json
+from pathlib import Path
+from pipekit.hailo.model_script import summarize, check_against_record
+n = drift = 0
+for p in sorted(Path('/data/optimized').glob('*/*/optimize.json')):
+    d = json.loads(p.read_text()); s = summarize(d['script']); n += 1
+    probs = check_against_record(d['script'], d)
+    if probs or s['unparsed'] or s['script_extra']:
+        print(p.parent.name, d['model_name'][:12], 'L', d['opt_level'], 'r', d['ratio_requested'], '| dw16', s['dw16'], 'conv16', s['conv16'])
+        for x in s['script_extra']: print('    extra:', x)
+        for u in s['unparsed']: print('    UNPARSED:', u)
+        for q in probs: print('    DRIFT:', q); drift += 1
+print(n, 'records,', drift, 'drift lines')
+EOF
+#+end_src
+Pass: 0 drift lines and no =UNPARSED=. 2026-12-07: 60 records, 0 drift; flags matched every tag (E1-E5,
+RTMW E2).
+
+* 6. Looking up one configuration
+** 6.1 Optimize records: split, level, tag, precision lines
+#+begin_src sh
+AR=/data
+for k in <optimize keys>; do f=$(ls $AR/optimized/*/$k/optimize.json); python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print(sys.argv[2], 'split', d['inputs'].get('split_key'), 'L', d['opt_level'], 'tag', repr(d.get('tag',''))); print('  16bit:', [l for l in d['script'].splitlines() if 'precision' in l])" "$f" "$k"; done
+#+end_src
+** 6.2 Compile records: contexts and compiler command
+#+begin_src sh
+for k in <compile keys>; do f=$(ls $AR/compiled/*/$k/compile.json); python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print(sys.argv[2], d['contexts'], d['compiler_command'])" "$f" "$k"; done
+#+end_src
+** 6.3 Where a context count comes from (compile.log)
+#+begin_src sh
+grep -n -i 'context' $AR/compiled/<model>/<compile key>/compile.log | tail -15
+#+end_src
+The kernels compiled (=Compiling kernels of <net>_context_<i>=) are the HEF's contexts.
+
+* 7. Environment and tests
+** 7.1 What an env has (installs nothing)
+#+begin_src sh
+python -c "
+import importlib
+for m in ('duckdb','pyarrow','yaml','pandas','matplotlib'):
+    try: print(m, importlib.import_module(m).__version__)
+    except Exception as e: print(m, 'missing')
+"
+#+end_src
+** 7.2 Add a package to torch-cuda safely
+#+begin_src sh
+uv pip install --dry-run duckdb pyarrow pandas
+uv pip install duckdb pyarrow pandas
+#+end_src
+Pass: the dry run lists only the packages asked for (plus small dependencies); stop if numpy or torch appear.
+2026-12-07: duckdb 2.0.1, pandas 3.1.2, pyarrow 26.0.1.
+** 7.3 Test suites
+#+begin_src sh
+python -m pytest tests/test_record_from_dict.py tests/test_cli_output.py tests/test_model_script.py -q
+python -m pytest tests/test_catalog.py -q
+#+end_src
+2026-12-07: 53 passed (first three files).
+
+* 8. Catalog build (replaces 1.5, 2.3's verify, 4.1, 5 on every build)
+#+begin_src sh
+python -m pipekit catalog-build --env pipekit/envs/ws.env
+python -m pipekit catalog-build --env pipekit/envs/ws.env --show info      # also the info checks
+python -m pipekit catalog-build --env pipekit/envs/ws.env --strict         # write nothing on an error check
+#+end_src
+Output: the key, the path (=/data/analysis/catalogs/<key>/=), rows per table and the checks. The same sources
+and code give the same key; a second run says =(reused)=.
+Copy to the Mac:
+#+begin_src sh
+rsync -a vm102:/data/analysis/catalogs/<key>/ ~/capstone/catalogs/<key>/
+#+end_src
+A first look (Python on either host):
+#+begin_src python
+import duckdb
+con = duckdb.connect("/data/analysis/catalogs/<key>/catalog.duckdb", read_only=True)
+con.sql("SELECT * FROM v_problems").show()
+con.sql("SELECT model_name, tag, contexts, fps, mj_per_frame, err_median_px FROM v_fidelity_cost ORDER BY model_name, fps").show()
+con.sql("SELECT * FROM v_precision_effect").show()
+#+end_src
+
+* Change Log
+- 2026-12-07: first version (sweep =out_20261207T0013Z=, record checks, model-script scan, catalog-build).

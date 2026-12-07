@@ -1,0 +1,86 @@
+#+TITLE: Session log 2026-12-07: chip sweep results, record loading, script checks, catalog code
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-12-07 Mon>
+#+FILETAGS: :session:hailo8:vm103:chip:sweep:records:catalog:pipekit:
+#+STARTUP: overview
+
+Snapshot of the session that started when the 50-HEF chip sweep on VM 103 finished. Results are in
+[[file:claude/chip_sweep_results_2026-12-07.org]]; the design in [[file:claude/catalog_design.org]]; every
+command run by hand in [[file:claude/adhoc_checks_runbook.org]].
+
+* 1. Chip sweep: finished, checked, copied
+| Item | Result |
+|------+--------|
+| folder | VM 103 =~/bench/sweep/out_20261207T0013Z=, 00:13:35Z to 05:24:00Z (5 h 10 min) |
+| completeness | 56 folders = 56 list entries (50 HEFs + 6 drift repeats of =yolov8m L0 r0.0=); six timing CSVs each; none empty or truncated; every step =rc 0= |
+| copy | =MANIFEST.sha256= (1,177 files) on VM 103; =rsync= to VM 102 =/data/bench/chip_sweeps/out_20261207T0013Z/=; =sha256sum -c= OK, 1,177 files; =chmod -R a-w= |
+| identity | all 56 HEF sha256 values in =hef_index.jsonl=; all 50 index entries ran |
+| stability | drift FPS spread 0.24 % over 5 h; repeat spread at most 0.30 %; 15.9 mW per C (72-77 C) |
+| host observer | not used (not yet written): the numbers rest on the guest's own records |
+
+* 2. What the sweep and the records said
+- Optimization level does not change chip cost (within 1 % FPS, except L2 at r0.6: up to 1.9 %); the 4-bit
+  ratio gives up to +7.5 % FPS while the HEF shrinks up to 15 %.
+- =r= is =auto_4bit_weights_ratio= (achieved 0.30-0.31, 0.61-0.62).
+- The RTM compiles differ by 16-bit depthwise layers, not by split (all RTMPose on split =7cb208e3=, both RTMW
+  on =df213a3e=): RTMPose-m L1 3 -> 4 contexts, -19 % FPS, 12.7 -> 16.0 mJ per crop. My earlier guess (a split
+  difference) was wrong. RTMW's pair also differs in the compile script (=cmax=), so it is not a clean
+  comparison.
+- FPS x latency is 0.96-0.99 for RTM, 0.79 for =yolov8n=: host-side overhead on the proxy for small models.
+- Idle power tracks the chip's temperature (r = 0.97); the 120 s cooldown does not reach a fixed temperature.
+- RTMW =91e3ffdf=: HEF 8 contexts, compile record 7. The parser was already fixed (it counts compiled kernels);
+  the record predates the fix. Left unedited; the catalog takes contexts from =parse-hef= (C10).
+
+* 3. Record loading: =from_dict=
+- =OptimizeRecord=, =CompileRecord=, =SplitRecord= had only =to_dict=. =from_dict= added to each class (first
+  as a shared helper; moved into each class on review, since each record may need its own schema rule later).
+- Rules: schema must equal the class's constant; unknown keys refused; missing keys refused except =tag=.
+- =tests/test_record_from_dict.py=: 27 tests. On VM 102: 60 optimize, 57 compile, 7 split loaded; 9 optimize
+  and 5 split records refused as schema 2.
+
+* 4. Older-schema records moved
+- None of the schema-2 records is behind a benchmarked HEF; 7 compiles were built on old optimize records
+  (the two synthetic RTMPose HEFs =45c8eb75=, =9afdd897= and five old =yolov8n= compiles).
+- Moved together to =*_superseded/<model>/=: 21 moves (9 + 5 + 7), generator
+  =one_off_scripts/supersede_2026-12-07.py=, moves kept as =supersede_2026-12-07_moves.sh=. The ledgers that
+  mention them (=compile_synth=, =optimize_synth=, =bundle_test=) stay as history.
+- After: 60 optimize, 50 compile, 7 split, no refusals.
+- Slip on the way: the generator was first saved as the =.sh= itself (inside =setup/edge/=); moved to
+  =one_off_scripts/= and run to produce the move script.
+
+* 5. Decisions
+| Decision | Value |
+|----------+-------|
+| chip sweeps on VM 102 | =/data/bench/chip_sweeps/out_<UTC>/=, read-only, checked against =MANIFEST.sha256= |
+| catalog location | =/data/analysis/catalogs/<key>/= on VM 102; copied by hand to the Mac; the key makes copies safe |
+| build environment | =torch-cuda= (general purpose); locked envs only where measurements can be influenced (edge benchmark) |
+| packages added | duckdb 2.0.1, pandas 3.1.2, pyarrow 26.0.1 (=uv pip=, dry run first; numpy and torch unchanged) |
+| plot code on the Mac | from the repository checkout (edit on the Mac, pull on VM 102) |
+| jitter | against FP32 on the same frames, end still as baseline (about 15 s per take), every metric kept |
+| agreement threshold | the curve (1-20 % of box height), a noise-floor threshold per joint group, and a visual check (V2) |
+| tags file | verified: flat mapping optimize key -> tag (12 entries) |
+| p50 / p95 latency | need =bench= records (W7); =hailortcli= gives averages only |
+
+* 6. Code written
+| File | What | Checked |
+|------+------+---------|
+| =pipekit/models/{optimize,compile,split_record}.py= | =from_dict= per class | 27 tests; all records on VM 102 |
+| =pipekit/hailo/cli_output.py= (new) | parsers for =hailortcli= output and =chip_pilot.sh= files | every file of the sweep parsed, nothing unparsed |
+| =capstone_tools/chip_read.py= 0.1.1 | uses =cli_output= | output identical to 0.1.0 on all 56 folders |
+| =pipekit/hailo/model_script.py= (new, 1.1.0) | commands, base settings, =script_extra= (moved from kpt_probe), precision overrides, flags, =check_against_record= | round trip through =render_script=; 60 records, 0 drift |
+| =capstone_tools/kpt_probe.py= 0.3.2 | imports =script_extra= | same output |
+| =tests/test_cli_output.py=, =tests/test_model_script.py= | | 53 passed on VM 102 (with the record tests) |
+| =pipekit/models/catalog.py= (new) | table specs, per-frame Parquet spec | |
+| =pipekit/catalog/= (new): =readers.py=, =checks.py=, =sinks.py=, =build.py=, =commands.py=, =views.sql= | =catalog-build= | here: 10 tests pass on SQLite, the DuckDB test skipped (no duckdb in this sandbox); =v_chip_summary= on the real sweep equals =chip_read= to 5e-16, =v_drift= 15.9 mW per C |
+| =pipekit/config/catalog.yaml= (new), =pipekit/app.py= (one line) | sources; command registration | |
+| =tests/test_catalog.py= (new) | readers, checks, key, views on SQLite, DuckDB build | to run on VM 102 |
+The drift check (=check_against_record=) is direct evidence for the abstract's provenance claim: every
+optimize record's level, ratio, calibration size and normalization equal the script DFC ran.
+
+* 7. Open
+- [ ] Commit the catalog code; =pytest tests/test_catalog.py= on VM 102 (the DuckDB test runs there).
+- [ ] First =catalog-build= on VM 102; check =v_problems= and that =v_chip_summary= matches =chip_read=.
+- [ ] Mark the catalog's order of work (steps 2-6) done in =catalog_design.org= after that run.
+- [ ] Noise-floor percentile, settling trim, trail length, V2 sampling (catalog design 12).
+- [ ] =bench= (W7) for p50 / p95 and the ONNX Runtime CPU baseline; the UP Squared run of the same list.
+- [ ] Host observer script.
