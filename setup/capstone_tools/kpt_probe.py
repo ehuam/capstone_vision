@@ -40,7 +40,6 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
-import re
 import socket
 import sys
 from pathlib import Path
@@ -48,6 +47,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
+from pipekit.hailo.model_script import script_extra      # base script and extras: one definition
 from pipekit.eval.metrics import box_iou, group_medians, keypoint_error, rel_max_abs, row_cosine, summarize
 from pipekit.models.inference import LAYOUTS, ModelSpec
 from pipekit.models.kpt_eval import (KPT_PROBE_SCHEMA, DetectionStats, ErrorStats, Gate, KptProbeResult,
@@ -55,29 +55,14 @@ from pipekit.models.kpt_eval import (KPT_PROBE_SCHEMA, DetectionStats, ErrorStat
 
 from capstone_tools.sinks import Column, make_sink
 
-TOOL_NAME, TOOL_VERSION = "kpt_probe", "0.3.1"
+TOOL_NAME, TOOL_VERSION = "kpt_probe", "0.3.2"   # 0.3.2: script_extra from pipekit.hailo.model_script
 GATE_REL = 1e-3          # native vs FP32 at the cut; float16 storage of the DFC outputs gives ~3e-4
 PERSON_CONF = 0.5        # YOLO person score (calib-check's calib_check.person_conf default)
 NMS_IOU = 0.45           # YOLO NMS (YoloV8PoseModel's default, as calib-check runs it)
-BASE_SCRIPT = ("normalization", "model_optimization_flavor", "model_optimization_config")
 SessionFactory = Callable[[Path], Any]
 
 
 # ---------------------------------------------------------------- pure parts (tested without ONNX)
-
-def script_extra(alls_text: str) -> Tuple[str, ...]:
-    """Model-script lines beyond pipekit's base script (the experiment's script_extra)."""
-    out = []
-    for line in alls_text.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        m = re.match(r"^(?:\w+\s*=\s*)?(\w+)\s*\(", line)
-        if m and m.group(1) in BASE_SCRIPT:
-            continue
-        out.append(line)
-    return tuple(out)
-
 
 def dfc_to_cut(arr: np.ndarray, cut_shape: Sequence[int]) -> np.ndarray:
     """
