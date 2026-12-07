@@ -1,0 +1,230 @@
+#+TITLE: Catalog: one queryable database built from the pipeline's records (design)
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-12-06 Sun>
+#+FILETAGS: :catalog:duckdb:postgres:analysis:pipekit:design:plan:
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+#+PROPERTY: header-args:dot :eval yes :exports results :cache yes :mkdirp yes
+
+Status: *design for review; no code written.* A command that reads every record the pipeline has written
+(splits, optimize, compile, keypoint screens, chip sweeps; later bench records) and builds a database from
+them: DuckDB now, Postgres later from the same definitions. Analysis then runs on that database (Jupyter,
+VM 102 or the Mac Studio) instead of on scattered JSON files.
+Related: [[file:claude/yolo_grid_results_2026-12-06.org]], [[file:claude/vm103_chip_sweep_test_plan_2026-12-06.org]],
+[[file:claude/edge_bench_design_overview.org]], [[file:claude/remaining_work_plan_2026-12-05.org]] (W9 report),
+=capstone_db_setup.org= and =vm104_db_host_setup.org= (the Postgres design of 2026-11-10).
+Conventions: "(verify)" check against the code before relying on it; "(decide)" a choice still open.
+
+* 1. Motivation
+| Today | Problem |
+|-------+---------|
+| about 150 records as JSON under =/data= (split, optimize, compile), keypoint screens as JSONL in =~/dfc-test/kpt/=, chip sweeps as folders of CSV and text on VM 103 | every question is a new script that walks folders and re-joins keys by hand |
+| tables in the results docs typed from tool output | not regenerable; a re-run means re-typing |
+| =chip_read= and =kpt_probe= each print one view | the thesis figure needs both joined: fidelity against chip cost per configuration |
+| the Postgres design (VM 104) | a host to build, a schema written before pipekit, a publisher to write: one to two days, not before 2026-12-10 |
+What the catalog gives:
+- *One join, done once*: split -> optimize -> compile -> chip, and optimize -> keypoints, by the keys the records
+  already carry.
+- *SQL and pandas* over everything, with no server (DuckDB is a library and one file).
+- *Regenerable figures*: notebooks and later the =report= step read the catalog, never the raw files.
+- *A path to Postgres*: the same table definitions produce the Postgres schema; loading becomes a copy, not a
+  new pipeline.
+
+* 2. Requirements
+| # | Requirement | Consequence |
+|---+-------------+-------------|
+| C1 | The records stay the source of truth; the catalog is derived and disposable | rebuilt from scratch every time; never edited; no backup needed |
+| C2 | Every row traces back to the file it came from | =source_path= and =source_sha256= on every row; a =sources= table |
+| C3 | Nothing is lost silently | a file that does not parse is listed with its error; orphans and mismatches are reported on every build |
+| C4 | The same inputs give the same catalog | a catalog key from the source hashes and the schema version |
+| C5 | Backend-neutral definitions | tables defined once; DuckDB, Parquet and later Postgres are outputs |
+| C6 | Light on the hosts | reads JSON and CSV only; no DFC, HailoRT, torch or ONNX; never runs during a timed edge window |
+| C7 | Repeats are kept, not averaged at load | summaries are views; the spread between repeats is a result (H1) |
+
+* 3. Architecture
+#+begin_src dot :file figures/catalog_architecture.pdf
+digraph catalog {
+  graph [rankdir=LR, fontname="Helvetica", fontsize=10, nodesep=0.3, ranksep=0.5];
+  node  [shape=box, style="rounded,filled", fillcolor="#F4F6F8", color="#4A5568", fontname="Helvetica", fontsize=9];
+  edge  [color="#4A5568", arrowsize=0.6];
+  src1 [label="records\nsplit / optimize / compile", shape=folder];
+  src2 [label="kpt_probe JSONL", shape=folder];
+  src3 [label="chip sweep folders\n(chip_pilot.sh; later bench)", shape=folder];
+  src4 [label="tags file", shape=folder];
+  readers [label="readers\n(one per source type)"];
+  specs   [label="table specs\nmodels/catalog.py"];
+  checks  [label="checks\nkeys, orphans, contexts"];
+  duck    [label="DuckDB file", fillcolor="#E8F0FA"];
+  parq    [label="Parquet per table", fillcolor="#E8F0FA"];
+  pg      [label="Postgres (later)", fillcolor="#FFF6E5"];
+  nb      [label="notebooks, report"];
+  src1 -> readers; src2 -> readers; src3 -> readers; src4 -> readers;
+  specs -> readers [style=dashed]; readers -> checks;
+  checks -> duck; checks -> parq; parq -> pg [style=dashed];
+  duck -> nb;
+}
+#+end_src
+| Part | Does | Why separate |
+|------+------+--------------|
+| table specs | columns, types, primary key, foreign keys, docs, per table | one definition for every backend (C5); the code convention puts schemas in =models/= |
+| readers | turn one kind of file into rows of one or more tables | each knows one format; a new record type is a new reader |
+| checks | primary keys unique, foreign keys resolve, contexts agree, schema versions known | C3, before anything is written |
+| outputs (sinks) | DuckDB now; Parquet; Postgres later | the =capstone_tools.sinks= pattern: a backend is a new output, not a rewrite |
+| views | joins and summaries in portable SQL | analysis reads views; a changed summary is a changed view, not a rebuild of the readers |
+
+** 3.1 Why a command and not a ledger workflow
+The catalog is a snapshot of everything, rebuilt in seconds; it has no unit of work to claim, retry or adopt.
+A pipekit command (=catalog-build=), like =status= or the planned =report=, fits; contracts and ledgers would
+add bookkeeping without a purpose. It still follows pipekit's rules where they apply: content-addressed
+output, staging and marker-last writing, a manifest of its inputs.
+
+* 4. Build, step by step
+| Step | Does | Output |
+|------+------+--------|
+| 1. resolve | read the catalog config: artifact root, keypoint JSONL paths, chip sweep roots, tags files | the list of source globs |
+| 2. scan | list and hash every source file | =sources= rows (path, sha256, bytes, reader, status) |
+| 3. read | each reader parses its files; a failure marks the file =error= with the message and goes on | table rows in memory |
+| 4. check | key uniqueness, orphans, contexts (=parse-hef= vs =compile.json=), unknown schema versions | a check report; =--strict= turns problems into a failed build |
+| 5. key | catalog key = sha256 of {schema version, sorted (path, sha256)}, first 16 hex | an existing catalog with this key is reused |
+| 6. write | to =catalogs/.staging-<key>/=: =catalog.duckdb=, =parquet/<table>.parquet=, =checks.json=; =catalog.json= (manifest) last; rename to =catalogs/<key>/= | one directory per catalog |
+| 7. report | counts per table, errors, orphans, the key and path | console |
+Location (decide): =/data/analysis/catalogs/<key>/= on VM 102. Analysis on the Mac: =rsync= one catalog
+directory (a few MB). The Mac needs DuckDB, pandas, pyarrow, matplotlib and JupyterLab, not pipekit.
+
+* 5. Tables (version 1)
+Column names in =snake_case=; types limited to text, double, bigint, boolean, timestamp and json (text in
+DuckDB, =jsonb= in Postgres). Every table carries =source_path= and =source_sha256=; record tables carry
+=raw= (the whole record as JSON), so a field not promoted to a column is still queryable.
+** 5.1 Provenance
+| Table | One row per | Key | Main columns |
+|-------+-------------+-----+--------------|
+| =catalog_meta= | catalog | - | key, schema version, built at, pipekit commit, config, counts |
+| =sources= | file read | path | sha256, bytes, reader, status (=ok=, =error=, =skipped=), message |
+** 5.2 Records (from =/data=)
+| Table | One row per | Key | Main columns | Joins |
+|-------+-------------+-----+--------------+-------|
+| =splits= | =split.json= | split key | model, net name, source ONNX sha256, tail sha256, end nodes, equivalence, tool versions, schema | - |
+| =split_cuts= | cut tensor of a split | split key + tensor | producer node, shape | =splits= |
+| =optimize= | =optimize.json= | optimize key | model, level, ratio requested / achieved, synthetic, tag, split key, calibration and probe set keys, DFC version, worker sha256, TF version, times, gates passed, schema | =splits= |
+| =optimize_outputs= | output of an optimize record | optimize key + output index | SNR fp -> quant, native vs FP relative difference, DFC SNR | =optimize= |
+| =compile= | =compile.json= | compile key | model, optimize key, level, ratio, contexts, single-context failed, compiler script, compile seconds, HEF name, HEF sha256, HEF bytes, tag (as stored), DFC version, schema | =optimize= |
+| =calib_sets= | =calib.json= (calibration, probe; later clips) | set key | role, source, shape, preprocessing kind and size, frames sha256 | =optimize= (by set key) |
+| =tags= | entry of a tags file | record key + file | tag | =optimize= |
+** 5.3 Keypoint screens (=kpt_probe= JSONL)
+| Table | One row per | Key | Main columns | Joins |
+|-------+-------------+-----+--------------+-------|
+| =kpt= | result line | optimize key + tool version + source file | status, layout, frames, gate, median / p90 / max px, % of box height, detection (IoU, misses, scores), ratio, synthetic, message | =optimize= |
+| =kpt_groups= | body group of a result | =kpt= key + group | median px (body, ankles, feet, face, hands) | =kpt= |
+A record screened more than once (another tool version, a rerun) keeps every row; the view =v_kpt_latest=
+picks the newest tool version per optimize key.
+** 5.4 Chip sweeps (=chip_pilot.sh= folders; later =bench= records)
+| Table | One row per | Key | From |
+|-------+-------------+-----+------|
+| =chip_sessions= | sweep folder | session id (folder name) | =env.txt=: UTC start / end, host, kernel, HailoRT version, firmware, module serial and part, PCIe BDF / speed / width, CPU model, cores, AVX flags, settings (T, REPS, COOL, IDLE, WARM, SP, AF, PM) |
+| =chip_hefs= | HEF folder | session + folder | =inputs.sha256= (HEF and input sha256), label, drift flag, contexts (=parse_hef.txt=), idle power (=idle_power.txt=), starting temperature (=warmup.csv=) |
+| =chip_runs= | tool x repeat | HEF folder + tool + repeat | =benchmark_<r>.csv= (FPS, hw_only FPS, frames, chip latency, power min / average / max), =run_<r>.csv= (frames, chip and overall latency, power, temperature min / average / max) |
+| =chip_steps= | step | HEF folder + step | =steps.tsv=: UTC start / end, exit code (the windows for joining host or PoE logs) |
+| =chip_counters= | counter file | HEF folder + start / end | =counters_*.txt=: =/proc/stat= cpu line, hailo interrupt line as text; =comparable= false for interrupts in chip mode (the line resets with every opening of the device) |
+Join to the records: =chip_hefs.hef_sha256= = =compile.hef_sha256=; =hef_index.jsonl= is not needed for the join.
+
+* 6. Views
+Portable SQL only (both DuckDB and Postgres): =percentile_cont(0.5) WITHIN GROUP (ORDER BY ...)= for medians,
+no backend-specific functions.
+| View | Content | Answers |
+|------+---------+---------|
+| =v_config= | one row per configuration: model, level, ratio (requested, achieved), tag (D12 rule: optimize tag, else tags file), synthetic, contexts, compile time, keys | the grid's identity |
+| =v_chip_summary= | per HEF: mean and median FPS, spread % between repeats, chip and overall latency, power, idle, temperature start / mean / max, FPS x latency, energy per frame total and above idle | the =chip_read= summary, as SQL |
+| =v_drift= | the drift HEF across the sweep: FPS range, power against temperature (slope) | how much heat alone moves power |
+| =v_kpt_latest= | newest keypoint screen per optimize key | fidelity |
+| =v_fidelity_cost= | =v_config= + =v_kpt_latest= + =v_chip_summary=, real records only | the thesis figure: % of box height against FPS and against energy per frame |
+| =v_h1_within_model= | per model: spread of FPS, latency and power across its configurations against the repeat spread | H1 |
+| =v_h2_contexts= | per HEF: contexts, FPS, FPS x latency | H2 |
+| =v_problems= | orphans, failed steps, context mismatches, unparsed sources | what to fix before trusting a figure |
+Check by construction: on the 2026-12-06 sweep, =v_chip_summary= must equal =chip_read='s summary
+row for row (same files, same formulas).
+
+* 7. What it depends on in the current codebase
+** 7.1 Code it uses as it is
+| Module | Used for | Status |
+|--------+----------+--------|
+| =pipekit.core.settings.load_settings= | =ARTIFACT_ROOT= from the env file | exists |
+| =pipekit.core.hashing= (=sha256_file=, =sha256_json=) | source hashes, catalog key | exists |
+| =pipekit.core.cli.Command= (registry) | =catalog-build= registers like =status=, =reset= | exists |
+| =pipekit.app.WORKFLOWS= | import =pipekit.catalog.commands= to register the command | one line to add |
+| =pipekit.core.logging_config= | logging | exists |
+| =pipekit.models.kpt_eval.KptProbeResult.from_dict= | parse =kpt_probe= lines; rejects unknown keys and wrong schema | exists (0.3.1 optional fields included) |
+| =pipekit.models.calib.CalibSet.from_dict= | parse =calib.json= | exists |
+| =pipekit.models.inference.LAYOUTS= | group names for =kpt_groups= | exists |
+| =capstone_tools.sinks= (pattern, not import) | the output abstraction mirrors =make_sink= / =Column= | pattern only: pipekit must not import =capstone_tools= (bundles ship =setup/pipekit= only) |
+** 7.2 Record models to confirm before writing readers (verify)
+| Record | Model | To confirm |
+|--------+-------+------------|
+| =optimize.json= | =pipekit.models.optimize= (=OptimizeRecord=) | a =from_dict= exists for schemas 1-3; field names of outputs, gates, probe set, calibration set, times |
+| =compile.json= | =pipekit.models.compile.CompileRecord= | a =from_dict=; =files= layout (HEF name -> sha256, bytes), =facts= keys (=contexts_source=, =partitions_selected=) |
+| =split.json= | =pipekit.models.split_record= | =from_dict=; =cut_tensors= entries (={tensor, producer_node, producer_op, shape}=); equivalence field |
+| tags file | =pipekit/config/tags_*.yaml= | plain mapping record key -> tag |
+Rule: where a model has =from_dict=, the reader uses it (a record that the pipeline itself would reject is
+reported, not half-loaded); where it has none, the reader reads the JSON and checks the =schema= field against
+a known list, recording unknown versions as =skipped=.
+** 7.3 Code to move or add first
+| Change | Where | Why |
+|--------+-------+-----|
+| move =read_csv_row=, =parse_contexts=, =parse_idle= (and an =env.txt= parser) out of =capstone_tools/chip_read.py= | =pipekit/hailo/cli_output.py= (new) | one parser for =chip_read=, the catalog and later =bench=; =chip_read= imports them (as =kpt_probe= imports =pipekit.eval=) |
+| table specs: =ColumnSpec=, =TableSpec= (name, type, nullable, doc, primary key, foreign keys), schema version | =pipekit/models/catalog.py= (new) | schemas in =models/= (code convention) |
+| readers, checks, build, views (SQL files) | =pipekit/catalog/= (new package): =readers.py=, =checks.py=, =build.py=, =views/*.sql=, =commands.py= | logic apart from schemas |
+| outputs | =pipekit/catalog/sinks.py=: =DuckDBSink=, =ParquetSink=; =PostgresSink= later | backend-neutral build |
+| lazy imports | =duckdb= and =pyarrow= imported inside the sinks only | the edge imports =pipekit= without them (import audit, edge plan 7.4) |
+** 7.4 Environment
+| Where | Packages | Note |
+|-------+----------+------|
+| VM 102, build | =duckdb=, =pyarrow=, =PyYAML=; pipekit from =setup/= | a separate =analysis= env with uv (egress briefly on), so =torch-cuda= stays as it is (decide: or add to =torch-cuda=) |
+| Mac Studio, analysis | =duckdb=, =pandas=, =pyarrow=, =matplotlib=, =jupyterlab= | reads a copied catalog directory; no pipekit, no =/data= |
+| not needed anywhere in the catalog | DFC, HailoRT, torch, ONNX, OpenCV | C6 |
+** 7.5 Data it depends on
+| Source | Where today | Note |
+|--------+-------------+------|
+| split, optimize, compile, calib / probe records | =/data/{splits,optimized,compiled,calib,probe}/= | marker-last: a directory without its marker is skipped, as every pipekit consumer does |
+| keypoint screens | =~/dfc-test/kpt/*_grid.jsonl= on VM 102 | outside =/data= (=kpt_probe= writes nothing under =ARTIFACT_ROOT=); listed in the catalog config |
+| chip sweeps | =VM103:~/bench/sweep/out_<UTC>/= | copied to VM 102 after the sweep (decide: =/data/chip_pilot/out_<UTC>/=), sha256 checked |
+| tags files | =pipekit/config/tags_*.yaml= | in the repository |
+| =hef_index.jsonl= | =~/dfc-test/hef_index.jsonl= | not needed for joins; read as provenance of the run list if present |
+
+* 8. Postgres later
+| Step | How |
+|------+-----|
+| schema | DDL generated from the same =TableSpec=s (json -> =jsonb=, timestamps with time zone) |
+| load | =COPY= from the Parquet files of one catalog, inside one transaction; the catalog key recorded in a =catalogs= table |
+| freeze | the insert-only roles and trigger guard of =capstone_db_setup.org= apply unchanged |
+| identity | the catalog's =chip_sessions= (and later =bench= identity blocks) map to that design's =environment=; =compile= + =optimize= to =model_build=; chip and bench rows to =eval_run=; =kpt= and later =bench-eval= to =fidelity= |
+| what changes in the 2026-11-10 design | =model_build= splits into =optimize= and =compile=; contexts, module serial, tags, ratio achieved, keypoint % of box height become columns |
+The catalog is the place where the columns get settled; Postgres then needs a host and a copy, not a schema
+written ahead of the data.
+
+* 9. Tests
+| Test | What |
+|------+------|
+| fixtures | one real record of each type, one =kpt= JSONL line per model family, one short chip folder, copied into =tests/fixtures/catalog/= |
+| readers | each fixture -> the expected rows; a damaged file -> =sources.status= =error=, the build continues |
+| key | the same fixtures give the same catalog key; one changed byte gives another |
+| checks | an orphan compile, a duplicate key, a contexts mismatch are reported |
+| views | =v_chip_summary= on the fixture equals =chip_read='s summary for the same folder |
+| portability | every view parses in DuckDB (and, later, in Postgres) |
+
+* 10. Order of work
+1. Confirm the record models (7.2).
+2. =pipekit/hailo/cli_output.py=; =chip_read= switched to it, its output unchanged.
+3. =models/catalog.py=, readers for records and keypoints, DuckDB and Parquet outputs, checks, =catalog-build=.
+4. Chip readers; =v_chip_summary= checked against =chip_read= on the 2026-12-06 sweep.
+5. The remaining views; first notebook: the grid and the fidelity-cost scatter.
+6. Later: bench records (route A) as a reader into the same chip tables plus identity; clips and evaluation
+   tables when those workflows exist; =PostgresSink=.
+
+* 11. Open
+- [ ] (decide) Catalog location (=/data/analysis/catalogs/=).
+- [ ] (decide) Build environment: new =analysis= env or packages added to =torch-cuda=.
+- [ ] (decide) Where the copied chip sweeps live on VM 102.
+- [ ] (verify) Record models of 7.2.
+- [ ] Review of tables and views; then code.
+
+* Change Log
+- 2026-12-06: first version.
