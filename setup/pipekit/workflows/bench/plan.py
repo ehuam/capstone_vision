@@ -5,6 +5,9 @@ one model should not run back to back); the seed is not in the key.
 
     python -m pipekit bench-plan --ledger L --env pipekit/envs/ws.env --target pipekit/targets/edgesim.yaml \
         --probe yolov8n_pose_640=a890e2e06847bd58 ... [--model M] [--record K] [--modes single,pipelined,paced]
+    python -m pipekit bench-plan --ledger L --env ... --target ... --spec pipekit/config/videos/turns_demo.yaml
+        (video: the spec's compile records, mode clip on each model's clip; probe sets from the spec's models
+        config; cooldown and idle 0)
 
 Tag rule (as the catalog): the compile record's tag, else the optimize record's, else the tags file.
 """
@@ -51,8 +54,11 @@ def bench_inputs(c: Contract, artifact_root: Path) -> List[str]:
     tail = comp["tail"]["path"]
     sdir = Path(tail).parent.as_posix()
     probe = f"probe/{p['probe_set']}"
-    return [f"{cdir}/compile.json", f"{cdir}/{hef}", f"{sdir}/split.json", tail,
-            f"{probe}/calib.json", f"{probe}/frames.npy"]
+    out = [f"{cdir}/compile.json", f"{cdir}/{hef}", f"{sdir}/split.json", tail,
+           f"{probe}/calib.json", f"{probe}/frames.npy"]
+    if p.get("clip_set"):
+        out += [f"clips/{p['clip_set']}/calib.json", f"clips/{p['clip_set']}/frames.npy"]
+    return out
 
 
 def _tag(rec: CompileRecord, root: Path, tags: Dict[str, str]) -> str:
@@ -67,12 +73,14 @@ def _tag(rec: CompileRecord, root: Path, tags: Dict[str, str]) -> str:
 class BenchScheduler(Scheduler):
     def __init__(self, artifact_root: Path, platform: str, probes: Dict[str, str], models: List[str] = (),
                  records: List[str] = (), modes: Optional[List[str]] = None, include_synthetic: bool = False,
-                 tags: Optional[Dict[str, str]] = None, seed: int = 0, overrides: Optional[dict] = None):
+                 tags: Optional[Dict[str, str]] = None, seed: int = 0, overrides: Optional[dict] = None,
+                 clips: Optional[Dict[str, str]] = None):
         self.root, self.platform, self.probes = artifact_root, platform, dict(probes)
         self.models, self.records = set(models), set(records)
         self.modes = list(modes or MODES)
         self.include_synthetic, self.tags, self.seed = include_synthetic, dict(tags or {}), seed
         self.overrides = dict(overrides or {})
+        self.clips = dict(clips or {})                  # model -> clip set (mode clip)
 
     def contracts(self) -> List[Contract]:
         out, found, skipped = [], set(), 0
@@ -93,9 +101,11 @@ class BenchScheduler(Scheduler):
                 "platform": self.platform,
                 "decoder": decoder_for(rec.model_name),
                 "modes": self.modes,
+                **({"clip_set": self.clips[rec.model_name]} if "clip" in self.modes else {}),
                 **self.overrides,
             })
-            label = f"{rec.model_name}_L{rec.opt_level}_r{rec.ratio_requested:g}_{rec.record_key[:8]}_bench"
+            label = (f"{rec.model_name}_L{rec.opt_level}_r{rec.ratio_requested:g}_{rec.record_key[:8]}_bench"
+                     + ("_clip" if "clip" in self.modes else ""))
             out.append(Contract("bench", BENCH_STAGES, p.to_params(), label, BENCH_REQUIRES,
                                 _tag(rec, self.root, self.tags)))
         if missing := self.records - found:
@@ -124,8 +134,9 @@ class BenchPlanCommand(PlanCommand):
         super().add_arguments(parser)
         parser.add_argument("--env", type=Path, required=True)
         parser.add_argument("--target", type=Path, required=True, help="edge target; its name is the platform")
-        parser.add_argument("--probe", action="append", default=[], metavar="MODEL=SET_KEY", required=True,
-                            help="probe set per model, repeatable")
+        parser.add_argument("--probe", action="append", default=[], metavar="MODEL=SET_KEY",
+                            help="probe set per model, repeatable (not with --spec)")
+        parser.add_argument("--spec", type=Path, help="video spec: its records, mode clip on each model's clip")
         parser.add_argument("--model", action="append", default=[], help="repeatable; default: all")
         parser.add_argument("--record", action="append", default=[], help="compile key, repeatable")
         parser.add_argument("--modes", default=",".join(MODES), help=f"comma separated subset of {','.join(MODES)}")
@@ -136,6 +147,8 @@ class BenchPlanCommand(PlanCommand):
                             help="override a bench param (numbers as JSON), e.g. window_s=10; changes the key")
 
     def scheduler(self, args: argparse.Namespace) -> Scheduler:
+        if args.spec:
+            return _spec_scheduler(args)
         tags = {}
         if args.tags:
             import yaml
@@ -149,3 +162,34 @@ class BenchPlanCommand(PlanCommand):
             [m.strip() for m in args.modes.split(",") if m.strip()],
             args.include_synthetic, tags, args.seed, overrides,
         )
+
+
+def _spec_scheduler(args: argparse.Namespace) -> Scheduler:
+    """the video spec's configurations, mode clip on the clip of each model's input (clip-plan ran first)"""
+    import yaml
+    from pipekit.models.video import load_spec
+    from pipekit.workflows.video.core import find_clip
+    from pipekit.workflows.video.plan import model_input, model_of
+    from pipekit.workflows.video.stages import model_path
+    from pipekit.core.hashing import sha256_file
+
+    settings = load_settings(args.env)
+    root, spec = settings.artifact_root, load_spec(args.spec)
+    models = (yaml.safe_load(Path(spec.models_config).read_text()) or {}).get("models") or {}
+    det_sha = sha256_file(model_path(str(spec.detector["onnx"]), settings.model_cache))
+    rng = None if spec.range == "all" else [float(spec.range["start_s"]), float(spec.range["end_s"])]
+    probes, clips, records = {}, {}, []
+    for c in spec.configs:
+        model = model_of(root, c.compile)
+        kind, size, extra = model_input(root, models[model])
+        if kind == "topdown_crop":
+            extra = {**extra, "detector_sha256": det_sha}
+        probes[model] = str(models[model]["probe_set"])
+        clips[model] = find_clip(root, spec.take, spec.camera, kind, size, rng, extra)
+        records.append(c.compile)
+    target = load_target(args.target)
+    if target.name != spec.platform:
+        raise ValueError(f"target {target.name} != spec platform {spec.platform}")
+    overrides = {"cooldown_s": 0.0, "idle_s": 0.0, **{k: json.loads(v) for k, v in _pairs(args.set, "--set").items()}}
+    return BenchScheduler(root, target.name, probes, records=records, modes=["clip"], tags=None,
+                          seed=args.seed, overrides=overrides, clips=clips)

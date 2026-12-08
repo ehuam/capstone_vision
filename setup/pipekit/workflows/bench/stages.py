@@ -8,6 +8,8 @@ RUN      cooldown; idle chip power (no network loaded); then the HEF is configur
          warm-up (discarded), T1 window, T2 window, back to back. Per-frame timestamps to npz; the probe
          frames' cut tensors (float16: a YOLO frame's nine float32 cuts are ~4 MB) and keypoints kept from
          the first single T1 pass. Power is stopped in a finally.
+         Mode clip: every clip frame once (single, T1), keypoints and boxes of all frames to
+         keypoints_clip.npz (with the clip's frame numbers); no cut tensors; cooldown and idle skipped when 0.
 RECORD   bench/<model>/<record_key>/ ... bench.json last; outputs.json
 
 hailo_platform and onnxruntime are imported when RUN starts, so VM 102 can import this module (planning).
@@ -94,6 +96,11 @@ class ResolveBench(Stage):
         cuts = {k: list(v) for k, v in split_cuts(split).items()}
         pdir = root / "probe" / p.probe_set
         probe = verify_probe(pdir)                                    # re-hashes frames.npy
+        clip_frames = clip = None
+        if p.clip_set:
+            cdir = root / "clips" / p.clip_set
+            clip = verify_probe(cdir).to_dict()                       # same format and check as a probe set
+            clip_frames = cdir / "frames.npy"
 
         identity = {**collect(ctx.work_dir), "sensors": sensors()}
         log = ctx.work_dir / "parse_hef.txt"
@@ -112,7 +119,7 @@ class ResolveBench(Stage):
         tel.environment_id = identity["environment_id"]
         tel.seconds = round(time.monotonic() - t0, 2)
         return BenchInputs(p, comp.to_dict(), split, hef, tail, pdir / "frames.npy", probe.to_dict(), cuts,
-                           identity, log, contexts, notes)
+                           identity, log, contexts, notes, clip_frames, clip)
 
 
 def _tail_session(path: Path, threads: int):
@@ -141,7 +148,10 @@ class RunBench(Stage):
         time.sleep(p.cooldown_s)
         cooldown["utc_end"] = utc_ms()
         tel.current = "idle"
-        idle = {"utc_start": utc_ms(), **idle_power(p.idle_s, p.sampling_period_us, p.averaging)}
+        if p.idle_s > 0:
+            idle = {"utc_start": utc_ms(), **idle_power(p.idle_s, p.sampling_period_us, p.averaging)}
+        else:
+            idle = {"utc_start": utc_ms(), "skipped": True}
         idle["utc_end"] = utc_ms()
         tel.idle_w = idle.get("avg_w")
 
@@ -154,6 +164,27 @@ class RunBench(Stage):
                 raise ValueError(f"HEF input {list(chip.input_shape)} != probe frames {list(frames.shape[1:])}")
             describe = chip.describe()
             for mode in p.modes:
+                if mode == "clip":
+                    clip = np.load(data.clip_frames, mmap_mode="r")
+                    if tuple(clip.shape[1:]) != tuple(chip.input_shape):
+                        raise ValueError(f"clip frames {list(clip.shape[1:])} != HEF input {list(chip.input_shape)}")
+                    tel.current = "clip/warmup"
+                    run_window(chip, host, clip, WindowSpec("single", "warmup", p.warmup_s))
+                    tel.current = "clip/T1"
+                    w = run_window(chip, host, clip, WindowSpec("single", "clip", 3600.0, frames=len(clip)),
+                                   keep=len(clip), keep_cuts=False)
+                    if len(w.t["idx"]) != len(clip):
+                        raise RuntimeError(f"clip window ran {len(w.t['idx'])} of {len(clip)} frames")
+                    np.savez(out / "timings_single_clip.npz", **w.t)
+                    _, kp_arr = kept_arrays(w)
+                    kp_arr["frame"] = np.asarray([int(it["frame"]) for it in data.clip["items"]], np.int64)
+                    np.savez(out / "keypoints_clip.npz", **kp_arr)
+                    files["timings_single_clip.npz"] = out / "timings_single_clip.npz"
+                    files["keypoints_clip.npz"] = out / "keypoints_clip.npz"
+                    windows.append({**summarize(w), "mode": "clip"})
+                    run_windows.append({"step": "clip", "utc_start": w.utc_start, "utc_end": w.utc_end})
+                    tel.windows_done += 1
+                    continue
                 specs = {
                     "single": dict(seconds=120.0, frames=p.single_frames),
                     "pipelined": dict(seconds=p.window_s, depth=p.depth),
@@ -204,6 +235,8 @@ class RecordBench(Stage):
             "hailort": ident["hailo"].get("cli_version"),
             "environment_id": ident["environment_id"],
         }
+        if inp.clip is not None:                                     # absent otherwise: probe records keep their keys
+            key_inputs["clip_frames_sha256"] = inp.clip["frames_sha256"]
         facts = {n: file_fact(f) for n, f in data.files.items()}
         record = BenchRecord(
             schema=BENCH_RECORD_SCHEMA,

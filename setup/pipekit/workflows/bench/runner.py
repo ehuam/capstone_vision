@@ -68,13 +68,15 @@ class Host:
         feeds = {n: np.ascontiguousarray(cuts[n], dtype=np.float32) for n in self.tail_inputs}
         return cuts, self.sess.run(None, feeds)
 
-    def decode(self, y: Sequence[np.ndarray]) -> Tuple[np.ndarray, int]:
+    def decode(self, y: Sequence[np.ndarray]) -> Tuple[np.ndarray, int, np.ndarray]:
+        """keypoints (K, 3) of the best person, people found, its box (x1, y1, x2, y2; NaN for crops / none)"""
+        nobox = np.full(4, np.nan, np.float32)
         if self.decoder == "simcc":
-            return simcc_decode(y[0][0], y[1][0], self.input_hw), 1
+            return simcc_decode(y[0][0], y[1][0], self.input_hw), 1, nobox
         people = yolo_pose_decode(y[0][0], self.conf, self.iou)
         if not people:
-            return np.full((YOLO_KPTS, 3), np.nan, np.float32), 0
-        return people[0].keypoints, len(people)
+            return np.full((YOLO_KPTS, 3), np.nan, np.float32), 0, nobox
+        return people[0].keypoints, len(people), np.asarray(people[0].box, np.float32)
 
 
 @dataclass(frozen=True)
@@ -100,7 +102,7 @@ class Window:
     temp_start: Optional[Dict[str, Any]]
     temp_end: Optional[Dict[str, Any]]
     power: Optional[Dict[str, Any]]
-    kept: List[Tuple[int, Dict[str, np.ndarray], np.ndarray, int]]     # (idx, cuts, keypoints, people)
+    kept: List[Tuple[int, Dict[str, np.ndarray], np.ndarray, int, np.ndarray]]   # (idx, cuts, kpts, people, box)
     late: int = 0                                                      # paced: releases after their target
 
 
@@ -112,22 +114,22 @@ def _safe(fn: Callable[[], Dict[str, Any]]) -> Dict[str, Any]:
 
 
 def run_window(chip, host: Host, frames: np.ndarray, spec: WindowSpec, power: bool = False, keep: int = 0,
-               counters: Callable[[], Dict[str, Any]] = read_counters,
+               keep_cuts: bool = True, counters: Callable[[], Dict[str, Any]] = read_counters,
                clock: Callable[[], int] = time.monotonic_ns, sleep: Callable[[float], None] = time.sleep) -> Window:
     n = len(frames)
     rows: Dict[str, List[int]] = {c: [] for c in COLUMNS}
-    kept: List[Tuple[int, Dict[str, np.ndarray], np.ndarray, int]] = []
+    kept: List[Tuple[int, Dict[str, np.ndarray], np.ndarray, int, np.ndarray]] = []
     late = 0
 
     def host_side(i: int, outs, t_release: int, t_send: int, t_chip: int) -> None:
         cuts, y = host.tail(outs)
         t_tail = clock()
-        kp, people = host.decode(y)
+        kp, people, box = host.decode(y)
         t_dec = clock()
         for c, v in zip(COLUMNS, (i, t_release, t_send, t_chip, t_tail, t_dec)):
             rows[c].append(v)
         if len(kept) < keep:
-            kept.append((i, cuts, kp, people))
+            kept.append((i, cuts if keep_cuts else {}, kp, people, box))
 
     c0, temp0 = counters(), _safe(chip.temperature) if power else None
     utc0, pw = utc_ms(), None
@@ -223,11 +225,12 @@ def summarize(w: Window) -> Dict[str, Any]:
 
 
 def kept_arrays(w: Window) -> Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray]]:
-    """the kept frames -> (probe_cut.npz arrays, keypoints_probe.npz arrays), one row per frame"""
+    """the kept frames -> (cut tensors, keypoints arrays), one row per frame; cuts {} when not kept"""
     if not w.kept:
         return {}, {}
     idx = np.asarray([k[0] for k in w.kept], np.int64)
     cuts = {name: np.concatenate([k[1][name] for k in w.kept]) for name in w.kept[0][1]}
     kps = np.stack([k[2] for k in w.kept]).astype(np.float32)
     people = np.asarray([k[3] for k in w.kept], np.int64)
-    return {"idx": idx, **cuts}, {"idx": idx, "keypoints": kps, "people": people}
+    box = np.stack([k[4] for k in w.kept]).astype(np.float32)
+    return ({"idx": idx, **cuts} if cuts else {}), {"idx": idx, "keypoints": kps, "people": people, "box": box}
