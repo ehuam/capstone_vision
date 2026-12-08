@@ -25,7 +25,7 @@ def _dot_frame(x, y):
 
 
 def _centre(img):
-    ys, xs = np.nonzero(img[..., 0] > 60)
+    ys, xs = np.nonzero(img[..., 0] > 200)            # dot 255; letterbox pad is 114, background 0
     return np.array([xs.mean(), ys.mean()])
 
 
