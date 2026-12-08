@@ -18,4 +18,6 @@ render:
   size: [1920, 1080]
   encoder: libx264
   crf: 18
-  stills_s: []
+  stills_s: []                              # extra stills (seconds); one is always taken mid end still
+  still_pct_box: 0.5                        # end still: FP32 trace joint moves less than this % of box height per frame
+  spike_pct_box: 1.0                        # spike: an INT8 trace-joint step above this % of box height in the end still
