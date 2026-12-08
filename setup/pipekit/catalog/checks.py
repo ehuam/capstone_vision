@@ -13,6 +13,13 @@ nothing here raises on bad data. The build writes the result as the checks table
     script_drift    error                       an optimize record's fields differ from its own script
     manifest        error / info                a sweep folder that fails its MANIFEST.sha256 (info: none)
     steps           warning                     a chip_pilot.sh step with a non-zero exit code
+    bench           warning / info              T2 and T1 FPS of one mode differ by more than T2_T1_TOL_PCT
+                                                (noise or measurement disturbance); a T2 window without a
+                                                power reading (warning); paced late releases (info: saturated
+                                                when more than 10 % of frames, the model is slower than the pace)
+    edgecheck       warning                     an edgecheck verdict other than pass
+    observer        warning                     an observer CSV with rows that did not parse
+Bench records also feed the contexts check: their parse-hef count is a chip count like the sweep's.
 """
 from __future__ import annotations
 
@@ -24,6 +31,8 @@ from pipekit.core.hashing import sha256_json
 from pipekit.models.catalog import TABLES, row_for
 
 SEVERITY_ORDER = {"error": 0, "warning": 1, "info": 2}
+T2_T1_TOL_PCT = 5.0     # 2026-12-08: host-bound YOLO n / s swing up to 9 % both ways between T1 and T2 (noise);
+                        # chip-bound models agree within 0.03 %
 
 
 def _check(severity: str, kind: str, table: str | None, subject: Any, message: str) -> dict:
@@ -73,7 +82,7 @@ def check_keys(rows: dict, superseded: dict[str, dict[str, str]] | None = None) 
 def check_contexts(rows: dict) -> list[dict]:
     """C10: the chip's parse-hef count is the truth; the record and the re-parsed log are cross-checks."""
     chip = defaultdict(set)
-    for h in rows["chip_hefs"]:
+    for h in rows["chip_hefs"] + (rows.get("bench") or []):
         if h["hef_sha256"] and h["contexts"] is not None:
             chip[h["hef_sha256"]].add(h["contexts"])
     out = []
@@ -112,10 +121,43 @@ def check_chip(rows: dict) -> list[dict]:
     return out
 
 
+def check_edge(rows: dict) -> list[dict]:
+    out = []
+    by: dict[tuple, dict] = defaultdict(dict)
+    for w in rows.get("bench_windows") or []:
+        by[(w["bench_key"], w["mode"])][w["level"]] = w
+    for (key, mode), lv in sorted(by.items()):
+        t1, t2 = lv.get("T1"), lv.get("T2")
+        if t1 and t2 and t1["fps"] and t2["fps"]:
+            d = (t2["fps"] - t1["fps"]) * 100.0 / t1["fps"]
+            if abs(d) > T2_T1_TOL_PCT:
+                out.append(_check("warning", "bench", "bench_windows", f"{key}/{mode}",
+                                  f"T2 FPS {t2['fps']:.2f} vs T1 {t1['fps']:.2f} ({d:+.1f} %): run-to-run noise "
+                                  f"or measurement disturbance"))
+        if t2 and (t2["power_error"] or t2["power_avg_w"] is None):
+            out.append(_check("warning", "bench", "bench_windows", f"{key}/{mode}/T2",
+                              f"no power reading: {t2['power_error'] or 'missing'}"))
+        for level, w in sorted(lv.items()):
+            late, frames = w["late_releases"] or 0, w["frames"] or 0
+            if late:
+                what = "saturated: the model is slower than the pace" if late * 10 > frames else "late releases"
+                out.append(_check("info", "bench", "bench_windows", f"{key}/{mode}/{level}",
+                                  f"{late} of {frames} releases late ({what})"))
+    for e in rows.get("edgechecks") or []:
+        if e["verdict"] != "pass":
+            out.append(_check("warning", "edgecheck", "edgechecks", e["edgecheck_key"],
+                              f"verdict {e['verdict']} on {e['platform']}: {e['not_passed']}"))
+    for s in rows.get("observer_sessions") or []:
+        if s["bad_rows"]:
+            out.append(_check("warning", "observer", "observer_sessions", s["observer_file"],
+                              f"{s['bad_rows']} row(s) did not parse"))
+    return out
+
+
 def run_checks(rows: dict, superseded: dict[str, dict[str, str]] | None = None) -> list[dict]:
     """Every check, sorted by severity, kind and subject; identical inputs give identical output."""
     found = (check_sources(rows) + check_keys(rows, superseded) + check_contexts(rows) + check_script_drift(rows)
-             + check_chip(rows))
+             + check_chip(rows) + check_edge(rows))
     uniq = {c["check_id"]: c for c in found}
     return sorted(uniq.values(), key=lambda c: (SEVERITY_ORDER[c["severity"]], c["kind"], c["subject"] or ""))
 
