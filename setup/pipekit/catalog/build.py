@@ -2,7 +2,8 @@
 catalog-build: read every record and sweep, check them, and write one content-addressed catalog.
 
     1 resolve   the catalog config (pipekit/config/catalog.yaml) and ARTIFACT_ROOT (--env)
-    2 read      records, tags, keypoint screens, chip sweeps (pipekit.catalog.readers); every file hashed
+    2 read      records, tags, keypoint screens, chip sweeps, edgecheck and bench records (with their npz
+                timings), host observer CSVs (pipekit.catalog.readers); every file hashed
     3 check     pipekit.catalog.checks
     4 key       sha256 of {CATALOG_SCHEMA, code sha256, sorted (path, sha256) of every source}, first 16 hex
     5 write     <out_root>/.staging-<key>-<pid>/: catalog.duckdb (tables + views), parquet/<table>.parquet,
@@ -31,7 +32,8 @@ from pipekit.core.logging_config import get_logger
 from pipekit.models.catalog import CATALOG_SCHEMA, TABLES, row_for
 
 from .checks import run_checks, summary
-from .readers import Collector, read_chip_session, read_kpt, read_records, read_tags
+from .readers import (Collector, read_chip_session, read_edge, read_kpt, read_observers, read_records,
+                      read_tags)
 
 logger = get_logger(None, __name__)
 
@@ -42,6 +44,7 @@ CODE_FILES = (                      # what decides the catalog's content besides
     _PKG / "readers.py", _PKG / "checks.py", _PKG / "sinks.py", _PKG / "build.py", _PKG / "views.sql",
     _PKG.parent / "hailo" / "cli_output.py", _PKG.parent / "hailo" / "model_script.py",
     _PKG.parent / "hailo" / "dfc_log.py",
+    _PKG.parent / "models" / "bench.py", _PKG.parent / "models" / "edgecheck.py",
 )
 
 
@@ -52,17 +55,19 @@ class CatalogConfig:
     kpt_jsonl: list[str] = field(default_factory=list)       # globs
     chip_sweeps: list[str] = field(default_factory=list)     # globs of sweep folders
     tags: list[str] = field(default_factory=list)            # globs of tags files
+    observers: list[str] = field(default_factory=list)       # globs of host_observer.sh CSVs
 
     @classmethod
     def from_dict(cls, raw: dict, artifact_root: Path, base: Path) -> "CatalogConfig":
         """raw: the YAML mapping; relative globs are taken from base (the directory the command runs in)."""
-        unknown = set(raw) - {"out_root", "kpt_jsonl", "chip_sweeps", "tags"}
+        unknown = set(raw) - {"out_root", "kpt_jsonl", "chip_sweeps", "tags", "observers"}
         if unknown:
             raise ValueError(f"catalog config: unknown keys {sorted(unknown)}")
         as_list = lambda v: [str(x) for x in (v or [])]
         out = Path(os.path.expanduser(str(raw.get("out_root") or Path(artifact_root) / "analysis" / "catalogs")))
         return cls(Path(artifact_root), out if out.is_absolute() else base / out,
-                   as_list(raw.get("kpt_jsonl")), as_list(raw.get("chip_sweeps")), as_list(raw.get("tags")))
+                   as_list(raw.get("kpt_jsonl")), as_list(raw.get("chip_sweeps")), as_list(raw.get("tags")),
+                   as_list(raw.get("observers")))
 
     def expand(self, patterns: list[str], base: Path, dirs: bool = False) -> list[Path]:
         found = set()
@@ -76,7 +81,8 @@ class CatalogConfig:
 
     def to_dict(self) -> dict:
         return {"artifact_root": str(self.artifact_root), "out_root": str(self.out_root),
-                "kpt_jsonl": self.kpt_jsonl, "chip_sweeps": self.chip_sweeps, "tags": self.tags}
+                "kpt_jsonl": self.kpt_jsonl, "chip_sweeps": self.chip_sweeps, "tags": self.tags,
+                "observers": self.observers}
 
 
 @dataclass
@@ -101,6 +107,8 @@ def collect(cfg: CatalogConfig, base: Path) -> Collector:
     read_kpt(cfg.expand(cfg.kpt_jsonl, base), col)
     for folder in cfg.expand(cfg.chip_sweeps, base, dirs=True):
         read_chip_session(folder, col)
+    read_edge(cfg.artifact_root, col)
+    read_observers(cfg.expand(cfg.observers, base), col)
     return col
 
 
