@@ -1,0 +1,115 @@
+#+TITLE: Skeleton videos for the presentation: plan and decisions (clip, reference, chip keypoints, render)
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-12-08 Tue>
+#+FILETAGS: :plan:video:render:clip:reference:bench:jitter:presentation:pipekit:
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+Status: *plan agreed 2026-12-08; no code yet.* What the videos show, how they are built, and why each choice was
+made. Builds on [[file:claude/remaining_work_plan_2026-12-05.org]] (W1, W2, W4, W9),
+[[file:claude/edge_benchmark_vm103_plan.org]] (section 8, clips), [[file:claude/catalog_design.org]] (jitter,
+per-frame data), the bench results [[file:claude/edge_bench_results_2026-12-07.org]] and the session log
+[[file:claude/session_log_2026-12-07_02.org]].
+
+* 1. Purpose
+Open the presentation (2026-12-10) with the dancer turning, FP32 and INT8 skeletons on the same frames, so the
+audience sees (a) where quantization breaks keypoints, (b) a configuration where it does not, (c) how the models
+react to turns, and (d) jitter while the dancer stands still. The video must explain itself: what take, which
+models, which records, and the evaluation metrics live, without anyone reconstructing how it was made.
+
+* 2. Decisions and reasons
+| # | Decision | Why |
+|---+----------+-----|
+| V1 | One whole take: eval_01 take 2 (=eval_01_T02_turns_20261204T052437Z=, the kept attempt in =eval_01_takes.txt=), front camera | turns move the body through back-facing views (where keypoints fail first); the whole take holds still, sway, basics, an isolated right and left turn, a natural run with turns, and the end still (jitter baseline); facing F puts the front camera square to the dancer |
+| V2 | The take is a parameter of a spec file; every step is a keyed workflow | another take (take 7 is the same move and facing) is one line; only what changed is rebuilt; the video names its inputs |
+| V3 | Three configurations: RTMPose-m 8-bit L1 (=997477f1a9ed6cca=), RTMPose-m 16-bit depthwise L1 (=65bdea7f654b45ff=), YOLOv8s L4 r0.3 (=109c416a27158214=) | the strongest contrast (probe frames: 57 px vs 5 px median error), a configuration with no visible change (16-bit depthwise), and the bottom-up model family; YOLOv8s L4 r0.3 is the YOLO configuration closest to FP32 (0.58 % of box height) |
+| V4 | INT8 keypoints from the chip (VM 103), not the DFC emulator | the thesis is about the hardware; VM 102 prepares a bundle (clip + contracts), VM 103 runs it and returns results, VM 102 ingests: the same path as the bench |
+| V5 | Render on VM 102 as a workflow; the Mac pulls the MP4 | every input already lives on VM 102 (take, clips, references, chip keypoints); rendering is decode + draw + encode (minutes on the CPU; =libx264=, =h264_nvenc= available); pulling 100 MB beats pushing gigabytes; the render is keyed and reproducible |
+| V6 | Overlay: INT8 drawn over FP32 in one panel per configuration (three panels) | the error is the gap between two skeletons in one image; separate FP32 / INT8 panels (six) would be smaller and need comparing across pictures |
+| V7 | Each panel compares a model with its own FP32 | the models give different keypoints: RTMPose Halpe-26 (feet included), YOLO COCO-17 (no feet); within a panel the joints always match; across models only the 17 COCO body points are common |
+| V8 | Top-down crops from the same FP32 detector as calib-select (=yolov8m-pose.onnx=, 640, conf 0.5, IoU 0.45) | consistency with the calibration and probe sets; FP32 and INT8 see identical crops (D2), so differences come from quantization; a frame without a detection keeps the previous box (=box_source: carried=, counted) |
+| V9 | YOLO finds the person itself | that is how the model works; an INT8 miss or a shifted box is part of what it shows; drawn as "no person" for the side that missed |
+| V10 | One trace joint: the right ankle | jitter is measured while the dancer stands still; the ankle does not move with breathing or posture shifts, so its motion in the end still is the model's, not the dancer's; the ankles also move most in the turns. The spec takes a list for later |
+| V11 | Live information in the video: take header, per-panel metrics, provenance footer | the video explains itself (section 5); the same numbers go to =render.json= for the slides |
+| V12 | Move labels (still, turn right ...) not shown | move detection (segmentation, W3) is a separate project; the header shows time and frame |
+| V13 | Keypoints stored as npz for both FP32 and chip | the bench already writes npz; Parquet per =PER_FRAME= comes with the evaluation workflow (W8) |
+| V14 | Chip keypoints in a new =clip= bench mode: each clip frame once, one frame in flight, T1 only, no cooldown or idle | keypoints are the goal; latency on 1,794 continuous frames comes as a bonus (the probe sets are 32 frames, cycled) |
+
+* 3. The take (facts)
+| Item | Value |
+|------+-------|
+| folder | =/data/corpus/evaluation/eval_01_T02_turns_20261204T052437Z/front/= |
+| frames | 1,794 RGB (6 skipped to the first I-frame), 30.0 fps, span 59.77 s, 0 gaps |
+| per frame (=rgb.csv=) | =idx= (= decoded frame number), =seq=, =ts_host=, =ts_dev=, =bytes=, =frame_type= |
+| rotation | =cw= (upright 720 x 1280) |
+| danced | still, sway, 2 half basics, still, turn right, still, turn left, still, half basic, turn right, turn left, half basic, then the end still (eval_01 session file) |
+Jitter velocity uses =ts_dev= (device time), so a dropped frame cannot pass as zero motion.
+
+* 4. Workflows
+| # | Command | Runs on | One contract per | Record |
+|---+---------+---------+------------------+--------|
+| 1 | =clip-plan --spec= | VM 102 | take x camera x model input (256x192 crop, 640x640 letterbox) | =clips/<key>/= (=frames.npy=, =calib.json=, role =clip=); =boxes/<key>/boxes.json= (detector per frame, shared by top-down inputs) |
+| 2 | =ref-plan --spec= | VM 102 | clip x FP32 model | =refs/<model>/<key>/= (=keypoints.npz=, =ref.json=) |
+| 3 | =bench-plan --modes clip --clip MODEL=SET= | VM 103 (bundle) | HEF x platform x clip | =bench/<model>/<key>/keypoints_clip.npz= + timings |
+| 4 | =render-plan --spec= | VM 102 | spec x the keys of every record it reads | =renders/<name>/<key>/= (=video.mp4=, =render.json=, stills) |
+Reused code: =decode.iter_frames=, =prep.letterbox= / =topdown_crop=, =detect.PersonDetector=, =store.write_set=
+(=ROLE_DIRS= gains ="clip": "clips"=), =onnx_pose.load_model= with =ModelSpec= from =optimize_calib01.yaml=, the
+bench's =Host= / =HailoChip=. New shared module =pipekit/eval/frame_map.py= (numpy): model pixels -> upright frame
+(letterbox: =(p - pad) / scale=; crop: the inverse of =topdown_crop='s affine from the item's box), used by the
+reference, the render and later the evaluation.
+Clip items: =session=, =take=, =camera=, =frame=, =seq=, =ts_host=, =ts_dev=, and for crops =box=, =det_score=,
+=box_source=. Sizes: the RTMPose crop clip about 265 MB, the YOLO letterbox clip about 2.2 GB (one clip per model
+input, shared by every configuration of that input).
+
+* 5. The video
+Layout (1920 x 1080):
+| Area | Content |
+|------+---------|
+| header | =eval_01 · T02 turns · front · facing F= · time and frame · platform and module (=edgesim (VM 103 proxy) · HLLWMB0214600100=) |
+| three panels | the upright frame cropped around the person; FP32 skeleton and INT8 skeleton overlaid in two colours; RTMPose with feet (Halpe-26), YOLO COCO-17 (labelled) |
+| per panel, live | config label; *error this frame*: INT8 vs FP32, median over joints, px and % of box height; *jitter, last 1 s*: RMS frame-to-frame motion of the joints, FP32 and INT8; *chip latency this frame* (ms, bench timings on the clip); YOLO: people found FP32 / INT8 |
+| trace strip | right ankle vertical position over the whole take, FP32 and INT8 per configuration, moving cursor; the end still shows jitter as wiggle on a line that should be flat |
+| footer | spec name, render key, record keys (clip, boxes, references, bench), git commit |
+Outputs beside the video: =render.json= (every number shown, per frame and summarized), stills (PNG) at times
+chosen in the spec, for the slides. The Mac: =rsync vm102:/data/renders/<name>/<key>/video.mp4 .=
+
+Spec (=pipekit/config/videos/turns_demo.yaml=):
+#+begin_src yaml
+name: turns_demo
+corpus: /data/corpus/evaluation
+take: eval_01_T02_turns_20261204T052437Z
+camera: front
+range: all
+models_config: pipekit/config/optimize_calib01.yaml
+detector: {onnx: yolov8m-pose.onnx, input: 640, conf: 0.5, iou: 0.45}
+platform: edgesim
+configs:
+  - {compile: 997477f1a9ed6cca, label: "RTMPose-m INT8"}
+  - {compile: 65bdea7f654b45ff, label: "RTMPose-m INT8 + 16-bit depthwise"}
+  - {compile: 109c416a27158214, label: "YOLOv8s INT8 (L4 r0.3)"}
+render: {trace_joints: [right_ankle], jitter_window_s: 1.0, size: [1920, 1080], encoder: libx264, crf: 18, stills_s: []}
+#+end_src
+
+* 6. Order of work (presentation 2026-12-10)
+| When | Work |
+|------+------|
+| 12-08 | code: =clip=, =ref=, =frame_map=; run on VM 102 (10-20 min) |
+| 12-08 / 12-09 | bench =clip= mode; one bundle (three HEFs + two clips, about 2.5 GB) to VM 103; run (under 10 min); ingest |
+| 12-09 | render; review the video; choose stills; slides |
+Fallback if the chip run is late: the DFC emulator (W5) on VM 102, labelled =emulated= in the header.
+
+* 7. Risks
+- YOLO's own detection can switch or miss the person in back-facing frames: shown, counted, not hidden.
+- Carried boxes in turns move the crop late; identical for FP32 and INT8, so the comparison holds; counted.
+- Live jitter over 1 s includes real motion during dancing; it is meaningful as jitter only in the stills
+  (end still); the trace strip shows where that is.
+- The edge proxy's latency is not the board's (labelled in the header).
+
+* 8. Open
+- [ ] Code and tests for the four workflows (fake chip for the clip mode, as the bench tests).
+- [ ] Catalog tables for clips, references and renders (with the evaluation workflow, W8).
+- [ ] Segmentation (W3) for move labels: separate project.
+- [ ] RTMW panel later (reuses the boxes record; a 384x288 crop clip).
+
+* Change Log
+- 2026-12-08: first version; decisions V1-V14.
