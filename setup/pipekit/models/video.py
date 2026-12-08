@@ -269,3 +269,75 @@ class RefRunTelemetry(Telemetry):
 class RefRecordTelemetry(Telemetry):
     record_key: str = ""
     record_path: str = ""
+
+
+# ---------------------------------------------------------------- render
+
+RENDER_RECORD_SCHEMA = 1
+
+
+@dataclass(frozen=True)
+class RenderPanel:
+    compile: str
+    label: str
+    model_name: str
+    layout: str
+    clip_set: str
+    ref_key: str                        # refs/<model>/<ref_key>/
+    bench_key: str                      # bench/<model>/<bench_key>/ (mode clip)
+
+
+@dataclass(frozen=True)
+class RenderParams:
+    spec: Dict[str, Any]                # the VideoSpec as written (render options included)
+    panels: Tuple[RenderPanel, ...]     # resolved records, in the spec's order
+
+    @classmethod
+    def from_params(cls, raw: Dict[str, Any]) -> RenderParams:
+        d = _strict(cls, raw, "render params")
+        return cls(dict(d["spec"]), tuple(RenderPanel(**p) for p in d["panels"]))
+
+    def to_params(self) -> Dict[str, Any]:
+        return {"spec": self.spec, "panels": [asdict(p) for p in self.panels]}
+
+
+@dataclass(frozen=True)
+class RenderInputs:
+    params: RenderParams
+    spec: VideoSpec
+    take_dir: Path
+    manifest: Dict[str, Any]
+    clips: Dict[str, Dict[str, Any]]    # clip set -> calib.json
+    fp32: List[Dict[str, Any]]          # per panel: ref keypoints.npz arrays
+    int8: List[Dict[str, Any]]          # per panel: bench keypoints_clip.npz + timings arrays
+    git_commit: Optional[str]
+
+
+@dataclass(frozen=True)
+class RenderRun:
+    inputs: RenderInputs
+    video: Path
+    stills: List[Path]
+    panels: List[Dict[str, Any]]        # per panel summary
+    seconds: float
+
+
+@dataclass
+class RenderResolveTelemetry(Telemetry):
+    panels: int = 0
+    frames: int = 0
+    seconds: float = 0.0
+
+
+@dataclass
+class RenderDrawTelemetry(Telemetry):
+    frames: int = 0
+    encoder: str = ""
+    video_bytes: int = 0
+    seconds: float = 0.0
+
+
+@dataclass
+class RenderRecordTelemetry(Telemetry):
+    record_key: str = ""
+    record_path: str = ""
