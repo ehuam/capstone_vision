@@ -165,7 +165,7 @@ class RunBench(Stage):
             describe = chip.describe()
             for mode in p.modes:
                 if mode == "clip":
-                    clip = np.load(data.clip_frames, mmap_mode="r")
+                    clip = np.load(data.clip_frames, mmap_mode="c")   # copy-on-write: HailoRT needs a writable buffer
                     if tuple(clip.shape[1:]) != tuple(chip.input_shape):
                         raise ValueError(f"clip frames {list(clip.shape[1:])} != HEF input {list(chip.input_shape)}")
                     tel.current = "clip/warmup"
