@@ -10,7 +10,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Optional
 
 CALIB_SCHEMA = 1
-ROLE_DIRS = {"calibration": "calib", "probe": "probe"} # role -> dir under ARTIFACT_ROOT
+ROLE_DIRS = {"calibration": "calib", "probe": "probe", "clip": "clips"} # role -> dir under ARTIFACT_ROOT
 SYNTHETIC = "synthetic" # value of 'source' for random sets (they are stored in ARTIFACT_ROOT like real ones)
 
 @dataclass(frozen=True)
