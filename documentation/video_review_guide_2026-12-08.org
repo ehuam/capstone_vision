@@ -1,0 +1,103 @@
+#+TITLE: How to review the skeleton video (turns_demo): what to look at, in what order, what to record
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-12-08 Tue>
+#+FILETAGS: :guide:video:review:jitter:presentation:
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+For render =905b88650ee6793b= and any later render of a spec. Results it should confirm or correct:
+[[file:claude/video_results_2026-12-08.org]]. Plan: [[file:claude/video_workflow_plan_2026-12-08.org]].
+Goal of the review: (1) the video is correct (right take, records, alignment); (2) the numbers in it match what
+the eye sees; (3) the end still is where the data says; (4) the moments for the slides are chosen.
+
+* 1. Get the video
+#+begin_src sh
+rsync -a <vm102 alias>:/data/renders/turns_demo/905b88650ee6793b/ ~/capstone/renders/turns_demo/905b88650ee6793b/
+open ~/capstone/renders/turns_demo/905b88650ee6793b/video.mp4
+#+end_src
+Use a player that steps frame by frame: QuickTime (pause, left / right arrow) or =mpv= (=.= next frame, =,=
+previous, =[= / =]= slower / faster). The header shows the frame number: write it down with every observation.
+
+* 2. What is on screen
+| Area | What it is |
+|------+------------|
+| header line 1 | session, take, move, camera, facing, time, frame N / 1794 |
+| header line 2 | where INT8 ran (Hailo-8, edgesim = VM 103 proxy, module serial), FP32 = ONNX Runtime on VM 102; colours |
+| three panels | the same frame; white = FP32 skeleton, orange = INT8 skeleton, drawn on top of each other |
+| panel text | config; *error*: INT8 vs FP32 this frame (median over joints, px and % of box height); *jitter 1 s*: RMS frame-to-frame motion over the last second, FP32 and INT8; *chip*: this frame's latency on the chip; YOLO: people found FP32 / INT8 |
+| graph under each panel | right-ankle height over the whole take (white FP32, orange INT8), grey band = end still, red ticks = spikes, yellow line = now |
+| footer | spec, record keys (clips, references, bench), git commit, render version |
+Panel layouts differ: RTMPose draws Halpe-26 (feet: toes and heels), YOLO COCO-17 (no feet). Compare white with
+orange *within* a panel; across panels only the 17 body points are comparable.
+
+* 3. Passes
+** Pass 1: identity (2 min)
+- [ ] Header: eval_01, take 2, turns, front, facing F.
+- [ ] Footer keys match the render record (=render.json= =panels_in=): clips =3b1393e5=, =cb475e1a=; refs =02bb0d18=,
+      =7fb94cab=; bench =6d4aad0a=, =4db88aed=, =f245d870=.
+- [ ] Frame counter runs 1 to 1794; time 0 to about 59.8 s; no stutter (the video is 30 fps like the take).
+** Pass 2: alignment (5 min, paused)
+- [ ] On a few frames (start, a turn, the still): the white skeleton sits on the dancer in every panel. If white
+      is offset from the body, the frame mapping is wrong: stop and report (do not judge INT8 then).
+- [ ] Left and right are not swapped on FP32 (left = dancer's left: right side of the picture when facing camera).
+** Pass 3: the dance at normal speed, then slow on the turns
+Write one line per observation (section 4). Per phase:
+| Phase | Look for |
+|-------+----------|
+| opening still and sway | FP32 calm; INT8 8-bit already off? 16-bit depthwise close? YOLO close? |
+| basics | feet (RTMPose panels): toes and heels follow the steps? |
+| isolated turn right, turn left | back-facing frames: does FP32 itself swap left and right? Does INT8 jump more than FP32? YOLO: does it lose the person (people 0)? |
+| natural run (turns inside the dance) | as above, at speed |
+| end still | section 3, pass 4 |
+For each panel note the *first* frame of a visible failure and its kind: detached joint, left / right swap, limb
+collapse, missing person, jump.
+** Pass 4: the end still (the jitter result)
+- [ ] Find the frame where you stop moving (header frame number). The data says frame 595 (19.8 s) for RTMPose
+      and 600 for YOLO; the grey band starts there. If you are still moving after it (a slow final step, a weight
+      shift), note the frame you really stop: the =still_pct_box= rule may need a lower value (spec, render rerun).
+- [ ] In the still: white skeleton steady (FP32 jitter 1.0 px RTMPose, 0.55 px YOLO). If white visibly moves, the
+      crop or the detector moves: note it.
+- [ ] Orange in the still: 16-bit depthwise ankle should visibly shimmer (17 px per frame); 8-bit jumps around;
+      YOLO small tremor (5 px). Do the red ticks in the graph sit where you see jumps? Step through 30 frames with
+      =.= and count visible jumps of the right ankle; compare with the ticks under that second.
+- [ ] Breathing and posture: the upper body may sway a little while standing (the reason the ankle was chosen);
+      ankle motion on the white skeleton should be near zero.
+** Pass 5: numbers against the picture
+- [ ] When orange visibly leaves white, the panel's error goes up in the same frames.
+- [ ] Jitter line in the still: FP32 near 1 px (0.5 YOLO), INT8 near 17 / 215 / 5 px: matches =render.json=.
+- [ ] Chip latency: steady (RTMPose about 10.8 and 13.5 ms, YOLO about 19.5 ms with spikes to 23 ms).
+** Pass 6: presentation fitness (on the projector or a TV if possible)
+- [ ] Text readable from the back of the room; if not: render with a larger =size= is not the fix, fewer words
+      is (tell me which lines to drop or enlarge).
+- [ ] White and orange distinguishable; the red ticks and grey band visible.
+- [ ] Length: 60 s may be long for an opening; pick a cut (e.g. a turn plus 5 s of the still) and set =range=
+      in a second spec (=turns_demo_short.yaml=); the full video stays as the backup.
+
+* 4. Record what you see
+One row per observation; paste the table into the session log or send it to me:
+| Time s | Frame | Panel | What | Severity (info / visible / breaks) |
+|--------+-------+-------+------+------------------------------------|
+|        |       |       |      |                                    |
+And at the end:
+| Question | Answer |
+|----------+--------|
+| still really starts at frame | |
+| spike ticks match visible jumps (yes / partly / no) | |
+| FP32 itself fails in the turns (frames) | |
+| YOLO loses the person (frames) | |
+| stills for the slides (seconds) | |
+| cut for the opening (start - end s) | |
+
+* 5. What can be changed without code (spec, then =render-plan= + =run=)
+| Want | Spec key |
+|------+----------|
+| other moments as PNG | =render.stills_s: [12.5, 31.0]= |
+| still detection tighter / looser | =render.still_pct_box= (0.5 now) |
+| spike threshold | =render.spike_pct_box= (1.0 now) |
+| other trace joint | =render.trace_joints: [left_ankle]= |
+| shorter video | =range: {start_s: .., end_s: ..}= (new clips, references and chip run follow automatically: clip-plan, ref-plan, bench-plan --spec, render-plan) |
+| other take | =take:= (same chain) |
+| encoder | =render.encoder: h264_nvenc= |
+
+* Change Log
+- 2026-12-08: first version (render =905b88650ee6793b=).

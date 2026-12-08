@@ -1,0 +1,82 @@
+#+TITLE: Capstone Presentation Skeleton, Key Findings, and Database Query Plan
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-12-08 Tue>
+#+FILETAGS: :capstone:presentation:evaluation:duckdb:hailo8:yolo:rtmpose:rtmw:video:jitter:
+#+STARTUP: overview
+
+Consolidated synthesis of the experimental logs, sweep results, edge proxy benchmarks
+(catalog =53305a1906b5132c=), and full-take continuous video evaluation (render =905b88650ee6793b=)
+to structure the final presentation and guide DuckDB analysis.
+
+* 1. Presentation Skeleton
+
+** 1.1 Title & Framing (Empirical Systems & Reproducibility Study)
+- *Title:* Quantization and Compression Trade-offs for Real-Time 3D Human Pose Estimation on Embedded AI Accelerators: A Dance Movement Case Study
+- *Opening Visual Hook:* Split-panel video comparison (=turns_demo=, =eval_01= Take 2, 1,794 frames) overlaying Hailo-8 INT8 predictions onto FP32 baselines—immediately illustrating the divergence between static spatial placement and dynamic temporal jitter during stationary stances.
+- *Problem & Motivation:* Cloud pose inference introduces latency and privacy overhead, while edge deployment forces floating-point networks onto fixed-function integer NPUs (Hailo-8) where quantization noise degrades fine-grained footwork and induces frame-to-frame jitter.
+- *Core Research Question:* How much spatial and temporal tracking fidelity is sacrificed—and how much throughput and energy efficiency is gained—when compressing bottom-up (=YOLOv8-pose=) and top-down (=RTMPose-m= / =RTMW-l=) architectures onto an edge NPU?
+
+** 1.2 Experimental Testbed & Auditable Pipeline (=pipekit=)
+- *Controlled Capture Corpus:* Dual Luxonis OAK-D S2 PoE rig (1280x720 H.265 RGB @ 20 Mbps + lossless aligned Zstd depth; fixed 5,600 K, 1,300--1,600 lux flicker-verified lighting) capturing 135 BPM Bachata routines (=basic=, =turns=, =grapevine= with level drop) across disjoint =calib_01= (10 takes) and =eval_01= (12 takes, F/D facings) sessions.
+- *Heterogeneous Orchestration & Provenance:* Content-addressed JSON ledgers, SHA-256 artifact gates, and self-contained HPC/edge bundles bridging VM 102 (=onnx-tools=/CPU DFC), Hofstra HPC NVIDIA A100 nodes (QFT/AdaRound), and VM 103 (=capstone-edgesim= ISA-matched proxy).
+- *Telemetry Validation:* Self-vs-host observer cross-checks proving guest counters match Proxmox host vCPU =schedstat= and =vfio-msi= interrupts within 1--4 %.
+
+** 1.3 Architectural & Compiler Findings (How Models Map to Silicon)
+- *Graph Partitioning & SimCC Heads:* Splitting unmappable SimCC heads and =ScaleNorm= blocks onto the host CPU (=Reshape_212= for RTMPose, =Reshape_403/422= for RTMW) achieves $\sim 10^{-6}$ FP32 equivalence while isolating NPU execution.
+- *The RTM Quantization Collapse & Mixed-Precision Fix:* Why out-of-the-box INT8 destroys CSPNeXt backbones (102 px crop error) at depthwise-to-pointwise boundaries, and how 16-bit depthwise weights + bias correction (=E2=) restore keypoints at a measured context, latency, and energy cost.
+- *Compiler Partitioning Limits:* Why no model fits a single context, how optimization levels (L0--L4) and 4-bit ratios (=0.0=, =0.3=, =0.6=) leave YOLO context counts invariant, and why =RTMW= =E2= required =compiler_optimization_level=max= (30 h 10 min, 5 partition passes) to place into 8 contexts.
+
+** 1.4 Hardware Benchmark Results (Fidelity vs. Throughput vs. Energy)
+- *YOLOv8-pose Grid (45 HEFs):* Stability of chip FPS/power across L0--L4 vs. AdaRound's necessity to prevent catastrophic detection misses at =r0.6=.
+- *Chip-Bound vs. Host-Bound Execution:* Why =YOLOv8n= and =YOLOv8s= saturate the non-AVX edge CPU tail (\~6.8 ms) at \~100 FPS while =RTMPose-m= and =YOLOv8m= remain accelerator-bound.
+- *Camera-Rate (=paced= 30 FPS) Operations:* Real-time deadline compliance (=RTMW-l= failing at 450/451 late frames) and the dominance of static idle power (\~0.90 W) at 30 FPS.
+
+** 1.5 Continuous Video Evaluation: Spatial Fidelity vs. Temporal Stability
+- *Probe Screen vs. Full-Take Validation:* Confirming 32-frame probe screens and latencies match 1,794-frame continuous video runs (=10.82 ms=, =13.52 ms=, and =19.51 ms= p50).
+- *The Placement-Stability Divergence:* Showing why =RTMPose-m= with 16-bit depthwise layers recovers spatial placement (=47.0 %= $\rightarrow$ =2.8 %= box height) yet exhibits =17.1 px= RMS end-still ankle jitter (17x FP32's =1.02 px=, spiking $>1\%$ box height on 971/1,199 frames), whereas =YOLOv8s L4 r0.3= maintains both low spatial error (=0.70 %= box height) and low still jitter (=5.4 px=).
+
+** 1.6 Limitations & Remaining Trajectory
+- Edge proxy vs. physical UP Squared Pro (Intel N4200, PCIe Gen2 x2).
+- Scaling continuous clip analysis across all 12 =eval_01= takes (F/D facings), joining aligned Zstd depth for 3D millimeter error, and evaluating One Euro temporal smoothing filters.
+
+* 2. Key Points to Make
+
+1. *Spatial Placement and Temporal Stability Are Distinct Properties (Headline Video Finding):*
+   Enforcing 16-bit depthwise layers rescues =RTMPose-m= spatial accuracy on a full 1,794-frame dance take from =332 px= (=47.0 %= box height) down to =19.9 px= (=2.8 %= box height). However, during the stationary end-still, its right ankle shimmers at =17.1 px= RMS per frame—17x worse than FP32 (=1.02 px=)—with 971 of 1,199 still frames spiking above 1 % of box height. A quantized model that passes a static keypoint error screen can still fail kinematic tasks that differentiate position over time (velocity, jitter, rhythm).
+
+2. *Architecture-Dependent Sensitivity (SimCC Classification vs. YOLO Regression Heads):*
+   =YOLOv8s L4 r0.3= maintains both tight spatial alignment (=5.0 px= / =0.70 %= box height) and low stationary jitter (=5.4 px= RMS, 10x FP32's =0.55 px=), though COCO-17 lacks explicit toe/heel landmarks. Quantized 1-D SimCC argmax decoding likely flips between adjacent or bimodal coordinate bins under quantization noise, whereas direct coordinate regression moves continuously.
+
+3. *Methodological Rigor & Cross-Scale Consistency (=pipekit=):*
+   Beyond raw FPS numbers, =pipekit= enforces content-addressed provenance (hashing ONNX prep tools, DFC worker SHA-256, TensorFlow versions, and calibration-check gates) and caught silent toolchain pitfalls before they corrupted results. Crucially, the 32-frame probe screen accurately predicted both spatial error rankings and continuous-clip latencies across 1,794 frames (=10.82 ms=, =13.52 ms=, and =19.51 ms= p50).
+
+4. *Feature Fidelity Does Not Equal Keypoint Fidelity:*
+   Running Quantization-Aware Fine-Tuning (L2 QFT) on =RTMPose-m E2= improved backbone cosine similarity at the cut from =0.77= to =0.88= and confidence scores from =0.43= to =0.64=, yet median keypoint error regressed slightly (=5.06 px= $\rightarrow$ =6.52 px=). Judging models strictly by downstream keypoint peak localization—rather than intermediate tensor SNR or cosine similarity—is essential.
+
+5. *Graph Topology & Bit-Width Dictate NPU Cost, While AdaRound Governs Usability:*
+   - Across all 45 =YOLOv8-pose= variants, chip FPS varies by $<1\%$ across L0--L4 and context counts stay fixed (=2= for n/s, =3= for m), while =r0.6= yields only 3--7.5 % higher chip FPS because activations stay 8-bit.
+   - However, =r0.6= without AdaRound (L0/L1) collapses person detection—worst on the largest model (=yolov8m= misses 32/32 frames; =yolov8s= misses 31/32). L3/L4 AdaRound recovers all three scales to 2.4--2.8 px crop error (\~0.6--0.7 % of box height).
+
+6. *Mixed-Precision Recovery Carries Explicit Context & Latency Penalties:*
+   Enforcing 16-bit depthwise convolutions + bias correction splits =RTMPose-m= from 3 to 4 contexts (-19 % FPS, +2.7 ms latency, +3.4 mJ/crop). On =RTMW-l=, 16-bit depthwise requires =compiler_optimization_level=max= (30 hours compile time) to fit in 8 contexts, dropping throughput to \~20--22 FPS and missing real-time 30 FPS camera budgets.
+
+7. *Amdahl's Law on the Edge Host Tail & Camera-Rate Idle Dominance:*
+   Because the ONNX Runtime CPU tail takes \~6.8 ms per frame across all YOLO scales, =yolov8n= spends 46 % of its single-frame latency off-chip and caps at \~100 FPS in =pipelined= mode (half its 195 FPS chip-only rate). Meanwhile, at 30 FPS (=paced= mode), the Hailo-8 sits idle (\~0.90 W) for most of each 33.3 ms period, making total energy per frame (33--67 mJ) much higher than active compute energy above idle (3--37 mJ).
+
+* 3. Database Questions & Objectives (DuckDB Catalog =53305a1906b5132c= + Video/Clip Records)
+
+| # | Focus Area | Tables / Views / Artifacts | Analytical Objective |
+|---+------------+----------------------------+----------------------|
+| 1 | SimCC Peak-Margin & Bimodal Bin Flipping | =keypoints_clip.npz=, =tail.onnx= logits | Verify why =RTMPose-m 16-bit dw= exhibits =17.1 px= end-still jitter despite =2.8 %= spatial accuracy by comparing per-frame SimCC top-1 minus top-2 peak margins between INT8 and FP32 across the 1,199 still frames. |
+| 2 | Full-Corpus Jitter & Move/Facing Breakdown | =eval_01= manifests (12 takes), =clip= bench records | Extend the Take 2 analysis across all 12 =eval_01= takes to compare keypoint error, RMS jitter, and ankle/foot drift across =basic=, =turns=, and level-drop =grapevine= routines and Front (=F=) vs. Diagonal (=D=) facings. |
+| 3 | End-Still Detection Threshold & FFT Spectrum | =render.json=, =keypoints_clip.npz= | Validate why the =0.5 %= box-height rule triggered the end-still at frame 595 (19.8 s) on Take 2 (confirming against visual review), and run an FFT on FP32/INT8 ankle traces to verify zero synthetic jitter peaks at the 1 Hz H.265 GOP boundary or 120 Hz lighting mains. |
+| 4 | Post-Hoc Temporal Filtering Mitigation | =keypoints_clip.npz= | Test whether a One Euro filter (or Kalman smoother) applied to =RTMPose-m 16-bit dw= and =YOLOv8s L4 r0.3= suppresses stationary ankle jitter without introducing lag during rapid Bachata turns. |
+| 5 | Joint-Specific Footwork Degradation | =kpt_probe=, =v_fidelity_cost_bench= | Ankles are the weakest group in YOLO (up to 20.6 px before AdaRound). Identify configurations keeping ankle error $< 3.5\text{ px}$ while maximizing =pipelined= FPS and minimizing =mJ/frame=. |
+| 6 | Tail Latency Spikes & Host Contention | =bench_frames=, =observer_samples= | Correlate the \~4 ms p50-to-p95 jump and $\pm 9\%$ pipelined FPS variance in =YOLOv8n/s= with Proxmox host =schedstat= wait times and CPU steal to isolate ONNX Runtime thread-spinning contention. |
+| 7 | Warm-Up Settling Curve | =bench_frames= (T1 vs. T2) | Plot frame-by-frame latency over the first 500 frames in =single= mode to pinpoint where host CPU frequency and ORT memory pools stabilize, validating =warmup_s = 10= for the UP Squared Pro. |
+| 8 | Thermal Drift vs. Idle-Adjusted Energy | =bench_windows=, =v_drift= | Normalize =mJ/frame= and =mJ > idle= against starting die temperature (\~16 mW/$^\circ$C rise; idle $r = 0.97$) to verify whether run ordering slightly penalizes models executed after hot =yolov8m= runs. |
+| 9 | Context Utilization & Interrupt Overhead | =compile=, =v_bench_agreement= | Verify whether the \~2 Hailo interrupts/frame in =pipelined= mode scale with context count (2, 3, 4, 5, 8) or remain tied to host-to-device frame boundaries. |
+| 10 | Offline Compute vs. Marginal Fidelity | =optimize=, =compile=, =v_fidelity_cost_bench= | Measure pixel error reduction per A100 GPU-hour between L2 (QFT), L3, and L4 (3.6x L3 wall time) across =n=, =s=, and =m=. |
+| 11 | Compiler Resource Saturation | =compile.json= | Query per-context control, compute, and memory utilization across all 50 HEFs to see whether control overhead (\~60 % limit) or SRAM weight memory prevents =YOLOv8m r0.6= from dropping from 3 contexts to 2. |
+| 12 | Quantized Score Calibration Shift | =kpt_probe=, =calib_check= | Sweep confidence thresholds (=0.1=--=0.7=) to measure how much of the apparent missed-detection penalty in L0/L1 =r0.6= is recoverable via threshold recalibration. |
+| 13 | Multi-Person Partner-Dance Pipeline Ceiling | =v_bench_summary= | Combine =YOLOv8n= detection cost with $N \in \{1, 2\}$ crops of =RTMPose-m= (8-bit vs. =E2=) to determine whether a two-dancer top-down pipeline still meets the 33.3 ms (30 FPS) deadline. |

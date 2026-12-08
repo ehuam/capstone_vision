@@ -1,0 +1,105 @@
+#+TITLE: Video results 2026-12-08: INT8 against FP32 on a whole turns take (fidelity, jitter in the end still)
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-12-08 Tue>
+#+FILETAGS: :results:video:jitter:fidelity:rtmpose:yolo:hailo8:presentation:
+#+STARTUP: overview
+
+Source: render =ffe18ee59da1d352= (=/data/renders/turns_demo/ffe18ee59da1d352/render.json=, =video.mp4=, render
+1.1.0) on VM 102, built from spec =pipekit/config/videos/turns_demo.yaml=; it replaces =905b88650ee6793b= (1.0.0,
+no settling trim), which stays on disk. Plan and decisions: [[file:claude/video_workflow_plan_2026-12-08.org]]. How to
+review the video: [[file:claude/video_review_guide_2026-12-08.org]]. Session: [[file:claude/session_log_2026-12-08.org]].
+All INT8 numbers come from the Hailo-8 on VM 103 (*edge proxy*); "error" is INT8 against FP32 on the same frame,
+not against ground truth.
+
+* 1. What was measured
+| Item | Value |
+|------+-------|
+| take | eval_01 take 2 (=eval_01_T02_turns_20261204T052437Z=), front camera, facing F, move =turns= |
+| frames | 1,794 (59.8 s at 30 fps), the whole recording |
+| what the video covers | the recording starts about 13 s after Enter, after the first basic: it holds the still before the isolated moves, the isolated right and left turns, the natural run with turns, and the end still (reviewed 2026-12-08) |
+| person boxes | FP32 =yolov8m-pose=, as calib-select (record =boxes/bffa22b81f9af552=): detected in 1,794 of 1,794 frames, none carried, never a second person |
+| clips | =3b1393e539faca68= (256x192 crops, RTMPose), =cb475e1ad26a6baf= (640x640 letterbox, YOLO): preprocessing copied from each model's probe set |
+| FP32 references | RTMPose =02bb0d186c6c3d49=, YOLOv8s =7fb94cab0d372662= (ONNX Runtime, VM 102); no frame without a person |
+| INT8 (chip) | bench mode =clip=, every frame once: RTMPose 8-bit =6d4aad0ab445ab5a= (compile =997477f1=), RTMPose 16-bit depthwise =4db88aed2b805bde= (=65bdea7f=), YOLOv8s L4 r0.3 =f245d870d8ae7d1e= (=109c416a=); no frame without a person |
+| scale | the detector's box height per frame (about 700 px); keypoints compared in upright-frame pixels (=pipekit.eval.frame_map=) |
+| end still | the final stretch where the FP32 right ankle moves less than 0.5 % of box height per frame, starting 1.5 s (=still_trim_s=) after the last step: frame 640 (21.3 s); the review saw the dancer settle at about frame 636 (21.2 s) |
+| jitter | RMS frame-to-frame motion of the right ankle in the end still |
+| spike | an INT8 right-ankle step above 1 % of box height (about 7 px) inside the end still |
+| YOLO "people" | persons YOLO itself detected in a frame (FP32 / INT8): 1 / 1 in every frame. RTMPose has no such count: it is given the detector's crop and always returns one skeleton |
+
+* 2. Results
+** 2.1 Fidelity over the whole take
+| Config | Median error | % of box | p95 | Ankles | Feet |
+|--------+--------------+----------+-----+--------+------|
+| RTMPose-m INT8 8-bit | 332 px | 47.0 % | 380 px | 651 px | 596 px |
+| RTMPose-m INT8 + 16-bit depthwise | 19.9 px | 2.8 % | 56.6 px | 19.2 px | 29.3 px |
+| YOLOv8s INT8 L4 r0.3 | 5.0 px | 0.70 % | 6.0 px | 5.8 px | (no feet in COCO-17) |
+The probe-frame screen predicted these (8-bit 57 model px, 16-bit depthwise 5.1 model px, about 4.4 frame px per
+crop pixel; YOLOv8s 0.58 % of box height): the screen on 32 frames carries over to the whole take.
+** 2.2 Jitter in the end still (right ankle)
+| Config | Still | FP32 jitter | INT8 jitter | INT8 / FP32 | Spikes (> 1 % box) |
+|--------+-------+-------------+-------------+-------------+--------------------|
+| RTMPose-m 8-bit | frame 640 on, 38.5 s | 1.01 px | 213.9 px | about 210x | 993 of 1,154 steps (86 %) |
+| RTMPose-m 16-bit depthwise | frame 640 on, 38.5 s | 1.01 px | 16.1 px | about 16x | 932 of 1,154 (81 %) |
+| YOLOv8s L4 r0.3 | frame 645 on, 38.3 s | 0.53 px | 5.4 px | about 10x | 350 of 1,149 (30 %) |
+The settling trim lowered the 16-bit depthwise jitter from 17.1 to 16.1 px (the first 45 frames held the end of the
+last step); the ratios did not change.
+** 2.3 Latency on the continuous take (single frame in flight)
+| Config | p50 / p95 ms | probe sets |
+|--------+--------------+------------|
+| RTMPose-m 8-bit | 10.82 / 10.90 | 10.68 / 10.71 |
+| RTMPose-m 16-bit depthwise | 13.52 / 13.60 | 13.39 / 13.42 |
+| YOLOv8s L4 r0.3 | 19.51 / 22.97 | 18.3 / 22.1 (median of all YOLOv8s HEFs) |
+The 32 probe frames gave the same latency as 1,794 frames of real dance: the probe-set bench numbers stand.
+
+* 3. Findings
+1. *Placement and stability are different properties.* 16-bit depthwise brings RTMPose from 47 % to 2.8 % of box
+   height on average, yet in the end still its ankle moves 16 px per frame (about 2.3 % of box height) against
+   FP32's 1 px: 81 % of still frames carry a step above 1 % of box height. Confirmed on the video: the feet of the
+   16-bit depthwise skeleton shimmer while the dancer stands still. A configuration that passes an accuracy screen
+   can still be unusable for anything that differentiates position over time (velocity, jitter, rhythm), which is
+   what dance analysis needs.
+2. *8-bit RTMPose is not usable*: the ankles land 650 px from FP32 (most of the person's height), and in the still
+   the ankle jumps 214 px per frame; on the video the skeleton leaves the body.
+3. *YOLOv8s holds both*: 0.7 % of box height on average and 5.4 px still jitter (10x FP32, but 0.8 % of box
+   height), and it found the dancer in every frame. Its regression head appears less sensitive to quantization than
+   RTMPose's SimCC head; it has no feet keypoints.
+4. *Mechanism (hypothesis, to verify)*: SimCC places each joint at the highest of a row of scores (one per half
+   pixel, horizontal and vertical). After quantization two distant places can score almost the same, and small
+   frame-to-frame noise decides which wins: the joint jumps while the dancer stands still. A regression head
+   outputs the coordinate as a number, which quantization only nudges. Check: on the still frames, the gap between
+   the best and the second-best score of the ankle and feet rows, INT8 vs FP32 (small gaps where the joint jumps
+   would confirm it). Needs a chip run that keeps those scores (the clip run kept only keypoints).
+5. *FP32 is the floor*: 1.0 px (RTMPose) and 0.53 px (YOLO) per frame while standing, with crops re-detected every
+   frame. The detector boxes are therefore stable, and the INT8 jitter comes from the quantized model, not from the
+   crop (FP32 and INT8 see identical crops).
+
+* 4. Caveats
+- The end still is 38.5 s by the rule (frame 640 to the end); the protocol expected 10-30 s. The review confirmed
+  its start (frame 636 by eye).
+- Error is against FP32, not ground truth; 3D (mm) needs the depth join (W8).
+- One take, one camera, one subject: evaluation over eval_01 (12 takes) comes with W8.
+- The spike threshold (1 % of box height) is a reporting choice; with INT8 noise this high, most still frames of
+  RTMPose count. The RMS jitter is the headline; spikes are a visual aid.
+- Edge proxy (VM 103), not the board; latency labelled accordingly.
+
+* 5. For the presentation
+- The opening clip: =video.mp4= of render =ffe18ee59da1d352=, the full 60 s (reviewed: kept at full length); the
+  still at frame 1,217 (=stills/frame_01217.png=) shows the end-still jitter.
+- One line: "16-bit depthwise fixes where RTMPose puts the joints (47 % -> 2.8 % of box height), but not how
+  still they stay: standing still, its ankle moves 16x more per frame than FP32's."
+- Pair with the bench: 16-bit depthwise costs 2.7 ms and 3.4 mJ per frame ([[file:claude/edge_bench_results_2026-12-07.org]]).
+- YOLOv8s: small error and small jitter at 19.5 ms per frame, but no feet keypoints (COCO-17).
+
+* 6. Next
+- [X] Review the video: still start confirmed (frame 636 by eye, 640 by the rule); length kept at 60 s; feet jitter
+      on 16-bit depthwise seen.
+- [ ] Pick further stills for the slides (=stills_s= in the spec).
+- [ ] SimCC score-gap check (finding 4): chip clip run that keeps the ankle and feet score rows.
+- [ ] Jitter over all eval_01 takes and both facings (W8), per joint group, in px, % box and mm.
+- [ ] A smoothing filter (e.g. One Euro) as a mitigation, measured, not assumed.
+
+* Change Log
+- 2026-12-08: first version (render =905b88650ee6793b=).
+- 2026-12-08: render =ffe18ee59da1d352= (settling trim 1.5 s, still from frame 640); review findings (still start,
+  video coverage, feet jitter, YOLO people count); mechanism explained in plain terms.
