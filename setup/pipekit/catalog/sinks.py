@@ -4,7 +4,9 @@ later with its own type map and paramstyle) and export Parquet. Tables come from
 views from pipekit/catalog/views.sql.
 
 duckdb is imported inside the functions that need it, so `import pipekit` works without it (the edge, the
-DFC container). Parquet is written by DuckDB itself (COPY ... FORMAT PARQUET): no pyarrow needed here.
+DFC container). Parquet is written by DuckDB itself (COPY ... FORMAT PARQUET). Large tables (bench_frames,
+observer_samples) go into DuckDB through a pyarrow table when pyarrow is importable (seconds instead of
+minutes of executemany); otherwise, and on every other backend, executemany.
 """
 from __future__ import annotations
 
@@ -15,6 +17,8 @@ from typing import Any, Iterable
 from pipekit.models.catalog import TABLES, TableSpec, ddl
 
 VIEWS_SQL = Path(__file__).resolve().parent / "views.sql"
+BULK_ROWS = 5000                    # from this many rows, DuckDB loads through Arrow when pyarrow is there
+ARROW_TYPES = {"text": "string", "double": "float64", "bigint": "int64", "boolean": "bool_", "json": "string"}
 
 TYPE_MAPS = {
     "duckdb": {"text": "VARCHAR", "double": "DOUBLE", "bigint": "BIGINT", "boolean": "BOOLEAN", "json": "VARCHAR"},
@@ -57,6 +61,23 @@ def _value(spec: TableSpec, name: str, v: Any) -> Any:
     return v
 
 
+def _bulk_duckdb(conn, spec: TableSpec, data: list[dict]) -> bool:
+    """INSERT ... SELECT from a registered Arrow table; False when pyarrow is missing (caller falls back)."""
+    try:
+        import pyarrow as pa
+    except ImportError:
+        return False
+    arrays = {c.name: pa.array([_value(spec, c.name, r.get(c.name)) for r in data],
+                               type=getattr(pa, ARROW_TYPES[c.type])()) for c in spec.all_columns}
+    conn.register("_pipekit_bulk", pa.table(arrays))
+    try:
+        cols = ", ".join(spec.column_names)
+        conn.execute(f"INSERT INTO {spec.name} ({cols}) SELECT {cols} FROM _pipekit_bulk")
+    finally:
+        conn.unregister("_pipekit_bulk")
+    return True
+
+
 def load(conn, rows: dict[str, list[dict]], backend: str, tables: Iterable[str] | None = None,
          views: bool = True) -> dict[str, int]:
     """Create every table, insert its rows (column order = spec), create the views. -> rows per table."""
@@ -66,7 +87,9 @@ def load(conn, rows: dict[str, list[dict]], backend: str, tables: Iterable[str] 
         spec = TABLES[name]
         cur.execute(ddl(spec, tmap))
         data = rows.get(name) or []
-        if data:
+        if data and backend == "duckdb" and len(data) >= BULK_ROWS and _bulk_duckdb(conn, spec, data):
+            pass
+        elif data:
             cols = spec.column_names
             sql = f"INSERT INTO {name} ({', '.join(cols)}) VALUES ({', '.join('?' for _ in cols)})"
             cur.executemany(sql, [tuple(_value(spec, c, r.get(c)) for c in cols) for r in data])
