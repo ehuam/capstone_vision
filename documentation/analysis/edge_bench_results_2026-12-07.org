@@ -1,0 +1,113 @@
+#+TITLE: Edge bench results, VM 103 (edge proxy), 2026-12-07: latency, throughput, energy, host share, observer agreement
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-12-07 Mon>
+#+FILETAGS: :results:edge:vm103:bench:hailo8:latency:energy:observer:
+#+STARTUP: overview
+
+Source: catalog =53305a1906b5132c= (=/data/analysis/catalogs/=), views =v_bench_summary=, =v_bench_vs_chip=,
+=v_bench_agreement=; 50 bench records (one per HEF), platform =edgesim=, module =HLLWMB0214600100=, environment
+=ce7b1688306e=, HailoRT 4.24.0. Every number here is *edge proxy* (VM 103); the board's numbers come later.
+Session: [[file:claude/session_log_2026-12-07_02.org]]. Chip-only sweep: [[file:claude/chip_sweep_results_2026-12-07.org]].
+
+* 1. What was measured
+| Mode | Definition | Used for |
+|------+------------+----------|
+| =single= | one frame in flight: send, chip, tail (ONNX Runtime), decode; 500 frames | latency p50 / p95 / p99 |
+| =pipelined= | up to 4 frames on the chip, host tail overlapping; 15 s | throughput, energy per frame (its latency is queueing: depth x frame time, not reported) |
+| =paced= | frames released at 30 fps; 15 s | latency and power at camera rate; late releases counted |
+Each mode: 3 s warm-up (discarded), T1 window (timestamps + counters at the edges), T2 window (+ chip power and
+temperature). Per HEF: parse-hef, 120 s cooldown, 20 s idle chip power. Input: the model's probe set (32 real
+frames, cycled). Preprocessing and person detection are outside the timing (D2, D3).
+
+* 2. Per model (median over each model's HEFs)
+| Model | HEFs | p50 / p95 ms | FPS (pipelined) | mJ / frame | mJ above idle | host share | bench vs chip-only FPS |
+|-------+------+--------------+-----------------+------------+---------------+------------+------------------------|
+| RTMPose-m | 3 | 13.39 / 13.42 | 77.6 | 15.5 | 3.7 | 4 % | +0.4 % |
+| RTMW-l | 2 | 49.28 / 50.27 | 22.3 | 70.2 | 28.2 | 8 % | +0.3 % |
+| YOLOv8m | 15 | 26.17 / 27.73 | 55.0 | 51.5 | 34.7 | 26 % | +0.4 % |
+| YOLOv8s | 15 | 18.28 / 22.13 | 97.9 | 23.2 | 13.7 | 38 % | -12.7 % |
+| YOLOv8n | 15 | 15.13 / 19.06 | 100.0 | 13.9 | 4.7 | 46 % | *-48.6 %* |
+Host share = (tail + decode) / total latency in =single=. RTMPose's median is over its three HEFs (one 8-bit,
+two with 16-bit depthwise); its 8-bit HEF alone: 10.68 / 10.71 ms, 95.96 FPS, 12.1 mJ.
+
+* 3. Findings
+** 3.1 The bench reproduces the chip sweep where the chip is the bottleneck
+RTMPose, RTMW and YOLOv8m: bench FPS within 0.4 % of =hailortcli=, energy per frame 2-4 % lower (measured after
+a 120 s cooldown; the sweep showed power rising about 16 mW per C). The two measurement routes (Python
+end-to-end, =hailortcli= chip-only) agree, so the sweep's chip findings carry over:
+| Finding | Chip sweep | Bench |
+|---------+------------+-------|
+| RTMPose 8-bit -> 16-bit depthwise | -19 % FPS, 12.7 -> 16.0 mJ, 3 -> 4 contexts | 95.96 -> 77.59 FPS (-19.1 %), 12.1 -> 15.5 mJ (+28 %), single p50 10.7 -> 13.4 ms |
+| YOLOv8m 4-bit ratio 0.6 vs 0 | +7.5 % FPS, -4 to -6 % energy | +6.9 % FPS (52.5 -> 56.2), -5.7 % energy |
+| optimization level | no chip-cost effect | no effect (YOLOv8m within 1 % over L0-L4) |
+| RTMW 5 vs 8 contexts | 64 / 80 mJ | 62.5 / 77.9 mJ; 24.4 -> 20.2 FPS; single p50 43.9 -> 54.6 ms |
+** 3.2 Small models are bound by the host, not by the chip
+=single= time per frame (median):
+| Model | chip ms | tail ms | decode ms |
+|-------+---------+---------+-----------|
+| RTMPose-m | 12.85 | 0.48 | 0.06 |
+| RTMW-l | 49.99 | 4.52 | 0.16 |
+| YOLOv8m | 19.24 | 6.81 | 0.13 |
+| YOLOv8s | 11.13 | 6.82 | 0.14 |
+| YOLOv8n | 8.20 | 6.84 | 0.14 |
+The YOLO host tail (the split's head on ONNX Runtime, no AVX) costs 6.8 ms for every size; the chip's share
+shrinks with the model. In =pipelined= the host saturates (100 % of 4 cores busy) and caps n and s near 100
+FPS: YOLOv8n reaches half its chip-only rate (100 vs 195 FPS) and pays 40 % more energy per frame; n and s
+become indistinguishable, and the 4-bit ratio's chip gain no longer reaches the application. *The smaller the
+model, the less of the accelerator's speed reaches the user on an edge CPU.* The UP board's N4200 is slower
+than VM 103's cores, so the board will be at least as host-bound; the split point (head on the host) is the
+lever.
+** 3.3 Pipelining helps only where the host has work to overlap
+RTMPose 8-bit: single 93.9 -> pipelined 96.0 FPS (+2.5 %): the multi-context network reloads its contexts per
+frame and the chip is the bottleneck (the sweep's FPS x latency = 0.97). Pipelining matters for the YOLO models,
+whose host tail can run beside the chip.
+** 3.4 At camera rate, idle power dominates energy per frame
+At 30 fps the chip draws close to its idle (0.90 W): =paced= energy is 33-35 mJ for RTMPose and YOLOv8n, 45 mJ
+YOLOv8s, 67 mJ YOLOv8m; above idle 3-5 mJ (RTMPose, n) to about 37 mJ (m). A chip waiting between frames pays
+mostly for being on: report energy per frame both ways (total and above idle), and at both rates (maximum,
+camera).
+** 3.5 Real-time capability
+| Model | single p95 | Keeps 30 fps (paced) |
+|-------+------------+----------------------|
+| RTMPose-m | 10.7-13.4 ms | yes, 0 late |
+| YOLOv8n / s | 18-22 ms | yes, 0 late |
+| YOLOv8m | 27.1-28.0 ms | yes, 0-4 late of 451 (p95 close to the 33 ms period) |
+| RTMW-l | 45.6-55.0 ms | *no*: 450 of 451 late; at most 24 FPS even pipelined |
+** 3.6 Measuring does not disturb the measurement
+- Power (T2 vs T1): chip-bound models within 0.03 % FPS. Host-bound YOLO n / s differ by up to +-9 % in
+  =pipelined=, in both directions: noise of a saturated CPU in a VM, not the power reading.
+- Ordering: =single= T2 is faster than T1 in 15 / 15 YOLOv8n HEFs (median +2.8 %), 12 / 15 s (+2.2 %), 13 / 15 m
+  (+0.45 %), RTMPose +0.2 %. T1 is the first window after the HEF loads: the 3 s warm-up is short for the
+  host-bound models. Effect on reported latency: at most about 3 % (n, s). Board runs use =warmup_s= 10.
+** 3.7 The device's own counters agree with the host's (self-observation validated)
+=v_bench_agreement=, 49 HEFs (the smoke test ran before the observer started), every mode and level:
+| Mode | Level | CPU busy: guest / host vCPU run | interrupts / s: guest / host |
+|------+-------+---------------------------------+------------------------------|
+| single | T1 / T2 | 1.00 / 1.01 | 218 / 221, 228 / 228 |
+| pipelined | T1 / T2 | 1.00 / 1.01 | 389 / 387, 403 / 403 |
+| paced | T1 / T2 | 1.03 / 1.04 | 100 / 99, 101 / 101 |
+The guest's =/proc/stat= busy time equals the host's view of its vCPU threads within 4 %, and its Hailo
+interrupt count equals the host's vfio interrupts within 1-3 %. This was the agreement check of the design
+(section 8): the self-reported telemetry is trusted, and on the board (no host to watch it) it stands alone.
+Two interrupts per frame (input, output) in =pipelined=; steal 0-2 jiffies per window (negligible).
+Caveat: ONNX Runtime's worker threads spin while waiting, so "CPU busy" overstates real work (RTMPose shows
+77 % busy with a 0.5 ms tail); it is not a measure of host load, only of agreement.
+
+* 4. For the presentation
+- Latency (p50 / p95) and energy per frame (total, above idle) per model: section 2.
+- One line: on the edge proxy, the Hailo-8 runs RTMPose-m in 10.7 ms (p95 10.7) at 12 mJ per frame; 16-bit
+  depthwise costs 2.7 ms and 3.4 mJ more per frame.
+- The host-share chart (3.2): chip vs host time per model, stacked.
+- RTMW cannot run at camera rate on this chip.
+- All numbers are edge proxy; the board follows.
+
+* 5. Limitations
+- VM 103 is a proxy: host E-cores with an edge ISA (no AVX), PCIe Gen3 x2, virtualized (steal measured, small).
+- Inputs are the 32-frame probe sets, not continuous clips; per-frame content varies little, so latency
+  spread is small. Clips come with the video workflow.
+- Probe frames are already cropped / letterboxed: preprocessing and detection excluded (D2, D3).
+- ONNX Runtime CPU (not an Intel-tuned runtime) for the tail; default thread settings, spinning on.
+- One module; the module cross-check is still open.
+
+* Change Log
+- 2026-12-07: first version (catalog =53305a1906b5132c=).

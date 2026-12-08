@@ -1,0 +1,101 @@
+#+TITLE: Session log 2026-12-07 (02): edge env with OpenCV, edgecheck and bench on VM 103, overnight run, catalog bench tables
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-12-07 Mon>
+#+FILETAGS: :session:edge:vm103:bench:edgecheck:hailort:observer:catalog:pipekit:
+#+STARTUP: overview
+
+Snapshot of the session from the target-file edits (morning 2026-12-07) to the catalog with bench records
+(00:42 UTC 2026-12-08). Results and their reading: [[file:claude/edge_bench_results_2026-12-07.org]]. Runbook:
+[[file:claude/edge_bench_runbook.org]]. Earlier today: [[file:claude/session_log_2026-12-07.org]].
+
+* 1. Edge environment: OpenCV added, new environment ID
+| Step | Result |
+|------+--------|
+| =edge.in= | one line added (=opencv-python-headless==4.11.0.86=, the DFC container's pin); old file kept by Emacs as =edge.in~= |
+| =edge.lock= | recompiled with =uv pip compile= (existing lock as preference); the =cp= backup was skipped, so the check was made against the installed venv instead: the 14 other pins equal VM 103's =edge-94f7f312f9c9= exactly; OpenCV pulls in nothing new (numpy 1.26.4 already pinned) |
+| environment ID | =ce7b1688306e= (sha256 of =edge.lock= + =local.lock=, 12 hex) |
+| wheelhouse | VM 102 =~/edge_wheelhouse=, 17 wheels; OpenCV wheel downloaded with =uvx pip download= (=torch-cuda= has no pip; uv has no download); its sha256 is in the lock; =SHA256SUMS= regenerated and checked |
+| VM 103 | wheelhouse rsynced (ssh alias =edgesim=), checksums OK; =python3 -m venv ~/envs/edge-ce7b1688306e=; offline =pip install --no-index --find-links= with both locks (hash-checked); 19 packages; =cv2 4.11.0=, =onnxruntime 1.18.0=, =hailo_platform= import |
+| repo | =setup/edge/{edge.in,edge.lock,local.lock,build_wheelhouse.sh,install_env.sh}=; scripts executable in git (=100755=) |
+| targets | =edge_base.yaml=: =python /home/max/envs/edge-ce7b1688306e/bin/python=, =environment_id ce7b1688306e=; =edgesim.yaml=: =mem_gb 7=, =disk_gb 50= |
+=build_wheelhouse.sh= downloads with =--platform manylinux_2_28_x86_64= (the ONNX Runtime wheel is tagged
+manylinux 2.27 / 2.28; =manylinux2014= would not match it). =install_env.sh= refuses an existing venv, so its
+first real use is the UP board.
+
+* 2. Code written
+| File (=setup/=) | What |
+|-----------------+------|
+| =pipekit/edge/identity.py= (new) | identity (D10), sensor discovery (D11), T1 counters and deltas, target spec checks; stdlib, fixture-testable |
+| =pipekit/hailo/hailort.py= (new) | =HailoChip= (InferModel API: sync =infer=, async =submit= / =collect=), =PowerMeter=, =idle_power=, =temperature= |
+| =pipekit/models/bench.py=, =pipekit/models/edgecheck.py= (new) | params, stage data, telemetry, records with =from_dict= |
+| =pipekit/workflows/bench/{plan,stages,runner}.py= (new) | =bench-plan=; stages =bench_resolve= -> =bench_run= -> =bench_record=; modes =single=, =pipelined=, =paced=, each warm-up / T1 / T2 |
+| =pipekit/workflows/edgecheck/{plan,stages}.py= (new) | =edgecheck-plan=; =edgecheck_probe= -> =edgecheck_record= |
+| =pve/host_observer.sh= (new) | read-only observer on the Proxmox host, script on stdin, CSV on stdout (1 s) |
+| =pipekit/app.py=, =pipekit/core/task.py= | two workflows registered; bench npz files not copied twice into results |
+| =tests/test_bench.py=, =tests/test_edge_identity.py= | fake chip and tail; plan; identity fixtures; 36 passed on VM 102 with =test_edge_prereqs.py= |
+| catalog (section 6) | tables, readers, checks, views; =tests/test_catalog_bench.py=; 18 passed with =test_catalog.py= |
+
+* 3. edgecheck on VM 103: pass
+Bundle =edgesim-20261207T114731Z-4e14dc= (first =rsync= needed =mkdir -p ~/bundles=; =edge= is not an alias,
+=edgesim= is). Import audit in the bundle under the edge venv: every workflow loads, no warnings. Record
+=edgecheck/edgesim/6addb07d8bc43f1f=: all hard and soft checks pass (Ubuntu 22.04, Python 3.10, HailoRT and
+firmware 4.24.0, =1e60:2864=, =8.0 GT/s PCIe x2=, serial =HLLWMB0214600100=, virtualized); power probe
+0.899 W at 50.8 C; telemetry levels T0 T1 T2 + host observer.
+
+* 4. Bench smoke test: three HailoRT bugs, found and fixed
+| # | Symptom | Cause | Fix |
+|---+---------+-------+-----|
+| 1 | =HailoRTInvalidOperationException: The device in use has been released= at the first T2 window (=single/T2=) | =vdevice.get_physical_devices()[0].control=: the =Device= object was dropped at once, and its control with it | keep =self.device=, take =.control= from it |
+| 2 | process aborted (=terminate ... pybind11::error_already_set=, signal 6) in the =pipelined= warm-up | the async callback was =done(info)=; HailoRT calls it with the keyword =completion_info=; an exception on HailoRT's thread kills the process | =done(completion_info=None, **_)=, body in =try= / =except BaseException= |
+| 3 | =async inference failed: HAILO_STREAM_NOT_ACTIVATED (72)= on every async request | =VDevice()= defaults to scheduling 0 (=NONE=) and nothing activates the network; sync =run()= works anyway | scheduler =NONE= and =cfg.activate()= after =configure()= (=deactivate()= on close); a per-request check (first output value NaN before, written after) so a request that returns without running cannot be timed |
+A 10 s test script on VM 103 settled bug 3: default params fail async 40 of 40; =ROUND_ROBIN= and
+=NONE + activate()= both pass, and sync writes its outputs in all three. =NONE + activate()= was chosen: one
+model on the chip needs no scheduler thread. Side findings: the =single= windows of the failed runs were real
+(sync worked); the =HAILO_STREAM_NOT_ACTIVATED= lines in the first run came from the shutdown, and none appear
+in a run that succeeds. Also on the way: a copied =hailort.py= with tabs or non-breaking spaces (replaced by a
+clean full file); bundle ids cut short by copy-paste (now taken with =ls -t | head -1=); a bundle built
+before the fix was pushed (bundles ship git HEAD: =grep= the bundle's source before sending it).
+Smoke test (bundle =edgesim-20261207T123112Z-18b8ce=, attempt 6, record =1f68ae05e2664cb2=, RTMPose L1 3
+contexts): pipelined 95.96 FPS (sweep 95.6), 12.1 mJ (sweep 12.7), single p50 10.68 ms, T1 vs T2 within 0.3 %.
+
+* 5. Overnight: 49 HEFs plus the host observer
+| Item | Value |
+|------+-------|
+| bundle | =edgesim-20261207T123728Z-f057b0=, 49 tasks, started 12:37 UTC with =nohup= on VM 103 |
+| observer | Mac tmux pane: =ssh proxmox 'VMID=103 BDF=0000:01:00.0 INTERVAL=1 bash -s' < setup/pve/host_observer.sh > corpus/capstone-observers/obs_20261207T124217Z.csv= (40,784 rows); copied to VM 102 =/data/bench/observers/= |
+| result | 49 of 49 =done=; results 2.8 GB (mostly YOLO probe cut tensors, float16); copy VM 103 -> VM 102 at about 377 MB/s (both VMs on one host) |
+| ledger =/data/ledgers/edge.json= | 51 done (edgecheck, smoke, 49), 0 failed |
+The pane's path slip (=~/capstone/observers= did not exist; the folder is =corpus/capstone-observers=) cost
+two tries; =corpus/= is inside the Mac checkout and must stay git-ignored.
+
+* 6. Catalog: bench, edgecheck and observer tables
+| Item | Value |
+|------+-------|
+| schema | =CATALOG_SCHEMA= 2: =edgechecks=, =bench=, =bench_windows=, =bench_frames= (npz timings converted; checked against the record's sha256), =observer_sessions=, =observer_samples= |
+| views | =v_bench_latest=, =v_bench_summary=, =v_bench_vs_chip=, =v_bench_agreement=, =v_fidelity_cost_bench= (=v_fidelity_cost= unchanged) |
+| checks | T2 vs T1 FPS beyond 5 % (warning); T2 without power (warning); paced late releases (info; "saturated" above 10 % of frames); edgecheck not pass (warning); observer bad rows (warning); bench contexts join the contexts check |
+| loading | tables of 5,000+ rows go into DuckDB through pyarrow (=bench_frames= 218,252 rows) |
+| build | key =53305a1906b5132c=: 1,703 sources, 0 errors, 15 warnings (14 bench T2 / T1, 1 contexts =91e3ffdf=), 16 info (9 paced, 7 superseded) |
+
+* 7. Decisions
+| Decision | Value |
+|----------+-------|
+| pyarrow on the edge | no: another rebuild, AVX not checked, little gain; the edge writes npz, the catalog converts |
+| observer files | Mac is a relay; CSVs live in =/data/bench/observers/= and are catalog sources (hashed into the key) |
+| one-VM rule | only while a timed run with telemetry is active; computing on both VMs is fine otherwise |
+| T2 / T1 tolerance | 5 % (2 % would flag ordinary noise of the host-bound YOLO n / s) |
+| per-frame timings | converted into the catalog (=bench_frames=); keypoints stay read in place |
+| latest record | per compile key x platform x module serial x params; older records stay in =bench= |
+| chip scheduling | =NONE= with the network activated by the runner; recorded in =bench.json= (=chip.scheduling=) |
+| UP board | =warmup_s= 10 (new keys anyway) to remove the single T1 ordering effect |
+| videos (agreed in principle) | VM 102 prepares a bundle (clip set + contracts) that VM 103 runs and returns; Mac pulls records from VM 102 and renders; a whole turns take; RTMPose 8-bit vs 16-bit depthwise, one configuration with no visible change, and YOLO with its own keypoint set |
+
+* 8. Open
+- [ ] Analysis doc reviewed: [[file:claude/edge_bench_results_2026-12-07.org]].
+- [ ] Video workflow: design (clip role, =clip= bench mode, reference, render spec), then code.
+- [ ] Update [[file:claude/edge_benchmark_vm103_plan.org]] (OpenCV now in the edge env; environment ID;
+      scheduling) and [[file:claude/catalog_design.org]] (schema 2) by diff.
+- [ ] Mark the open items of the runbook and the handoff done; new handoff before the next long break.
+- [ ] =cpu= mode (FP32 ONNX files under ARTIFACT_ROOT).
+- [ ] UP board: assembly, =install_env.sh=, edgecheck, the same 50 HEFs (=warmup_s= 10).
+- [ ] Add the bench commands of this session to [[file:claude/adhoc_checks_runbook.org]] where they are one-offs.
