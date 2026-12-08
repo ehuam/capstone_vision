@@ -10,6 +10,10 @@ PyYAML (tags files, imported when needed). Every file read or hashed becomes a s
     read_kpt(paths, col)           kpt_probe JSONL (header lines skipped, result lines through
                                    KptProbeResult.from_dict)
     read_chip_session(folder, col) a chip_pilot.sh folder: env.txt, every HEF folder, MANIFEST.sha256
+    read_edge(root, col)           edgecheck.json and bench.json under ARTIFACT_ROOT (through their models'
+                                   from_dict); a bench record's windows, and its timings_*.npz as bench_frames
+                                   (numpy imported here; each npz checked against the record's sha256)
+    read_observers(paths, col)     host_observer.sh CSVs (# header lines, then one row per sample)
 
 A file that its model refuses for its schema is a sources row with status skipped; any other failure is
 status error with the message. Neither stops the build.
@@ -309,3 +313,169 @@ def read_chip_session(folder: Path, col: Collector) -> None:
                 col.add("chip_counters", dict(session_id=sid, folder=d.name, which=which, utc=c["utc"],
                                               cpu=_j(c["cpu"]), hailo_interrupts=c["hailo_interrupts"],
                                               interrupts_comparable=False), src(f.name))
+
+
+# ------------------------------------------------------------------ edge records (edgecheck, bench)
+
+TIMINGS = re.compile(r"timings_(single|pipelined|paced)_(T\d)\.npz")
+FRAME_COLUMNS = ("idx", "t_release", "t_send", "t_chip", "t_tail", "t_decode")
+
+
+def _maxtemp(t: Optional[dict]) -> Optional[float]:
+    vals = [v for k, v in (t or {}).items() if k.endswith("_c") and isinstance(v, (int, float))]
+    return max(vals) if vals else None
+
+
+def _stat(d: Optional[dict], k: str) -> Any:
+    return (d or {}).get(k)
+
+
+def read_edge(root: Path, col: Collector) -> None:
+    from pipekit.models.bench import BenchRecord
+    from pipekit.models.edgecheck import EdgecheckRecord
+
+    root = Path(root)
+    for p in sorted(root.glob("edgecheck/*/*/edgecheck.json")):
+        rec, raw, src = _load(p, "edgecheck", col, EdgecheckRecord.from_dict)
+        if rec is None:
+            continue
+        ident, h = rec.identity or {}, (rec.identity or {}).get("hailo") or {}
+        dev = next(iter(ident.get("pcie") or []), {})
+        cpu = ident.get("cpu") or {}
+        col.add("edgechecks", dict(
+            edgecheck_key=rec.record_key, platform=rec.platform, verdict=rec.verdict,
+            module_serial=h.get("serial_number"), hailort=h.get("cli_version"), firmware=h.get("firmware_version"),
+            driver=h.get("driver_version"),
+            pcie=f"{dev.get('link_speed')} x{dev.get('link_width')}" if dev else None,
+            virtualization=ident.get("virtualization"), cpu_model=cpu.get("model"), cpu_cores=cpu.get("cores"),
+            avx=_j(cpu.get("avx")), memory_gb=ident.get("memory_gb"), os_version=(ident.get("os") or {}).get("version_id"),
+            kernel=ident.get("kernel"), environment_id=ident.get("environment_id"),
+            telemetry_levels=_j(rec.telemetry_levels), observers=_j(rec.observers),
+            power_probe_w=(rec.power_probe or {}).get("avg_w"),
+            not_passed=_j([c for c in rec.checks if c.get("result") != "pass"]),
+            created_utc=(rec.created_on or {}).get("utc"), raw=_j(raw)), src)
+
+    for p in sorted(root.glob("bench/*/*/bench.json")):
+        rec, raw, src = _load(p, "bench", col, BenchRecord.from_dict)
+        if rec is None:
+            continue
+        ident, h = rec.identity or {}, (rec.identity or {}).get("hailo") or {}
+        idle = rec.idle or {}
+        col.add("bench", dict(
+            bench_key=rec.record_key, compile_key=rec.compile_key, model_name=rec.model_name,
+            optimize_key=rec.optimize_key, opt_level=rec.opt_level, ratio_requested=rec.ratio_requested,
+            tag=rec.tag or "", platform=rec.platform, module_serial=rec.module_serial,
+            environment_id=rec.environment_id, hailort=rec.hailort_version, probe_set=rec.probe_set,
+            decoder=rec.decoder, contexts=rec.contexts, contexts_record=rec.contexts_record,
+            hef_sha256=(rec.hef or {}).get("sha256"), tail_sha256=(rec.tail or {}).get("sha256"),
+            idle_w=idle.get("avg_w"), idle_temp_c=_maxtemp(idle.get("temperature")),
+            cooldown_s=(rec.cooldown or {}).get("seconds"), scheduling=(rec.chip or {}).get("scheduling"),
+            power_mode=(rec.chip or {}).get("power_mode"), params=_j(rec.params), notes=_j(rec.notes),
+            bundle_id=(rec.created_on or {}).get("bundle_id"), created_utc=(rec.created_on or {}).get("utc"),
+            raw=_j(raw)), src)
+        for w in rec.windows or []:
+            pw, cnt = w.get("power") or {}, w.get("counters") or {}
+            col.add("bench_windows", dict(
+                bench_key=rec.record_key, mode=w.get("mode"), level=w.get("level"),
+                utc_start=w.get("utc_start"), utc_end=w.get("utc_end"), frames=w.get("frames"),
+                seconds=w.get("seconds"), fps=w.get("fps"),
+                lat_p50=_stat(w.get("latency_ms"), "p50"), lat_p95=_stat(w.get("latency_ms"), "p95"),
+                lat_p99=_stat(w.get("latency_ms"), "p99"), lat_mean=_stat(w.get("latency_ms"), "mean"),
+                lat_min=_stat(w.get("latency_ms"), "min"), lat_max=_stat(w.get("latency_ms"), "max"),
+                chip_p50=_stat(w.get("chip_ms"), "p50"), chip_p95=_stat(w.get("chip_ms"), "p95"),
+                tail_p50=_stat(w.get("tail_ms"), "p50"), tail_p95=_stat(w.get("tail_ms"), "p95"),
+                decode_p50=_stat(w.get("decode_ms"), "p50"), decode_p95=_stat(w.get("decode_ms"), "p95"),
+                release_p50=_stat(w.get("latency_from_release_ms"), "p50"),
+                release_p95=_stat(w.get("latency_from_release_ms"), "p95"),
+                late_releases=w.get("late_releases"),
+                power_avg_w=pw.get("avg_w"), power_min_w=pw.get("min_w"), power_max_w=pw.get("max_w"),
+                power_samples=pw.get("samples"), power_error=pw.get("error"),
+                temp_start_c=_maxtemp(w.get("temp_start")), temp_end_c=_maxtemp(w.get("temp_end")),
+                mj_per_frame=w.get("mj_per_frame"), busy_j=cnt.get("busy"), steal_j=cnt.get("steal"),
+                total_j=cnt.get("total"), self_cpu_j=cnt.get("self_cpu"),
+                hailo_irq=sum((cnt.get("hailo_irq") or {}).values()) if cnt.get("hailo_irq") is not None else None,
+                spec=_j(w.get("spec"))), src)
+        _read_timings(p.parent, rec, col, src)
+
+
+def _read_timings(d: Path, rec, col: Collector, rec_src: tuple[str, str]) -> None:
+    import numpy as np
+    for name in sorted(rec.files or {}):
+        m = TIMINGS.fullmatch(name)
+        if not m:
+            continue
+        f = d / name
+        if not f.is_file():
+            col.mark(rec_src[0], "error", f"{name} listed in bench.json but missing")
+            continue
+        fsrc = col.file(f, "bench_timings")
+        if fsrc[1] != rec.files[name].get("sha256"):
+            col.mark(fsrc[0], "error", f"sha256 differs from bench.json")
+            continue
+        try:
+            with np.load(f, allow_pickle=False) as z:
+                cols = {c: z[c].tolist() for c in FRAME_COLUMNS}
+        except Exception as e:
+            col.mark(fsrc[0], "error", f"{type(e).__name__}: {e}")
+            continue
+        mode, level = m.group(1), m.group(2)
+        for vals in zip(*(cols[c] for c in FRAME_COLUMNS)):
+            col.add("bench_frames", dict(bench_key=rec.record_key, mode=mode, level=level,
+                                         **dict(zip(FRAME_COLUMNS, vals))), fsrc)
+
+
+# ------------------------------------------------------------------ host observer CSVs
+
+OBS_INT = ("epoch_ns", "vcpu_run_ns", "vcpu_wait_ns", "vcpu_slices", "qemu_utime", "qemu_stime", "vfio_irq", "rapl_uj")
+
+
+def _to(v: str, kind):
+    v = v.strip()
+    if v == "":
+        return None
+    return kind(v)
+
+
+def read_observers(paths: Iterable[Path], col: Collector) -> None:
+    for p in sorted(Path(x) for x in paths):
+        src = col.file(p, "observer")
+        meta: dict[str, str] = {}
+        header, n_ok, bad, last_utc, end = None, 0, 0, None, None
+        try:
+            lines = p.read_text().splitlines()
+        except Exception as e:
+            col.mark(src[0], "error", f"{type(e).__name__}: {e}")
+            continue
+        for n, line in enumerate(lines, start=1):
+            if not line.strip():
+                continue
+            if line.startswith("#"):
+                body = line[1:].strip()
+                if body.startswith("host_observer"):
+                    meta.update(t.split("=", 1) for t in body.split()[1:] if "=" in t)
+                elif body.startswith("end ") or " gone " in body:
+                    end = body.split()[-1]
+                continue
+            if header is None:
+                header = [h.strip() for h in line.split(",")]
+                continue
+            vals = line.split(",")
+            if len(vals) != len(header):
+                bad += 1
+                continue
+            d = dict(zip(header, vals))
+            try:
+                row = {k: _to(d.get(k, ""), int) for k in OBS_INT}
+                row.update(utc=d.get("utc"), load1=_to(d.get("load1", ""), float))
+            except ValueError:
+                bad += 1
+                continue
+            col.add("observer_samples", dict(observer_file=p.name, seq=n, **row), src)
+            n_ok, last_utc = n_ok + 1, d.get("utc")
+        col.add("observer_sessions", dict(
+            observer_file=p.name, host=meta.get("host"), vmid=meta.get("vmid"), pid=meta.get("pid"),
+            bdf=meta.get("bdf"), interval_s=float(meta["interval"]) if meta.get("interval") else None,
+            kernel=meta.get("kernel"), rapl=meta.get("rapl"), utc_start=meta.get("start"),
+            utc_end=end or last_utc, samples=n_ok, bad_rows=bad), src)
+        if header is None:
+            col.mark(src[0], "error", "no column header line")
