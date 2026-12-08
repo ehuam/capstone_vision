@@ -5,6 +5,9 @@ Video plans (VM 102), from one spec (pipekit/config/videos/<name>.yaml):
     python -m pipekit run       --ledger L --env pipekit/envs/ws.env --work-root /data/work/video
     python -m pipekit ref-plan  --ledger L --env pipekit/envs/ws.env --spec ...
     python -m pipekit run       ...
+    (chip keypoints: bench-plan --spec on the edge ledger, bundle, VM 103, ingest)
+    python -m pipekit render-plan --ledger L --env pipekit/envs/ws.env --spec ...
+    python -m pipekit run       ...
 
 clip-plan: one clip per model input the spec's configurations need. The input's preprocessing is read from the
 model's probe set (calib.json), so a clip is built exactly as the frames the model was calibrated and probed on.
@@ -23,16 +26,19 @@ from pipekit.core.scheduler import Scheduler
 from pipekit.core.settings import load_settings
 from pipekit.models.contract import Contract
 from pipekit.models.requirements import Requirements
-from pipekit.models.video import ClipParams, RefParams, VideoSpec, load_spec
+from pipekit.models.video import ClipParams, RefParams, RenderPanel, RenderParams, VideoSpec, load_spec
 
 from . import stages  # noqa: F401  registers the clip_* and ref_* stages
+from . import stages_render  # noqa: F401  registers the render_* stages
 from .core import find_clip
 
 logger = get_logger(None, __name__)
 
 CLIP_STAGES = ("clip_resolve", "clip_detect", "clip_build")
 REF_STAGES = ("ref_resolve", "ref_run", "ref_record")
+RENDER_STAGES = ("render_resolve", "render_draw", "render_record")
 CLIP_REQUIRES = Requirements(cpus=2, mem_gb=8.0, disk_gb=5.0)
+RENDER_REQUIRES = Requirements(cpus=2, mem_gb=4.0, disk_gb=2.0)
 REF_REQUIRES = Requirements(cpus=2, mem_gb=4.0)
 
 
@@ -110,6 +116,52 @@ class RefScheduler(Scheduler):
         return out
 
 
+def _newest(markers, utc) -> Path:
+    found = sorted(markers, key=utc)
+    if not found:
+        raise FileNotFoundError("no record")
+    return found[-1]
+
+
+class RenderScheduler(Scheduler):
+    """one render per spec: every record it draws is resolved here, so the contract (and the render key) changes
+    when any of them does"""
+
+    def __init__(self, spec: VideoSpec, root: Path, model_cache: Path, models: Dict[str, dict]):
+        self.spec, self.root, self.cache, self.models = spec, Path(root), Path(model_cache), models
+
+    def contracts(self) -> List[Contract]:
+        s, root = self.spec, self.root
+        det_sha = sha256_file(stages.model_path(str(s.detector["onnx"]), self.cache))
+        rng = _range(s)
+        panels = []
+        for c in s.configs:
+            model = model_of(root, c.compile)
+            entry = self.models[model]
+            kind, size, extra = model_input(root, entry)
+            if kind == "topdown_crop":
+                extra = {**extra, "detector_sha256": det_sha}
+            clip = find_clip(root, s.take, s.camera, kind, size, rng, extra)
+            refs = [f for f in root.glob(f"refs/{model}/*/ref.json") if json.loads(f.read_text())["clip_set"] == clip]
+            if not refs:
+                raise FileNotFoundError(f"no FP32 reference of {model} on clip {clip}: run ref-plan first")
+            ref = _newest(refs, lambda f: f.stat().st_mtime)
+            benches = []
+            for f in root.glob(f"bench/{model}/*/bench.json"):
+                b = json.loads(f.read_text())
+                if (b["compile_key"] == c.compile and b["params"].get("clip_set") == clip
+                        and b["platform"] == s.platform):
+                    benches.append((b["created_on"].get("utc") or "", f))
+            if not benches:
+                raise FileNotFoundError(f"no chip keypoints of {c.compile} on clip {clip} ({s.platform}): "
+                                        f"bench-plan --spec, bundle, VM 103, ingest first")
+            bench = sorted(benches)[-1][1]
+            panels.append(RenderPanel(compile=c.compile, label=c.label, model_name=model, layout=str(entry["layout"]),
+                                      clip_set=clip, ref_key=ref.parent.name, bench_key=bench.parent.name))
+        p = RenderParams(s.to_dict(), tuple(panels))
+        return [Contract("render", RENDER_STAGES, p.to_params(), f"{s.name}_render", RENDER_REQUIRES, s.name)]
+
+
 def _load(args) -> Tuple[VideoSpec, Path, Path, Dict[str, dict]]:
     import yaml
     spec = load_spec(args.spec)
@@ -142,3 +194,16 @@ class RefPlanCommand(PlanCommand):
 
     def scheduler(self, args: argparse.Namespace) -> Scheduler:
         return RefScheduler(*_load(args))
+
+
+class RenderPlanCommand(PlanCommand):
+    name = "render-plan"
+    help = "plan the video of a spec (records resolved now: clips, FP32 references, chip keypoints)"
+
+    def add_arguments(self, parser: argparse.ArgumentParser) -> None:
+        super().add_arguments(parser)
+        parser.add_argument("--env", type=Path, required=True)
+        parser.add_argument("--spec", type=Path, required=True)
+
+    def scheduler(self, args: argparse.Namespace) -> Scheduler:
+        return RenderScheduler(*_load(args))
