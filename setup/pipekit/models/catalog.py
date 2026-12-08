@@ -15,6 +15,8 @@ Conventions
   a duplicate or an orphan is reported in the checks table instead of aborting the build (C3).
 - Tables for clips, segments, references, evaluations, jitter and fidelity (design 5.5) are added with the
   workflows that write their sources (W2-W8). PER_FRAME (design 5.6) is fixed now, so those writers follow it.
+- bench_frames is the one per-frame table copied into the catalog (from the bench records' npz timings, decision
+  of 2026-12-08): small fixed columns, and the edge env has no Parquet writer. Keypoints stay read in place.
 
 Bump CATALOG_SCHEMA when a table or column changes meaning; the catalog key includes it.
 """
@@ -23,7 +25,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Optional
 
-CATALOG_SCHEMA = 1
+CATALOG_SCHEMA = 2                  # 2: bench, edgecheck and host observer tables (2026-12-08)
 TYPES = ("text", "double", "bigint", "boolean", "json")
 SEVERITIES = ("error", "warning", "info")
 
@@ -270,10 +272,88 @@ CHIP_COUNTERS = TableSpec(
     ), ("session_id", "folder", "which"),
     (FK(("session_id", "folder"), "chip_hefs", ("session_id", "folder"), "error"),))
 
+# ------------------------------------------------------------------ edge records (pipekit edgecheck, bench)
+
+EDGECHECKS = TableSpec(
+    "edgechecks", "edgecheck.json (EdgecheckRecord): what an edge host is and which telemetry it has", (
+        C("edgecheck_key", "text", "record_key", False),
+        C("platform", "text", "target name: edgesim | upboard"), C("verdict", "text", "pass | warn | fail"),
+        C("module_serial", "text"), C("hailort", "text"), C("firmware", "text"), C("driver", "text"),
+        C("pcie", "text", "current link, e.g. '8.0 GT/s PCIe x2'"), C("virtualization", "text"),
+        C("cpu_model", "text"), C("cpu_cores", "bigint"), C("avx", "json"), C("memory_gb", "double"),
+        C("os_version", "text"), C("kernel", "text"), C("environment_id", "text"),
+        C("telemetry_levels", "json"), C("observers", "json"), C("power_probe_w", "double"),
+        C("not_passed", "json", "checks whose result is not pass"), C("created_utc", "text"),
+    ), ("edgecheck_key",), raw=True)
+
+BENCH = TableSpec(
+    "bench", "bench.json (BenchRecord): one HEF on one platform and module, modes single / pipelined / paced", (
+        C("bench_key", "text", "record_key", False),
+        C("compile_key", "text"), C("model_name", "text"), C("optimize_key", "text"),
+        C("opt_level", "bigint"), C("ratio_requested", "double"), C("tag", "text", "the contract's tag (plan rule)"),
+        C("platform", "text"), C("module_serial", "text"), C("environment_id", "text"), C("hailort", "text"),
+        C("probe_set", "text"), C("decoder", "text"),
+        C("contexts", "bigint", "parse-hef on the edge (C10)"), C("contexts_record", "bigint"),
+        C("hef_sha256", "text"), C("tail_sha256", "text"),
+        C("idle_w", "double"), C("idle_temp_c", "double"), C("cooldown_s", "double"),
+        C("scheduling", "text"), C("power_mode", "text"),
+        C("params", "json", "the contract params (part of the record key)"), C("notes", "json"),
+        C("bundle_id", "text"), C("created_utc", "text"),
+    ), ("bench_key",), (FK("compile_key", "compile", "compile_key", "error"),), raw=True)
+
+BENCH_WINDOWS = TableSpec(
+    "bench_windows", "one timed window of a bench record (mode x level); times in ms, counters in jiffies (USER_HZ 100)", (
+        C("bench_key", "text", "", False), C("mode", "text", "single | pipelined | paced", False),
+        C("level", "text", "T1 (counters) | T2 (+ chip power)", False),
+        C("utc_start", "text"), C("utc_end", "text"), C("frames", "bigint"), C("seconds", "double"), C("fps", "double"),
+        C("lat_p50", "double", "t_send -> t_decode"), C("lat_p95", "double"), C("lat_p99", "double"),
+        C("lat_mean", "double"), C("lat_min", "double"), C("lat_max", "double"),
+        C("chip_p50", "double", "t_send -> t_chip (write, chip, read back; queueing in pipelined)"), C("chip_p95", "double"),
+        C("tail_p50", "double"), C("tail_p95", "double"), C("decode_p50", "double"), C("decode_p95", "double"),
+        C("release_p50", "double", "paced: t_release -> t_decode"), C("release_p95", "double"),
+        C("late_releases", "bigint", "paced: sends more than 10 % of a period after their target"),
+        C("power_avg_w", "double"), C("power_min_w", "double"), C("power_max_w", "double"),
+        C("power_samples", "bigint"), C("power_error", "text"),
+        C("temp_start_c", "double", "max of the two sensors"), C("temp_end_c", "double"),
+        C("mj_per_frame", "double", "power_avg_w / fps"),
+        C("busy_j", "bigint", "guest /proc/stat user+nice+system+irq+softirq; ORT spin-waiting counts as busy"),
+        C("steal_j", "bigint"), C("total_j", "bigint"), C("self_cpu_j", "bigint", "the runner process"),
+        C("hailo_irq", "bigint", "guest hailo interrupts, summed over lines"), C("spec", "json"),
+    ), ("bench_key", "mode", "level"), (FK("bench_key", "bench", "bench_key", "error"),))
+
+BENCH_FRAMES = TableSpec(
+    "bench_frames", "timings_<mode>_<level>.npz of a bench record, one row per frame; monotonic ns (derived: "
+                    "rebuilt with the catalog)", (
+        C("bench_key", "text", "", False), C("mode", "text", "", False), C("level", "text", "", False),
+        C("idx", "bigint", "frame index in the window (probe frame = idx mod set size)", False),
+        C("t_release", "bigint"), C("t_send", "bigint"), C("t_chip", "bigint"), C("t_tail", "bigint"),
+        C("t_decode", "bigint"),
+    ), ("bench_key", "mode", "level", "idx"), (FK(("bench_key", "mode", "level"), "bench_windows",
+                                                   ("bench_key", "mode", "level"), "error"),))
+
+OBSERVER_SESSIONS = TableSpec(
+    "observer_sessions", "a host_observer.sh CSV (setup/pve): its # header and row counts", (
+        C("observer_file", "text", "file name", False),
+        C("host", "text"), C("vmid", "text"), C("pid", "text"), C("bdf", "text"), C("interval_s", "double"),
+        C("kernel", "text"), C("rapl", "text"), C("utc_start", "text"), C("utc_end", "text"),
+        C("samples", "bigint"), C("bad_rows", "bigint"),
+    ), ("observer_file",))
+
+OBSERVER_SAMPLES = TableSpec(
+    "observer_samples", "one host_observer.sh row: cumulative counters of the VM seen from the Proxmox host", (
+        C("observer_file", "text", "", False), C("seq", "bigint", "line number in the file", False),
+        C("utc", "text"), C("epoch_ns", "bigint"),
+        C("vcpu_run_ns", "bigint"), C("vcpu_wait_ns", "bigint"), C("vcpu_slices", "bigint"),
+        C("qemu_utime", "bigint"), C("qemu_stime", "bigint"),
+        C("vfio_irq", "bigint", "restarts with each opening of the device"), C("rapl_uj", "bigint", "wraps"),
+        C("load1", "double"),
+    ), ("observer_file", "seq"), (FK("observer_file", "observer_sessions", "observer_file", "error"),))
+
 # order = load order (referenced tables first)
 TABLES: dict[str, TableSpec] = {t.name: t for t in (
     CATALOG_META, SOURCES, CHECKS, SPLITS, SPLIT_CUTS, OPTIMIZE, OPTIMIZE_OUTPUTS, COMPILE, TAGS,
-    KPT, KPT_GROUPS, CHIP_SESSIONS, CHIP_HEFS, CHIP_RUNS, CHIP_STEPS, CHIP_COUNTERS)}
+    KPT, KPT_GROUPS, CHIP_SESSIONS, CHIP_HEFS, CHIP_RUNS, CHIP_STEPS, CHIP_COUNTERS,
+    EDGECHECKS, BENCH, BENCH_WINDOWS, BENCH_FRAMES, OBSERVER_SESSIONS, OBSERVER_SAMPLES)}
 
 # ------------------------------------------------------------------ per-frame Parquet (W4 / W8 records)
 
