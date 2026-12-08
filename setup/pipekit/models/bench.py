@@ -4,6 +4,8 @@ bench.json is written last and atomically by RecordBench; a dir without it is in
 
 One contract per compile record x platform x mode set (the platform is the target's name). The record key adds
 what is only known on the edge: module serial, HailoRT version, environment ID (D10).
+Mode clip (video plan V14): every frame of a clip set once, one frame in flight, T1 only; its keypoints for the
+render. A clip contract still names the model's probe set (small), but runs only the clip.
 """
 from __future__ import annotations
 
@@ -15,7 +17,9 @@ from .files import FileFact
 from .stage import Telemetry
 
 BENCH_RECORD_SCHEMA = 1
-MODES = ("single", "pipelined", "paced")
+MODES = ("single", "pipelined", "paced")            # the default mode set (probe frames)
+CLIP_MODE = "clip"
+ALL_MODES = MODES + (CLIP_MODE,)
 DECODERS = ("simcc", "yolov8_pose")
 
 
@@ -38,6 +42,7 @@ class BenchParams:
     sampling_period_us: int = 1100
     averaging: int = 256
     tail_threads: int = 0               # ONNX Runtime intra-op threads for the tail; 0 = its default
+    clip_set: Optional[str] = None      # clips/<set_key>/ for mode clip; absent from the params when None
 
     @classmethod
     def from_params(cls, raw: Dict[str, Any]) -> BenchParams:
@@ -48,8 +53,10 @@ class BenchParams:
         if "modes" in kw:
             kw["modes"] = tuple(str(m) for m in kw["modes"])
         p = cls(**kw)
-        if not p.modes or set(p.modes) - set(MODES):
-            raise ValueError(f"modes {list(p.modes)} must be a non-empty subset of {list(MODES)}")
+        if not p.modes or set(p.modes) - set(ALL_MODES):
+            raise ValueError(f"modes {list(p.modes)} must be a non-empty subset of {list(ALL_MODES)}")
+        if (CLIP_MODE in p.modes) != (p.clip_set is not None):
+            raise ValueError("mode clip and clip_set go together")
         if p.decoder not in DECODERS:
             raise ValueError(f"decoder {p.decoder!r} not in {DECODERS}")
         for k in ("single_frames", "depth"):
@@ -64,6 +71,8 @@ class BenchParams:
         """canonical params: this dict is hashed into the contract key"""
         d = asdict(self)
         d["modes"] = list(self.modes)
+        if self.clip_set is None:
+            del d["clip_set"]               # absent: probe-set contracts keep their keys
         return d
 
 
@@ -81,6 +90,8 @@ class BenchInputs:
     parse_hef: Path                     # hailortcli parse-hef output
     contexts: Optional[int]             # from parse-hef: the truth (C10)
     notes: List[str] = field(default_factory=list)
+    clip_frames: Optional[Path] = None  # clips/<set>/frames.npy (re-hashed) for mode clip
+    clip: Optional[Dict[str, Any]] = None   # its calib.json
 
 
 @dataclass(frozen=True)
