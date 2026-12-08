@@ -136,12 +136,13 @@ FROM v_config_chip;
 -- Latency: single and paced (one frame in flight). pipelined is for FPS and energy only: its latency is
 -- queueing (depth x frame time). Energy per frame = W / FPS; above idle = (W - idle) / FPS.
 
--- the newest bench record per HEF, platform, module and params (reruns keep their rows in bench)
+-- the newest probe-set bench record per HEF, platform, module and params (reruns keep their rows in bench;
+-- clip records, which hold video keypoints, are left out)
 CREATE VIEW v_bench_latest AS
 SELECT * FROM (
     SELECT b.*, ROW_NUMBER() OVER (PARTITION BY b.compile_key, b.platform, b.module_serial, b.params
                                    ORDER BY b.created_utc DESC, b.bench_key DESC) AS rn
-    FROM bench b) z
+    FROM bench b WHERE b.clip_set IS NULL) z
 WHERE rn = 1;
 
 -- one row per HEF and platform: the numbers the slides use

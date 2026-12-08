@@ -100,6 +100,7 @@ def test_single_runs_frames_and_keeps_probe(host, frames):
     assert all((w.t["t_decode"] >= w.t["t_tail"]) & (w.t["t_tail"] >= w.t["t_chip"]) & (w.t["t_chip"] >= w.t["t_send"]))
     cuts, kps = kept_arrays(w)
     assert cuts["633"].shape == (4, K, 48) and kps["keypoints"].shape == (4, K, 3)
+    assert kps["box"].shape == (4, 4) and np.isnan(kps["box"]).all() and kps["people"].tolist() == [1] * 4
     assert kps["keypoints"][0, 0, 0] == pytest.approx(50.0) and kps["keypoints"][0, 0, 1] == pytest.approx(25.0)
     s = summarize(w)
     assert s["frames"] == 10 and s["latency_ms"]["p50"] is not None and s["power"] is None
@@ -141,6 +142,13 @@ def test_paced_releases_on_schedule(host, frames):
     assert "latency_from_release_ms" in summarize(w)
 
 
+def test_clip_window_keeps_keypoints_not_cuts(host, frames):
+    w = run_window(FakeChip(), host, frames, WindowSpec("single", "clip", 30.0, frames=len(frames)),
+                   keep=len(frames), keep_cuts=False, counters=fake_counters)
+    cuts, kps = kept_arrays(w)
+    assert cuts == {} and kps["keypoints"].shape == (len(frames), K, 3) and kps["idx"].tolist() == [0, 1, 2, 3]
+
+
 def test_host_refuses_tail_inputs_not_in_split():
     with pytest.raises(ValueError, match="tail inputs"):
         Host(FakeTail(), {"other": (1, K, 48)}, "simcc", (H, W))
@@ -154,6 +162,10 @@ def test_params_refuse_unknown_and_bad_modes():
         BenchParams.from_params({**base, "colour": "rgb"})
     with pytest.raises(ValueError, match="subset"):
         BenchParams.from_params({**base, "modes": ["chip"]})
+    with pytest.raises(ValueError, match="clip_set"):
+        BenchParams.from_params({**base, "modes": ["clip"]})
+    clip = BenchParams.from_params({**base, "modes": ["clip"], "clip_set": "C"}).to_params()
+    assert clip["clip_set"] == "C" and "clip_set" not in BenchParams.from_params(base).to_params()
 
 
 @pytest.mark.parametrize("text,want", [
@@ -213,6 +225,14 @@ def test_plan_contracts_inputs_and_tags(tmp_path):
         "splits/rtmpose_m_halpe26_256x192/s1/split.json",
         "splits/rtmpose_m_halpe26_256x192/s1/tail.onnx",
         "probe/p_rtm/calib.json", "probe/p_rtm/frames.npy"]
+
+
+def test_plan_clip_mode(tmp_path):
+    _compile(tmp_path, "yolov8s_pose_640", "ffff")
+    [c] = BenchScheduler(tmp_path, "edgesim", {"yolov8s_pose_640": "P"}, modes=["clip"],
+                         clips={"yolov8s_pose_640": "CY"}, overrides={"cooldown_s": 0.0, "idle_s": 0.0}).contracts()
+    assert c.params["clip_set"] == "CY" and c.params["modes"] == ["clip"] and c.label.endswith("_bench_clip")
+    assert bench_inputs(c, tmp_path)[-2:] == ["clips/CY/calib.json", "clips/CY/frames.npy"]
 
 
 def test_plan_needs_a_probe_per_model(tmp_path):

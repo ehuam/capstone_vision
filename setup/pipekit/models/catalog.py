@@ -293,6 +293,7 @@ BENCH = TableSpec(
         C("opt_level", "bigint"), C("ratio_requested", "double"), C("tag", "text", "the contract's tag (plan rule)"),
         C("platform", "text"), C("module_serial", "text"), C("environment_id", "text"), C("hailort", "text"),
         C("probe_set", "text"), C("decoder", "text"),
+        C("clip_set", "text", "mode clip (video keypoints); null for probe-set records"),
         C("contexts", "bigint", "parse-hef on the edge (C10)"), C("contexts_record", "bigint"),
         C("hef_sha256", "text"), C("tail_sha256", "text"),
         C("idle_w", "double"), C("idle_temp_c", "double"), C("cooldown_s", "double"),

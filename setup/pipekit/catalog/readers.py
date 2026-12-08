@@ -366,7 +366,7 @@ def read_edge(root: Path, col: Collector) -> None:
             optimize_key=rec.optimize_key, opt_level=rec.opt_level, ratio_requested=rec.ratio_requested,
             tag=rec.tag or "", platform=rec.platform, module_serial=rec.module_serial,
             environment_id=rec.environment_id, hailort=rec.hailort_version, probe_set=rec.probe_set,
-            decoder=rec.decoder, contexts=rec.contexts, contexts_record=rec.contexts_record,
+            decoder=rec.decoder, clip_set=(rec.params or {}).get("clip_set"), contexts=rec.contexts, contexts_record=rec.contexts_record,
             hef_sha256=(rec.hef or {}).get("sha256"), tail_sha256=(rec.tail or {}).get("sha256"),
             idle_w=idle.get("avg_w"), idle_temp_c=_maxtemp(idle.get("temperature")),
             cooldown_s=(rec.cooldown or {}).get("seconds"), scheduling=(rec.chip or {}).get("scheduling"),
