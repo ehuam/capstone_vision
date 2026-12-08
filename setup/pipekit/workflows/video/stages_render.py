@@ -35,7 +35,7 @@ from pipekit.models.video import (
 from . import render as R
 
 DEFAULTS = {"trace_joints": ["right_ankle"], "jitter_window_s": 1.0, "size": [1920, 1080], "encoder": "libx264",
-            "crf": 18, "stills_s": [], "still_pct_box": 0.5, "spike_pct_box": 1.0}
+            "crf": 18, "stills_s": [], "still_pct_box": 0.5, "spike_pct_box": 1.0, "still_trim_s": 1.5}
 
 
 def _git_commit():
@@ -120,7 +120,8 @@ class DrawRender(Stage):
             clip = data.clips[pan.clip_set]
             fp = data.fp32[i]["kp_frame"].astype(np.float64)
             q = to_frame(data.int8[i]["keypoints"][..., :2], clip["preprocessing"], clip["items"])
-            s = R.summarize(q, fp, box_h, joint, window, float(opt["still_pct_box"]), float(opt["spike_pct_box"]))
+            s = R.summarize(q, fp, box_h, joint, window, float(opt["still_pct_box"]), float(opt["spike_pct_box"]),
+                            int(round(float(opt["still_trim_s"]) * 30)))
             chip_ms = (data.int8[i]["t_t_decode"] - data.int8[i]["t_t_send"]) / 1e6
             s["chip_ms"], s["fp"], s["q"] = chip_ms, fp, q
             s0 = int(s["still_from"])

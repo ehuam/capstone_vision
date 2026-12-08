@@ -14,7 +14,7 @@ from typing import Dict, List, Sequence, Tuple
 
 import numpy as np
 
-RENDER_VERSION = "1.0.0"
+RENDER_VERSION = "1.1.0"                                          # 1.1: settling trim on the end still
 JOINTS = {"nose": 0, "left_ankle": 15, "right_ankle": 16}        # COCO-17 indices, shared by Halpe-26
 COCO_EDGES = ((15, 13), (13, 11), (16, 14), (14, 12), (11, 12), (5, 11), (6, 12), (5, 6), (5, 7), (6, 8),
               (7, 9), (8, 10), (1, 2), (0, 1), (0, 2), (1, 3), (2, 4), (3, 5), (4, 6))
@@ -64,10 +64,10 @@ def end_still(fp32_joint: np.ndarray, box_h: np.ndarray, still_pct_box: float) -
 
 
 def summarize(int8: np.ndarray, fp32: np.ndarray, box_h: np.ndarray, joint: int, window: int,
-              still_pct_box: float, spike_pct_box: float) -> Dict[str, np.ndarray]:
+              still_pct_box: float, spike_pct_box: float, still_trim: int = 0) -> Dict[str, np.ndarray]:
     """every per-frame series the render draws, for one configuration"""
     err_px, err_pct = error_per_frame(int8, fp32, box_h)
-    s0 = end_still(fp32[:, joint], box_h, still_pct_box)
+    s0 = min(len(fp32), end_still(fp32[:, joint], box_h, still_pct_box) + still_trim)   # settling trim    
     q_steps = steps_pct(int8[:, joint], box_h)
     spike = np.zeros(len(int8), bool)
     spike[s0:] = q_steps[s0:] > spike_pct_box
