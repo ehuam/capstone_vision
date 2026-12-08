@@ -28,7 +28,9 @@ from pipekit.models.settings import HostSettings
 
 TASK_RESULT_SCHEMA = 1
 IN_RECORD = ("optimized.har", "probe_outputs.npz", "*.hef", "*_compiled.har",   # not copied twice
-             "timings_*.npz", "probe_cut.npz", "keypoints_probe.npz")          # bench
+            "timings_*.npz", "probe_cut.npz", "keypoints_probe.npz",          # bench
+             "keypoints_clip.npz")             
+
 
 
 def _export(results: Path, key: str, work: Path, data: Path, result: dict) -> Path:
