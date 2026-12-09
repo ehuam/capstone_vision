@@ -1,0 +1,123 @@
+#+TITLE: What is left, and in what order (plan, 2026-12-09)
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-12-09 Wed>
+#+FILETAGS: :plan:depth:jitter:sway:eval:schedule:
+#+STARTUP: overview
+
+Status: *plan for agreement; no code written.* Replaces the schedule (section 7) of
+[[file:claude/remaining_work_plan_2026-12-05.org]]; its workflows (W1-W10) and principles still hold.
+Presentation Thu 2026-12-10; project complete Tue 2026-12-15.
+Companions: [[file:claude/video_results_2026-12-08.org]], [[file:claude/edge_bench_results_2026-12-07.org]],
+[[file:claude/session_log_2026-12-08.org]].
+
+* 1. Where we are
+| Workflow | Plan (12-05) | Status 12-09 |
+|----------+--------------+--------------|
+| W1 detect | boxes per take | done for one take (eval_01 T02 turns, front), via =clip-plan= |
+| W2 clip | crops per take | done for one take |
+| W3 segment | move and still boundaries | not built; the end still comes from a rule (FP32 trace joint below 0.5 % of box height) |
+| W4 ref | FP32 keypoints | done for one take (RTMPose, YOLOv8s) |
+| W5 emu | optional fallback | skipped: the chip delivered |
+| W6 edgecheck | edge sanity | done (VM 103) |
+| W7 bench | chip cost and keypoints | done on the edge proxy: chip mode for every HEF; clip mode for 3 configs on T02 |
+| W8 eval | 2D, agreement, *3D mm*, jitter | partial: the render computes 2D error and pixel jitter for one take; no depth, no mm, no agreement rate, no record |
+| W9 report | figures and video from records | video done (render =ffe18ee59da1d352=); charts and slides open |
+| W10 power join | board power | not started |
+| study driver | one file runs all | not built |
+| board run | UP board | not done; every number is the edge proxy |
+
+The stereo depth (=front/depth.u16.zst=, 640 x 360, aligned to CAM_A, mm; =depth.csv= timestamps) is recorded
+on every take and read by nothing yet.
+
+* 2. The new item: jitter against measured stillness
+** 2.1 Why
+The jitter result compares each model's motion in the end still to zero. A person standing is never
+perfectly still (breathing, sway, weight shifts), and the current evidence that the ankle did not move
+is FP32 itself, a model. The depth camera measures the body's real motion independently of any pose
+model. Jitter is then *model motion beyond the measured sway*, not motion beyond zero.
+** 2.2 Three quantities, one unit (mm per frame)
+| Quantity | Measures | Source |
+|----------+----------+--------|
+| sensor floor | what the depth camera reports when nothing moves | static background patch (wall or floor away from the dancer) in the still |
+| body sway | the dancer's real motion while standing | depth pixels of the dancer, back-projected to 3D; centroid of the body and of the lower legs |
+| model motion | what each model reports | keypoints mapped to depth pixels and back-projected (the depth join) |
+Variances add: measured sway^2 = true sway^2 + floor^2; model motion^2 = true sway^2 + model error^2.
+Excess jitter = sqrt(max(0, model^2 - sway^2)), reported with the ratio model / sway.
+The statistic is the same everywhere: RMS of the frame-to-frame step (as in the render), not position
+spread, so like is compared with like.
+** 2.3 Steps (the depth join, shared with 3D error)
+1. Still window: frames of the end still (render's rule; later W3).
+2. Pair each colour frame with the depth frame nearest in =ts_dev=; record the largest offset.
+3. Keypoint -> depth pixel: =frame_map= (model px -> upright frame), undo the upright rotation (back to
+   sensor orientation), x 0.5 (1280 x 720 -> 640 x 360).
+4. Depth at a keypoint: median of valid (non-zero) pixels in a 5 px window (E4 of the 12-05 plan).
+5. Back-project (u, v, z) -> (x, y, z) mm with CAM_A intrinsics from the take's =calib.json=, scaled to
+   640 x 360.
+6. Dancer mask: depth pixels inside the detector box (mapped to depth pixels) within a band around the
+   dancer's median depth; floor rows below the FP32 ankles removed. Lower-leg region: the mask between
+   the FP32 knee and ankle rows.
+7. Static patch: a background region outside every box of the still; per-frame median depth.
+** 2.4 Outputs
+| Output | Use |
+|--------+-----|
+| per joint: 3D error vs FP32 (mm, median, p95) over the take | the proposal's Phase 4 metric |
+| per joint: step RMS in the still (mm / frame), FP32 and INT8 | jitter in physical units |
+| sway: body and lower-leg centroid step RMS (x, y, z) | the honest baseline |
+| sensor floor (mm / frame) | the limit of what depth can resolve |
+| excess jitter and ratio per model | the headline: "INT8's ankle moves N x the dancer's real sway" |
+| plot: sway, FP32 and INT8 ankle step over the still | one slide / one figure |
+** 2.5 Known weaknesses (report, do not hide)
+- Ankle and foot sit on a limb edge and near the floor: depth mixes foot, floor and background (edge
+  bleed). Mitigations: median window, lower-leg region instead of the ankle point, report the share of
+  valid pixels per keypoint.
+- Stereo noise grows steeply with distance: the floor is measured per take, not taken from a spec.
+- Standing sway pivots at the ankles: whole-body sway overstates ankle motion, so it is a generous
+  allowance (conservative for the jitter claim); the lower-leg region is the tighter baseline.
+- One subject, one session.
+
+* 3. Decisions needed before code
+| # | Decision | Options | Proposed |
+|---+----------+---------+----------|
+| G1 | where the code lives | standalone script; stage of the video workflow; full W8 workflow | stage =eval-plan= of the video workflow (spec, records, content keys already there); full W8 later |
+| G2 | keypoint depth | depth at the keypoint; dancer's lower-leg depth for every leg joint | both recorded; headline uses keypoint depth with valid-pixel share, lower-leg as the check |
+| G3 | sway regions | body centroid; lower legs; both | both |
+| G4 | static patch | fixed region in the spec; automatic (farthest from every box) | automatic, written to the record, overridable in the spec |
+| G5 | depth band for the mask | fixed +/- mm; from the depth histogram | fixed +/- 400 mm around the dancer's median (decide on the first take) |
+| G6 | takes | T02 only; all of eval_01 | T02 first; all 12 takes if the schedule holds (section 4) |
+| G7 | also on the render | no; add mm numbers to the overlay | no for 12-15 (render stays pixel); figure from the record |
+
+* 4. Schedule
+| Day | Work | Result |
+|-----+------+--------|
+| Wed 12-09 | slides (opening clip, main chart, precision arrows, host share, jitter still); rehearsal; no new code | presentation ready |
+| Thu 12-10 | *presentation*; evening: decisions G1-G7 | design agreed |
+| Fri 12-11 | code: depth reader, pairing, keypoint -> depth pixel, mask, metrics; tests on synthetic depth maps (run on VM 102 by Edgar) | =eval-plan= passes tests |
+| Sat 12-12 | run on T02; sanity checks (floor, sway, valid share); first figure. Overnight: clip / ref / bench for the other eval_01 takes (optional, G6) | jitter vs sway on T02 |
+| Sun 12-13 | eval on all takes (if run); results doc; board run if the board is ready | results in mm |
+| Mon 12-14 | write-up: methods, results, limitations; figures from records | draft |
+| Tue 12-15 | final pass; housekeeping docs; *complete* | done |
+Order if time runs short: depth join and sway on T02 > write-up > more takes > board run.
+
+* 5. For the presentation (12-10)
+- Jitter stays in pixels, framed as: "positions are compared against the full-precision model; stillness
+  is compared against reality."
+- FP32 at 1.0 px / frame is the floor; INT8 16-bit depthwise is 16x it.
+- Next step slide: depth-measured sway baseline, 3D error in mm.
+
+* 6. Out of scope for 12-15
+Study driver (C7); W3 segmentation; W5 emulator; W10 power join and board power; =cpu= mode; side
+camera and two-camera fusion; raw vs encoded PSNR / SSIM; more subjects and lighting. Optional if a
+half day appears: SimCC score-gap check (why RTMPose jitters); FP32 jitter spectrum at 1 Hz (codec control).
+
+* 7. Open items
+- [ ] Slides and rehearsal (12-09).
+- [ ] Decisions G1-G7 (12-10).
+- [ ] =eval-plan= stage and tests (12-11).
+- [ ] T02 depth run and results doc (12-12 / 12-13).
+- [ ] Write-up (12-14 / 12-15).
+- [ ] Housekeeping: commit the =task.py= line and the =mmap_mode= fix if not yet; update
+      [[file:claude/handoff_2026-12-07.org]], [[file:claude/edge_benchmark_vm103_plan.org]] (OpenCV, scheduling),
+      [[file:claude/catalog_design.org]] (schema 2).
+
+* Change Log
+- 2026-12-09: first version; replaces the schedule of the 12-05 plan; adds the depth-measured sway baseline.
