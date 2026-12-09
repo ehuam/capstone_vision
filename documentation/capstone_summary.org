@@ -1,0 +1,136 @@
+#+TITLE: Capstone Technical Synthesis & Conflict-Resolved Project Reference
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-12-09 Wed>
+#+FILETAGS: :capstone:synthesis:hailo8:pipekit:rtmpose:yolo:jitter:viewpoint:
+#+STARTUP: overview
+
+* 1. Executive Summary & Temporal Conflict Resolution
+This document synthesizes the complete engineering, experimental, and empirical record of the Master's Capstone project across all uploaded runbooks, session logs, architecture designs, and benchmark reports (October 25 – December 9, 2026). Where earlier plans, pilot logs, or proposal drafts conflict with later empirical measurements, **the most recent verified ground truth overrides earlier assumptions**:
+
+| Conflict Area | Superseded Early Assumption / Plan | Authoritative Current State (Dec 2026) |
+|---------------+------------------------------------+----------------------------------------|
+| **Capture Host & Network** | Mac Studio M1 Ultra via MoCA (~390 Mbps ceiling) | **VM 102 (`capstone-ws`)** on `cisco-1st-floor` `gi14` via TP-Link `TL-SG2428P` (~245–257 Mbps H.265 VBR + Zstd depth, 0 gaps) |
+| **Camera Rig & Naming** | S1 (`.101`) Front, S2 (`.102`) Side | **Front = OAK-D S2 (`.103`)**, **Side = OAK-D S2 (`.102`)**; original S1 (`.101`) parked offline |
+| **Exposure & Lighting** | 2,000–2,500 µs / ISO 200–800; room lights; multiple presets | **5,000 µs / ISO 150 / 5,600 K / focus 116**; 2× amaran Halo 300x @ 100% + Octa Dome 90 (~1,300–1,600 lux, CV 0.01–0.02%) |
+| **Dataset Scope & Subjects** | Bachata + Salsa On2, 6 recruited dancers, multiple outfits | **Single subject (`P01`)**, fixed outfit/shoes, **Bachata only** (135 BPM: `basic`, `turns`, `grapevine` with level drop); `calib_01` (10 takes) + `eval_01` (12 takes) |
+| **Zero-Motion Baseline** | Opening 0–3 s A-pose before movement | **End still (15–38.5 s)**; recorder start-up takes ~12–13 s after Enter, so the walk and opening still are never recorded |
+| **DFC GPU Compute** | Local RTX 5070 Ti eGPU on VM 102 | **Hofstra HPC NVIDIA A100-SXM4-80GB** in Apptainer (`dfc-3.34.0_fd22ba98ba76.sif`); RTX 5070 Ti (`sm_120`) unsupported by DFC's TF 2.18 / CUDA 12.5 |
+| **Edge Runtime & Baseline** | OpenVINO on UP Squared Pro | **ONNX Runtime 1.18.0 (CPU, non-AVX)** on **VM 103 (`capstone-edgesim`)** as edge proxy; physical UP Squared Pro (`N4200`, PCIe Gen2 x2) pending assembly |
+| **Compression Sweep Scope** | 19 compilations (YOLOv8s grid + n/m controls) | **50 real HEFs**: full 45-config YOLOv8-pose grid (`n/s/m` × `L0–L4` × `r0/0.3/0.6`) + 3 RTMPose-m + 2 RTMW-l |
+| **Fidelity vs. Stability** | Static probe-frame pixel error predicts usability | **Placement ≠ Stability ≠ Viewpoint**: RTMPose 16-bit depthwise fixes static frontal error (`47% -> 2.8%`) but exhibits `16×` standing ankle jitter (`16.1 px`) and collapses in profile (`18.4–28.4%`) |
+
+---
+
+* 2. Hardware, Network & Compute Infrastructure
+** 2.1 Proxmox Virtualization Host (`prod-node1`)
+- **Hardware:** Minisforum MS-01 (Intel Core i9-13900H: 14C/20T; P-cores `0–11` @ 5.2–5.4 GHz, E-cores `12–19` @ 4.1 GHz), 62 GiB RAM, Proxmox VE 9.1.1 (`6.17.2-1-pve`).
+- **Isolation & Operational Rules:** Strict **one-VM-at-a-time** execution rule during timed runs; Secure Boot enabled (kernel lockdown blocks raw `setpci`); firmware-first PCIe AER; Chrony synced to SG-5100 (`192.168.86.1`, ~6–67 µs accuracy).
+- **VM 102 (`capstone-ws`):** 16 vCPUs (`host`), 48 GB fixed RAM, 200 GB OS disk + 800 GB `/data` ZFS corpus volume, Ubuntu 22.04.5 (`5.15.0-202-generic`). Houses three isolated Python environments:
+  1. `~/envs/capture` (Python 3.11, `depthai==3.11.0`, `zstandard==0.25.0`, `ffmpeg`).
+  2. `~/envs/onnx-tools` (Python 3.11, `onnx==1.16.0`, `onnxruntime==1.18.0`, `onnxsim==0.6.3`, `numpy==1.26.4`).
+  3. `~/envs/hailo-dfc` (Python 3.10, Hailo DFC `3.34.0`, TensorFlow `2.18.0`, `CUDA_VISIBLE_DEVICES=-1`).
+  4. `~/envs/torch-cuda` (Python 3.11, PyTorch CUDA 12.8+ on RTX 5070 Ti eGPU, `onnxruntime==1.32.0`, `duckdb==2.0.1`, `pandas==3.1.2`, `pyarrow==26.0.1`).
+- **VM 103 (`capstone-edgesim`, Edge Proxy):** 4 vCPUs pinned to host E-cores `16–19` using custom QEMU CPU model `custom-edge-goldmont` (`Westmere` + `sha-ni`, **0 AVX flags**), 8 GB fixed RAM, 64 GB disk, PCIe Gen3 x2 passthrough of **Hailo-8 M.2 (`HM218B1C2LA`, serial `HLLWMB0214600100`, firmware `4.24.0`)**, offline Python venv `edge-ce7b1688306e` (`hailort==4.24.0`, `onnxruntime==1.18.0`, `numpy==1.26.4`, `opencv-python-headless==4.11.0.86`).
+- **Target Deployment Board (Pending):** AAEON UP Squared Pro (`UPN-APLP4F-A10-0864`, Intel Pentium N4200 Goldmont 4C/4T, 8 GB LPDDR4, 64 GB eMMC, PCIe Gen2 x2) with a second identical Hailo-8 M.2 module.
+
+** 2.2 Dual-Camera Vision Network (VLAN 85 / VLAN 86)
+- **Topology:** Isolated L2 `VLAN 85` (`192.168.85.0/24`, no gateway) on TP-Link `TL-SG2428P` (flow control enabled on ports `1/0/1` and `1/0/3`) → trunk `1/0/24` → Cisco Catalyst C1300 `gi16` → `gi14` (`vmbr1`). `VLAN 86` provides air-gap-toggled internet egress via Netgate SG-5100.
+- **Active Sensors:**
+  - `front` (`192.168.85.103`, MxId `1944301091F1812600`, bootloader `0.0.28`, port `1/0/3`).
+  - `side` (`192.168.85.102`, MxId `19443010F1A7EF8B00`, bootloader `0.0.28`, port `1/0/1`).
+  - `s1` (`192.168.85.101`, MxId `1944301031E1211300`, factory bootloader `0.0.19`, parked offline).
+
+---
+
+* 3. Corpus Acquisition & Calibration Engineering
+** 3.1 Capture Protocol & Validation
+- **Streams:** 1280×720 @ 30 FPS on-camera H.265 Main VBR (20 Mbps, 1 s GOP, 0 B-frames, rotated `cw` to 720×1280 upright) + lossless Zstd-compressed 640×360 `uint16` aligned stereo depth.
+- **Camera Start-Up Offset:** Barrier synchronization aligns thread start ~12.03 s after Enter; waiting for each camera's first IDR I-frame discards 6–16 frames, yielding a deterministic `313–339 ms` inter-camera offset (requires hardware `fsync` before multi-view 3D fusion).
+- **Corpus Inventory (Zero Gaps Across All 44 Streams):**
+  - `calib_01` (2026-12-01): 10 kept takes (9 calibration across `F, D, S` facings × 3 moves; 1 held-out probe `T10` facing `D`, `turns`), 1 excluded.
+  - `eval_01` (2026-12-04): 12 kept takes (`F` and `D` facings × 3 moves × 2 repeats), 14 excluded for choreography/label mismatches. Every take contains 13 (`basic`, `turns`) or 15 (`grapevine`) choreographed move segments followed by a 15–38.5 s stationary end-still.
+
+** 3.2 Calibration & Probe Set Construction (`calib-select` & `calib-build`)
+- **Motion-Balanced Selection:** Splits streams at median frame-to-frame luminance delta (75% high-motion dance frames, 25% low-motion/still frames) and filters with FP32 `yolov8m-pose.onnx` (`conf >= 0.5`, single person, `box_height >= 0.25`).
+- **Content-Addressed Sets (List `7e233b571481c2d8`):**
+  - `640x640` (`yolo_letterbox`, pad `114`): Calib `00bf17f5611b2559` (1,024 frames) / Probe `a890e2e06847bd58` (32 frames).
+  - `256x192` (`topdown_crop`, 1.25× padding): Calib `de8ba3ac4f5c172d` (1,024 frames) / Probe `2340c25ef7f884b9` (32 frames).
+  - `384x288` (`topdown_crop`, 1.25× padding): Calib `cdad7ff026c4b296` (1,024 frames) / Probe `b69688e8dd3221dd` (32 frames).
+
+---
+
+* 4. `pipekit` Orchestration Engine & Provenance Architecture
+- **Contract-Driven Execution:** Separates declarative experiment definitions (`Contract`, SHA-256 keyed by workflow, stages, and parameters) from local file-locked state (`Ledger` using `fcntl.flock` + atomic `os.replace`) and content-addressed output records (`split.json`, `optimize.json`, `compile.json`, `bench.json`, `render.json`, written atomically marker-last).
+- **Portability & Bundles:** `pipekit bundle` packages `git archive HEAD`, verified `SHA256SUMS`, input artifacts, and isolated per-task ledgers for execution on Hofstra HPC Slurm arrays (Apptainer `--nv` on NVIDIA A100 GPUs, limited to `GrpTRES gres/gpu=1, mem=64G`) and VM 103 edge targets.
+- **Critical Provenance & Numerics Gates:**
+  - *TF32 Emulation Gate:* Discovered that Ampere A100 default TF32 math introduced ~`4.0e-3` relative error into the normalization gate; worker disables TF32 during emulation (`tf32: false`) while preserving TF32 speed for QFT/AdaRound training.
+  - *Model-Script Drift Verification:* `pipekit.hailo.model_script` parses `.alls` directives and verifies 0 drift across all 60 optimization records.
+  - *Analytical Catalog (`53305a1906b5132c`):* DuckDB + Parquet read-model consolidating 1,703 sources, 218,252 per-frame benchmark rows, and 40,784 Proxmox host observer samples.
+
+---
+
+* 5. Comprehensive Experimental Results
+** 5.1 Graph Partitioning & Compile Placement
+All five architectures require splitting unmappable post-convolution heads onto the host CPU, achieving FP32 numerical equivalence within `1.3e-6` (YOLO `0.0`):
+- **YOLOv8-pose (`n`, `s`, `m`):** Cut before the 9 head `Reshape` ops. Context counts are strictly invariant to optimization level (`L0–L4`) and 4-bit weight ratio (`0.0, 0.3, 0.6`): **2 contexts** for `yolov8n` and `yolov8s`, **3 contexts** for `yolov8m`.
+- **RTMPose-m Halpe-26 (`256x192`):** Cut at `Reshape_212` (`1×26×8×6`), moving ScaleNorm + SimCC head to CPU (`0.48 ms` tail). Standard 8-bit uses **3 contexts**; 16-bit depthwise (`E2`) requires **4 contexts**.
+- **RTMW-l Whole-Body (`384x288`, 133 keypoints):** Dual-scale cut at `Relu_396` (`1×133×12×9`) and `Relu_418` (`1×133×24×18`). L1 uses **5 contexts**; `E2` 16-bit depthwise failed default compilation and required `compiler_optimization_level=max` (**30 h 10 min**, 5 partition passes: `[12, 8, 6, 6, 7]`), compiling into **8 contexts** (50.6 MB HEF, 97.7% cluster SRAM utilization).
+
+** 5.2 Quantization Fidelity & Optimization Cost (`kpt_probe` on 32 Probe Frames)
+1. **YOLOv8-Pose 45-Config Grid:**
+   - *Without 4-bit weights (`r=0.0`):* L0 is already within `0.85–0.94%` of box height (`3.27–3.73 px`); L2–L4 reach `0.62–0.74%`.
+   - *Heavy 4-bit collapse (`r=0.6`) at L0/L1:* Without AdaRound, `yolov8m` misses **32/32** people at L0/L1, `yolov8s` misses **31/32** at L0 (`9.50 px` on survivor), and `yolov8n` misses **16/32** (`5.28 px`).
+   - *AdaRound repair (`L3/L4`):* Restores all three models at `r=0.6` to **0 misses** and `2.64–2.77 px` (`0.67–0.72%` box height), converging near `r=0.0` (`2.40–2.48 px`). Best overall accuracy: **`yolov8s L4 r0.3` at `2.27 px` (`0.58%`)**.
+   - *Compute Cost:* L3 and L4 execute identical algorithm pipelines (AdaRound), with L4 running 3.6× longer (`yolov8s` L3: ~57–71 min vs. L4: ~202–246 min on A100). Ankles are consistently the weakest joint group (`2.13–3.72 px` at L4 vs. `20.58 px` at L0 `r0.6`).
+2. **RTM Mixed-Precision Discovery:**
+   - *Naive PTQ (`L0`/`L1`) Collapse:* Destroys CSPNeXt backbones (`102 px` median error for RTMPose-m at L0, `~57 px` at L1; `8.56 px` median / `142.45 px` p90 for RTMW-l at L0).
+   - *Root Cause:* Pointwise convolutions following narrow-range depthwise convolutions amplify 8-bit quantization noise (`conv16` drops to `-6.38 dB`).
+   - *E2 Recipe (`16-bit depthwise` + `L1 bias correction`):* Restores RTMPose-m to **`5.06 px`** (`4.27` body, `5.70` ankles, `8.55` feet) and RTMW-l to **`1.00 px`** (`1.58` feet, `1.41` hands). Both bias correction and 16-bit depthwise are required (`E2-L0` fails at `-0.51 dB`); adding 16-bit regular convolutions (`E1`, `E4`, `E5`) degrades accuracy; QFT (`L2`) improves feature cosine (`0.77 -> 0.88`) but degrades keypoints (`5.06 -> 6.52 px`).
+
+** 5.3 Edge Proxy Hardware Benchmarks (VM 103, 50 HEFs + Observer Cross-Check)
+- **Measurement Stability:** Drift HEF (`yolov8m L0 r0.0`) varied by only `0.24%` FPS over 5 h 10 min; chip power scales at `~16 mW/°C` (`72–77 °C`). Guest `/proc/stat` and Hailo IRQ counters match Proxmox host vCPU `schedstat` and `vfio-msi` interrupts within `1–4%`.
+- **Per-Model Performance Summary (End-to-End Proxy vs. Chip-Only):**
+
+| Model | Config / Variant | Ctx | Single p50 / p95 (ms) | Host Share | Pipelined FPS (Chip-Only) | Energy (mJ/fr) | Above Idle (mJ) | 30 FPS Paced |
+|-------+------------------+-----+-----------------------+------------+---------------------------+----------------+-----------------+--------------|
+| **RTMPose-m** | 8-bit L1 (`997477f1`) | 3 | `10.68 / 10.71` | 4% (`0.54 ms`) | `95.96` (`95.59`) | `12.1` | `2.6` | Pass (0 late) |
+| **RTMPose-m** | E2 dw16 (`65bdea7f`) | 4 | `13.39 / 13.42` | 4% (`0.54 ms`) | `77.59` (`77.28`) | `15.5` | `3.6` | Pass (0 late) |
+| **YOLOv8n** | 15-HEF median | 2 | `15.13 / 19.06` | **46%** (`6.98 ms`) | **`100.0`** (`195.7`) | `13.9` | `4.7` | Pass (0 late) |
+| **YOLOv8s** | 15-HEF median | 2 | `18.28 / 22.13` | **38%** (`6.96 ms`) | **`97.9`** (`112.2`) | `23.2` | `13.7` | Pass (0 late) |
+| **YOLOv8m** | 15-HEF median | 3 | `26.17 / 27.73` | 26% (`6.94 ms`) | `55.0` (`54.4`) | `51.5` | `34.7` | Pass (0–4 late) |
+| **RTMW-l** | L1 8-bit (`4dadcccd`) | 5 | `43.9` p50 | 8% (`4.68 ms`) | `24.4` (`24.3`) | `62.5` | `24.2` | **Fail** |
+| **RTMW-l** | E2 dw16 cmax (`91e3ffdf`) | 8 | `54.6` p50 | 8% (`4.68 ms`) | `20.2` (`20.2`) | `77.9` | `31.0` | **Fail (450/451)** |
+
+- **Host-Bound Bottleneck:** The ONNX Runtime CPU tail + decode costs a fixed `~6.95 ms` across all YOLOv8 sizes. In pipelined execution, the 4 non-AVX cores saturate at 100%, capping `yolov8n` at `100.0 FPS` (48.6% below its `195.7 FPS` chip-only speed) and erasing chip-level 4-bit throughput gains (`+3.0–7.5%`).
+- **Camera-Rate Idle Dominance:** At 30 FPS (`paced` mode), static chip idle power (`~0.90 W`) dominates energy (`33–35 mJ/frame` for RTMPose/YOLOv8n vs. `3–5 mJ` dynamic compute energy).
+
+** 5.4 Continuous Video Evaluation: Jitter & Viewpoint Sensitivity (`eval_01` T02 & T03)
+Full-take evaluation (`1,784–1,794` frames @ 30 FPS) using shared FP32 `yolov8m-pose` crops reveals two critical failure modes invisible in static frontal probe screens:
+
+| Take & View | Metric (Right Ankle / Whole Body) | RTMPose 8-bit L1 | RTMPose 16-bit dw (E2) | YOLOv8s L4 r0.3 |
+|-------------+-----------------------------------+------------------+------------------------+-----------------|
+| **T02 Turns (Front)** | Whole-take median error (% box) | `47.0%` (`53.1` p95) | `2.8%` (`7.8` p95) | **`0.70%`** (`0.86` p95) |
+| **T02 Turns (Front)** | End-still RMS jitter (FP32 / INT8) | `1.01 / 214 px` (**212×**) | `1.01 / 16.1 px` (**16×**) | **`0.53 / 5.4 px`** (**10×**) |
+| **T02 Turns (Side)** | Whole-take median error (% box) | `47.6%` (`57.5` p95) | **`28.4%`** (`45.2` p95) | **`0.66%`** (`0.94` p95) |
+| **T02 Turns (Side)** | End-still RMS jitter (FP32 / INT8) | `1.10 / 300 px` (**273×**) | `1.10 / 222 px` (**203×**) | **`0.59 / 7.2 px`** (**12×**) |
+| **T03 Grapevine (Front)** | Whole-take median error (% box) | `47.4%` (`55.0` p95) | `2.8%` (`4.6` p95) | **`0.60%`** (`0.77` p95) |
+| **T03 Grapevine (Front)** | End-still RMS jitter (FP32 / INT8) | `1.20 / 236 px` (**196×**) | `1.20 / 16.4 px` (**14×**) | **`0.82 / 6.2 px`** (**8×**) |
+| **T03 Grapevine (Side)** | Whole-take median error (% box) | `48.2%` (`59.3` p95) | **`18.4%`** (`24.7` p95) | **`0.64%`** (`0.83` p95) |
+| **T03 Grapevine (Side)** | End-still RMS jitter (FP32 / INT8) | `1.42 / 365 px` (**257×**) | `1.42 / 169 px` (**119×**) | **`0.71 / 5.3 px`** (**7×**) |
+
+1. **Placement ≠ Stability:** Even when RTMPose E2 places joints within `2.8%` of box height frontally, its right ankle shimmers at `16.1–16.4 px/frame` (`14–16×` FP32's `1.01–1.20 px`, with `78–81%` of still frames spiking >1% box height). SimCC 1D peak-selection quantization creates near-ties between adjacent bins that flip under sensor noise.
+2. **Viewpoint / Orientation Collapse:** In profile views, contralateral limb self-occlusion makes SimCC score rows ambiguous; quantized RTMPose E2 collapses to `18.4–28.4%` error and `169–222 px` still jitter. Crucially, when the dancer turns mid-spin to face the side camera (frame 301 of `turns` side), error instantaneously recovers to **`4.0%`**, proving that **dancer body orientation—not camera hardware—governs failure**.
+3. **YOLOv8s Robustness:** Coordinate regression (`YOLOv8s L4 r0.3`) remains invariant across viewpoints (`0.60–0.70%` error, `5.3–7.2 px` jitter), trading off the absence of toe/heel keypoints (COCO-17 vs. Halpe-26).
+
+---
+
+* 6. Consolidated Limitations & Remaining Work
+- **Known Limitations to State Explicitly:**
+  1. *Edge Proxy vs. Target Silicon:* All hardware timings come from VM 103 (Gracemont E-cores @ 4.1 GHz, PCIe Gen3 x2) rather than the physical UP Squared Pro (Goldmont N4200 @ 1.1–2.5 GHz, PCIe Gen2 x2).
+  2. *Reference Ground Truth:* Errors are measured against FP32 ONNX inference on the same frames rather than optical motion capture; single subject (`P01`), fixed lighting, Bachata only.
+  3. *Pipeline Boundaries:* End-to-end edge latency excludes H.265 video decode, rotation/cropping, and top-down person detection (`yolov8m-pose`).
+- **Immediate Next Steps:**
+  1. Assemble the UP Squared Pro with the second Hailo-8 module, run `edgecheck`, execute the 50-HEF sweep (`warmup_s=10`), and run the module cross-check.
+  2. Execute `bench` `cpu` mode (ONNX Runtime FP32 baseline on all 5 models) on VM 103 and the UP Squared Pro to establish true accelerator speedup denominators.
+  3. Quantify per-frame orientation curves (shoulder-width / box-height ratio vs. error) across all 12 `eval_01` takes (`W8`), test SimCC peak-margin gaps, and evaluate One Euro temporal filtering.
+  4. Join upright keypoints with `depth.u16.zst` via `ts_dev` and factory intrinsics to report 3D millimeter error.
