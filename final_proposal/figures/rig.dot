@@ -1,0 +1,27 @@
+#+begin_src dot :file figures/rig.pdf
+digraph rig {
+
+  graph [rankdir=LR, fontname="Helvetica", fontsize=10, nodesep=0.3, ranksep=0.5];
+  node  [shape=box, style="rounded,filled", fillcolor="#F4F6F8", color="#4A5568",
+         fontname="Helvetica", fontsize=9, margin="0.12,0.06"];
+  edge  [color="#4A5568", fontname="Helvetica", fontsize=8, arrowsize=0.6];
+
+  s1  [label=<<B>OAK-D S1 (front)</B><BR/>192.168.85.101>];
+  s2  [label=<<B>OAK-D S2 (side)</B><BR/>192.168.85.102>];
+  sw  [label=<<B>PoE switch</B><BR/>Catalyst C1300<BR/>VLAN 85 (isolated L2)>];
+  hv  [label=<<B>Proxmox host</B><BR/>Minisforum MS-01<BR/>vmbr1 (VLAN 85/86)>];
+  vm  [label=<<B>VM 102: workstation</B><BR/>192.168.85.20<BR/>recorder &rarr; 800 GB corpus disk<BR/>FP32 reference, optimize + compile, catalog>];
+  ev  [label=<<B>VM 103: edge proxy</B><BR/>192.168.85.30<BR/>4 cores, no AVX (UP Squared ISA)<BR/>HailoRT 4.24.0, bench>];
+  hl  [label=<<B>Hailo-8</B><BR/>M.2, PCIe passthrough<BR/>HLLWMB0214600100>, fillcolor="#E8F0FA"];
+  mac [label=<<B>Mac Studio</B><BR/>192.168.85.10<BR/>notebooks, figures, slides>];
+
+  s1 -> sw [label=" PoE"];
+  s2 -> sw [label=" PoE"];
+  sw -> hv [label=" 1 GbE trunk"];
+  hv -> ev;
+  ev -> hl [label=" PCIe Gen3 x2"];
+  vm -> ev [label=" bundles: HEFs, clips", style=dashed];
+  ev -> vm [label=" bench records", style=dashed];
+  vm -> mac [label=" catalog (rsync)", style=dashed];  
+}
+#+end_src
