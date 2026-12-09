@@ -3,7 +3,7 @@
 name: grapevine_side_demo
 corpus: /data/corpus/evaluation
 take: eval_01_T03_grapevine_20261204T054046Z
-camera: front
+camera: side
 range: all                                  # or {start_s: 12, end_s: 40} from the first frame
 models_config: pipekit/config/optimize_calib01.yaml
 detector: {onnx: yolov8m-pose.onnx, input: 640, conf: 0.5, iou: 0.45, min_box_h: 0.25}   # as calib-select
