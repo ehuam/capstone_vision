@@ -1,0 +1,24 @@
+# Presentation video (plan: claude/video_workflow_plan_2026-12-08.org). Change the take here; every step reruns
+# only for what changed (clip-plan, ref-plan, bench-plan --modes clip, render-plan).
+name: grapevine_demo
+corpus: /data/corpus/evaluation
+take: eval_01_T03_grapevine_20261204T054046Z
+camera: front
+range: all                                  # or {start_s: 12, end_s: 40} from the first frame
+models_config: pipekit/config/optimize_calib01.yaml
+detector: {onnx: yolov8m-pose.onnx, input: 640, conf: 0.5, iou: 0.45, min_box_h: 0.25}   # as calib-select
+platform: edgesim
+configs:
+  - {compile: 997477f1a9ed6cca, label: "RTMPose-m INT8"}
+  - {compile: 65bdea7f654b45ff, label: "RTMPose-m INT8 + 16-bit depthwise"}
+  - {compile: 109c416a27158214, label: "YOLOv8s INT8 (L4 r0.3)"}
+render:
+  trace_joints: [right_ankle]
+  jitter_window_s: 1.0
+  size: [1920, 1080]
+  encoder: libx264
+  crf: 18
+  stills_s: []                              # extra stills (seconds); one is always taken mid end still
+  still_pct_box: 0.5                        # end still: FP32 trace joint moves less than this % of box height per frame
+  still_trim_s: 1.5                         # settling: the still starts this long after the last step (review: frame 636)
+  spike_pct_box: 1.0                        # spike: an INT8 trace-joint step above this % of box height in the end still
