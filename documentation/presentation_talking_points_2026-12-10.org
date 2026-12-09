@@ -57,16 +57,16 @@ and what do they gain in speed and energy? Application: dance (bachata) analysis
   to within 1e-7. Without it RTMPose does not compile at all.
 - Quantization: the chip computes in integers: 8-bit by default, 16-bit per layer if asked (costs space and speed),
   4-bit weights optional. Optimization levels L0-L4: from plain rounding to fine-tuning.
-- The compiler's emulator reproduces the chip's integer maths, so fidelity can be screened before hardware; on
-  hardware the whole-take errors match what the emulator predicted (direct tensor check: not yet run).
+- The compiler's emulator reproduces the chip's integer maths, so fidelity can be screened before hardware; on hardware
+  the whole-take errors match what the emulator predicted (direct tensor check: not yet run).
 
 * 4. Result 1: YOLO compresses well
 - Full grid: 3 sizes x 5 levels x 3 4-bit ratios = 45 configurations, all compiled.
 - At L4 every size sits at 2.3-2.8 px of FP32 in a 640 letterbox (about 0.6-0.7 % of body height); L0 r0 is
   already 3.3-3.7 px.
 - Heavy 4-bit at low levels breaks detection: YOLOv8m at L0 and L1 with 60 % 4-bit weights finds nobody.
-- The level changes fidelity, not chip cost: within a model, speed and energy are the same at every level
-  (within 1 %); 4-bit weights change speed by only 3-8 %.
+- The level changes fidelity, not chip cost: within a model, speed and energy are the same at every level (within 1 %);
+  4-bit weights change speed by only 3-8 %.
 
 * 5. Result 2: RTMPose collapsed, then was repaired
 - Plain 8-bit: median keypoint error 102 px (L0) and 57 px (L1, bias correction) in a 192 x 256 crop: the skeleton
@@ -91,8 +91,8 @@ and what do they gain in speed and energy? Application: dance (bachata) analysis
 - Small models are host-bound: YOLO's CPU tail costs 6.8 ms at every size; YOLOv8n reaches half its chip-only
   speed. "The smaller the model, the less of the accelerator's speed reaches the user."
 - At camera rate (30 fps) the chip mostly pays for being on: idle power dominates energy per frame.
-- The device's own counters agree with the host's view within 1-4 %: the self-reported telemetry is trustworthy,
-  which matters on the board where no host watches.
+- The device's own counters agree with the host's view within 1-4 %: the self-reported telemetry is trustworthy, which
+  matters on the board where no host watches.
 
 * 7. Result 4: on real dance video, placement vs stability
 ** 7.1 Front view (turns and grapevine, two takes)
@@ -122,8 +122,8 @@ and what do they gain in speed and energy? Application: dance (bachata) analysis
   4 %, then rises again in profile: *orientation decides*, not the camera.
 - The probe screen used front-facing frames; it could not have caught this. Say: "An accuracy screen on one
   viewpoint does not certify a configuration for others."
-- Hypothesis: in profile the hidden limbs make the SimCC score rows ambiguous already in FP32; quantization noise
-  then tips them. FP32 RTMPose is itself slightly less steady in profile; FP32 YOLO is not.
+- Hypothesis: in profile the hidden limbs make the SimCC score rows ambiguous already in FP32; quantization noise then
+  tips them. FP32 RTMPose is itself slightly less steady in profile; FP32 YOLO is not.
 
 * 8. What was built (method contribution, 30 s)
 - A reproducible pipeline: split, optimize, compile, bench, clip, reference, render, catalog: every result is a
@@ -147,17 +147,17 @@ and what do they gain in speed and energy? Application: dance (bachata) analysis
 Later: the depthwise mechanism test; the SimCC score-gap check; a smoothing filter as a measured mitigation.
 
 * 11. Likely questions and short answers
-| Question | Answer |
-|----------+--------|
+| Question                                            | Answer                                                                                                                                                                                                                                  |
+|-----------------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | How do you know what's true without motion capture? | We don't for position; we measure what compression changes (deviation from FP32), as the proposal states. Stillness is the exception: true motion is zero, so jitter is error against reality. Depth will add a measured sway baseline. |
-| Is the Hailo really computing 16-bit? | Yes, the chip supports 16-bit integer layers (weights int16, activations uint16); slower and larger, hence the extra context. The CPU tail runs in FP32 in both windows. |
-| What's the difference between window 1 and 2? | Same model, same cut; one line in the quantization script keeps the depthwise layers at 16 bits. |
-| Why does the side view fail? | Shown: it follows the body's orientation (recovers when facing). Why: hypothesis, ambiguous score rows for hidden limbs; to test. |
-| Does the emulator match the chip? | Whole-take chip errors match what the emulator predicted on the probe frames; the direct tensor comparison is ready to run (data already saved). |
-| Why not just use YOLO? | It holds under compression and viewpoint, but has no feet keypoints (COCO-17) and is host-bound on a small CPU; for footwork, RTMPose's feet matter. |
-| Can the jitter be fixed? | Temporal filtering (One Euro, Kalman) after the model, at some latency; to be measured, not assumed. |
-| Why not the board? | It was assembled late; the proxy has the board's instruction set; numbers are labelled proxy; the same bundles run on the board. |
-| Is the still really still? | Reviewed by eye; the ankle was chosen because it does not move with breathing; FP32 moves it 1 px per frame. Upper-body rock is visible in profile, not at the ankles. |
+| Is the Hailo really computing 16-bit?               | Yes, the chip supports 16-bit integer layers (weights int16, activations uint16); slower and larger, hence the extra context. The CPU tail runs in FP32 in both windows.                                                                |
+| What's the difference between window 1 and 2?       | Same model, same cut; one line in the quantization script keeps the depthwise layers at 16 bits.                                                                                                                                        |
+| Why does the side view fail?                        | Shown: it follows the body's orientation (recovers when facing). Why: hypothesis, ambiguous score rows for hidden limbs; to test.                                                                                                       |
+| Does the emulator match the chip?                   | Whole-take chip errors match what the emulator predicted on the probe frames; the direct tensor comparison is ready to run (data already saved).                                                                                        |
+| Why not just use YOLO?                              | It holds under compression and viewpoint, but has no feet keypoints (COCO-17) and is host-bound on a small CPU; for footwork, RTMPose's feet matter.                                                                                    |
+| Can the jitter be fixed?                            | Temporal filtering (One Euro, Kalman) after the model, at some latency; to be measured, not assumed.                                                                                                                                    |
+| Why not the board?                                  | It was assembled late; the proxy has the board's instruction set; numbers are labelled proxy; the same bundles run on the board.                                                                                                        |
+| Is the still really still?                          | Reviewed by eye; the ankle was chosen because it does not move with breathing; FP32 moves it 1 px per frame. Upper-body rock is visible in profile, not at the ankles.                                                                  |
 
 * Change Log
 - 2026-12-09: first version.
