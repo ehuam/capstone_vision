@@ -111,8 +111,8 @@ EOF
 |-------+------+--------|
 | =counts= | all =detector=, few or no =carried= | many carried: the dancer is too small (=min_box_h= 0.25 of frame height) or out of frame; the video would show stale crops |
 | =several= | 0 | a second person-like detection (reflection, tripod): inspect before going on |
-2026-12-09: T02 front =bffa22b81f9af552=, T03 front =c7fc999ef2eb24ef=, T03 side =0754cae7c488540c=: every frame
-detected, none carried, =several= 0. 4 contracts in 12 min.
+2026-12-09: T02 front =bffa22b81f9af552=, T03 front =c7fc999ef2eb24ef=, T03 side =0754cae7c488540c=, T02 side
+=ec1f25ccefab20c0=: every frame detected, none carried, =several= 0. 4 contracts in 12 min.
 
 * 3. FP32 references (VM 102)
 #+begin_src sh
@@ -236,9 +236,11 @@ Review with [[file:claude/video_review_guide_2026-12-08.org]].
 | =turns_demo= | T02 turns, front | =bffa22b81f9af552= | =ffe18ee59da1d352= (1.1.0) |
 | =grapevine_demo= | T03 grapevine, front | =c7fc999ef2eb24ef= | =48f1031f92cf9158= (1.1.0) |
 | =grapevine_side_demo= | T03 grapevine, side | =0754cae7c488540c= | =ab4f7aa3f1e0c422= (1.1.0) |
-Results: [[file:claude/video_results_2026-12-08.org]] (turns), [[file:claude/video_results_grapevine_2026-12-09.org]]
-(grapevine, front and side).
+| =turns_side_demo= | T02 turns, side | =ec1f25ccefab20c0= | =a1f7bd6d74f80cd9= (1.1.0) |
+Results: [[file:claude/video_results_2026-12-08.org]] (turns front), [[file:claude/video_results_grapevine_2026-12-09.org]]
+(viewpoint: turns and grapevine, front and side).
 
 * Change Log
 - 2026-12-09: first version, from the grapevine runs.
 - 2026-12-09: render keys filled in; 7.1 which render is which, 7.2 the summary to a file; three problems added.
+- 2026-12-09: =turns_side_demo= added to the videos made.
