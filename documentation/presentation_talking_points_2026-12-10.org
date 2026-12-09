@@ -1,0 +1,164 @@
+#+TITLE: Presentation 2026-12-10: talking points, numbers, and answers to likely questions
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-12-09 Wed>
+#+FILETAGS: :presentation:talking_points:summary:
+#+STARTUP: overview
+
+Everything to say on Thursday, in order, with the number behind each claim and where it comes from. Numbers are
+from the records as of 2026-12-09. Sources: [[file:claude/video_results_2026-12-08.org]],
+[[file:claude/video_results_grapevine_2026-12-09.org]], [[file:claude/edge_bench_results_2026-12-07.org]],
+[[file:claude/rtm_quantization_decisions_findings.org]], [[file:claude/yolo_grid_results_2026-12-06.org]],
+[[file:claude/chip_sweep_results_2026-12-07.org]], [[file:claude/proposal_vs_actual_2026-12-05.org]],
+[[file:claude/video_explainer_2026-12-09.org]].
+Rule for every number: *edge proxy* (VM 103, the Hailo-8 in a VM), and *error against FP32*, not ground truth.
+
+* 0. The story in five lines
+1. Pose models built for GPUs can run on a 26-TOPS Hailo-8, but compressing them to integers costs accuracy, and
+   the cost is very uneven across models.
+2. RTMPose collapsed under plain 8-bit; we located the damage and fixed most of it by keeping one kind of layer
+   (depthwise convolutions) at 16 bits, for 2.7 ms and 3.4 mJ more per frame.
+3. On real dance video the fix puts the joints back in place from the front, but they don't stay still: 16x
+   FP32's jitter while standing.
+4. Seen in profile the fix fails (18-28 % of body height off), and recovers the moment the dancer faces the
+   camera: the body's orientation decides.
+5. YOLOv8-pose stays under 1 % in every view, with small jitter, at the price of no feet keypoints and a host-bound
+   pipeline.
+
+* 1. Opening: the clip (about 1 min)
+- Play =turns_demo= (render =ffe18ee59da1d352=): white = full precision (FP32, the reference), orange = the
+  compressed model on the Hailo-8 chip. Three panels: RTMPose 8-bit, RTMPose with 16-bit depthwise, YOLOv8s.
+- Say what to watch: left panel the skeleton leaves the body; middle sits on the body; right sits on the body.
+  At the end, standing still: middle panel's feet shimmer.
+- One line: "Same frames, same crops; the only difference between white and orange is compression."
+
+* 2. The question and the setup
+** 2.1 Research question
+How much keypoint accuracy and stability do pose models lose when compressed to run on a small edge accelerator,
+and what do they gain in speed and energy? Application: dance (bachata) analysis, where feet and timing matter.
+** 2.2 Rig and data
+- Two OAK-D S2 cameras (front, side), 30 fps, H.265, depth recorded; locked exposure and lighting.
+- Calibration session (calib_01) and evaluation session (eval_01) on different days; one dancer (P01), bachata:
+  basic, turns, grapevine with a level drop; each take: still, sway, isolated moves, natural run, end still.
+- Why the structure: basic = easy baseline; turns and grapevine = occlusion and back views; isolated vs natural =
+  clean vs realistic; the end still = a moment where true motion is zero.
+** 2.3 Compute
+- VM 102 (workstation): Hailo's compiler (DFC), FP32 references, all analysis.
+- Hofstra HPC A100: the optimization levels that need a GPU (L2-L4).
+- VM 103 (edge proxy): Hailo-8 passed through to a VM with the target's instruction set; the UP board comes next.
+- Everything as content-addressed records: every number traces to its inputs (pipekit).
+** 2.4 Models
+- YOLOv8-pose n / s / m (bottom-up, finds people itself; COCO-17, no feet).
+- RTMPose-m (top-down, needs a person box; Halpe-26 with toes and heels) and RTMW-l (whole body).
+
+* 3. How a model gets onto the chip
+- Compiler steps: parse ONNX -> optimize (quantize with calibration frames) -> compile to a HEF.
+- *The split*: each model is cut at an exact tensor; the backbone runs on the chip, the last operations (RTMPose's
+  SimCC head, YOLO's decode) on the CPU in full precision. Checked exact: the two halves give the original output
+  to within 1e-7. Without it RTMPose does not compile at all.
+- Quantization: the chip computes in integers: 8-bit by default, 16-bit per layer if asked (costs space and speed),
+  4-bit weights optional. Optimization levels L0-L4: from plain rounding to fine-tuning.
+- The compiler's emulator reproduces the chip's integer maths, so fidelity can be screened before hardware; on
+  hardware the whole-take errors match what the emulator predicted (direct tensor check: not yet run).
+
+* 4. Result 1: YOLO compresses well
+- Full grid: 3 sizes x 5 levels x 3 4-bit ratios = 45 configurations, all compiled.
+- At L4 every size sits at 2.3-2.8 px of FP32 in a 640 letterbox (about 0.6-0.7 % of body height); L0 r0 is
+  already 3.3-3.7 px.
+- Heavy 4-bit at low levels breaks detection: YOLOv8m at L0 and L1 with 60 % 4-bit weights finds nobody.
+- The level changes fidelity, not chip cost: within a model, speed and energy are the same at every level
+  (within 1 %); 4-bit weights change speed by only 3-8 %.
+
+* 5. Result 2: RTMPose collapsed, then was repaired
+- Plain 8-bit: median keypoint error 102 px (L0) and 57 px (L1, bias correction) in a 192 x 256 crop: the skeleton
+  is on the wrong body part.
+- One change at a time (E1-E5) against fixed controls: only keeping the *depthwise convolutions at 16 bits* (E2)
+  fixed most of it: 57 -> 5 px. 16-bit for the regular convolutions made it worse; DFC's equalization did
+  nothing; bias correction is needed too.
+- Where: DFC's per-layer noise analysis put the losses at the pointwise convolution after each depthwise one.
+- Why (hypothesis, say it as one): small-valued depthwise channels round away at 8 bits and the next layer
+  amplifies them. Not yet measured directly; the test is designed.
+- Same recipe on RTMW: 2.7 -> 1.0 px, but 5 -> 8 chip contexts and a 30-hour compile (the default compile failed).
+- Say: "The fix is a recipe that transfers, but its price grows with the model."
+
+* 6. Result 3: what it costs on the chip (edge proxy)
+| Model | p50 latency | FPS | energy / frame | keeps 30 fps |
+|-------+-------------+-----+----------------+--------------|
+| RTMPose-m 8-bit | 10.7 ms | 96 | 12.1 mJ | yes |
+| RTMPose-m 16-bit depthwise | 13.4 ms | 78 | 15.5 mJ | yes |
+| YOLOv8s | 18.3 ms | 98 | 23.2 mJ | yes |
+| RTMW-l | 49 ms | 22 | 70 mJ | *no* |
+- 16-bit depthwise: +1 chip context, -19 % FPS, +2.7 ms, +3.4 mJ per frame.
+- Small models are host-bound: YOLO's CPU tail costs 6.8 ms at every size; YOLOv8n reaches half its chip-only
+  speed. "The smaller the model, the less of the accelerator's speed reaches the user."
+- At camera rate (30 fps) the chip mostly pays for being on: idle power dominates energy per frame.
+- The device's own counters agree with the host's view within 1-4 %: the self-reported telemetry is trustworthy,
+  which matters on the board where no host watches.
+
+* 7. Result 4: on real dance video, placement vs stability
+** 7.1 Front view (turns and grapevine, two takes)
+| Config | Error (% of box height) | Jitter standing still, FP32 / INT8 |
+|--------+-------------------------+------------------------------------|
+| RTMPose 8-bit | 47 % | 1.0 / 214 px |
+| RTMPose 16-bit depthwise | 2.8 % | 1.0 / 16 px (16x) |
+| YOLOv8s | 0.6-0.7 % | 0.5 / 5.4 px (10x) |
+- The 32-frame screen predicted the whole-take error: the screen carries over to 1,794 frames of dance.
+- *Placement and stability are different properties*: 16-bit depthwise passes the accuracy screen yet its ankle
+  moves 16x more than FP32's while the dancer stands still. For dance (velocity, rhythm) that matters.
+** 7.2 Why the still is real evidence
+- Models have no memory: each frame is estimated on its own; consecutive still frames differ only by sensor and
+  codec noise. Jitter = how much a model amplifies tiny input changes: FP32 1 px, 16-bit depthwise 16 px.
+- In the still the true motion is zero (the ankle does not breathe or sway), so motion there is error against
+  reality, not just against FP32. Say: "Positions are compared against the full-precision model; stillness is
+  compared against reality."
+** 7.3 Side view (profile)
+| 16-bit depthwise | Front | Side (profile) |
+|------------------+-------+----------------|
+| Turns, error | 2.8 % | 28.4 % |
+| Grapevine, error | 2.8 % | 18.4 % |
+| Turns, still jitter | 16 px | 222 px |
+| Grapevine, still jitter | 16 px | 169 px |
+- YOLO: 0.60-0.70 % in all four views; jitter 5-7 px.
+- In the turns side video, when the dancer faces the side camera for a moment (frame 301) the error drops to
+  4 %, then rises again in profile: *orientation decides*, not the camera.
+- The probe screen used front-facing frames; it could not have caught this. Say: "An accuracy screen on one
+  viewpoint does not certify a configuration for others."
+- Hypothesis: in profile the hidden limbs make the SimCC score rows ambiguous already in FP32; quantization noise
+  then tips them. FP32 RTMPose is itself slightly less steady in profile; FP32 YOLO is not.
+
+* 8. What was built (method contribution, 30 s)
+- A reproducible pipeline: split, optimize, compile, bench, clip, reference, render, catalog: every result is a
+  record keyed by its inputs; a video names the records it was made from; reruns only redo what changed.
+- Edge bundles: VM 102 prepares, the edge runs, VM 102 ingests: the same path for VM 103 and the board.
+- A DuckDB catalog joins fidelity and cost across 50 HEFs.
+
+* 9. Limitations (say them before you're asked)
+- Error is against FP32, not ground truth (no motion capture); in profile FP32 also guesses hidden limbs.
+- Edge proxy, not the board yet; chip power only (no board power).
+- One subject, one lighting preset, bachata only; one take per move and view so far.
+- 2D pixels only; depth recorded but not used yet (3D in mm is next).
+- No CPU baseline yet (the proposal's minimum asks for one).
+- Hypotheses (depthwise mechanism, SimCC ambiguity) are not verified.
+
+* 10. Next, to 2026-12-15
+- Depth join: 3D error in mm, and jitter against the dancer's measured sway (depth camera) instead of zero.
+- Error against orientation as a curve (shoulder width as a facing measure) over all takes and both cameras.
+- CPU baseline (ONNX Runtime) for the minimum criterion; board run if time allows.
+- Write-up.
+Later: the depthwise mechanism test; the SimCC score-gap check; a smoothing filter as a measured mitigation.
+
+* 11. Likely questions and short answers
+| Question | Answer |
+|----------+--------|
+| How do you know what's true without motion capture? | We don't for position; we measure what compression changes (deviation from FP32), as the proposal states. Stillness is the exception: true motion is zero, so jitter is error against reality. Depth will add a measured sway baseline. |
+| Is the Hailo really computing 16-bit? | Yes, the chip supports 16-bit integer layers (weights int16, activations uint16); slower and larger, hence the extra context. The CPU tail runs in FP32 in both windows. |
+| What's the difference between window 1 and 2? | Same model, same cut; one line in the quantization script keeps the depthwise layers at 16 bits. |
+| Why does the side view fail? | Shown: it follows the body's orientation (recovers when facing). Why: hypothesis, ambiguous score rows for hidden limbs; to test. |
+| Does the emulator match the chip? | Whole-take chip errors match what the emulator predicted on the probe frames; the direct tensor comparison is ready to run (data already saved). |
+| Why not just use YOLO? | It holds under compression and viewpoint, but has no feet keypoints (COCO-17) and is host-bound on a small CPU; for footwork, RTMPose's feet matter. |
+| Can the jitter be fixed? | Temporal filtering (One Euro, Kalman) after the model, at some latency; to be measured, not assumed. |
+| Why not the board? | It was assembled late; the proxy has the board's instruction set; numbers are labelled proxy; the same bundles run on the board. |
+| Is the still really still? | Reviewed by eye; the ankle was chosen because it does not move with breathing; FP32 moves it 1 px per frame. Upper-body rock is visible in profile, not at the ankles. |
+
+* Change Log
+- 2026-12-09: first version.
+- 2026-12-09: YOLO grid line corrected (L4 2.3-2.8 px; L3 r0.6 is higher; L1 r0.6 also misses for yolov8m).
