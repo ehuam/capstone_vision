@@ -1,0 +1,14 @@
+#+TITLE: Presentation Ideas and Thoughts
+#+Author: Edgar Huamantla
+#+Date: <2026-12-09 Wed>
+* How to split an Onnx Model
+We cut each model's graph at an exact tensor. Everything before it is compiled for the Hailo-8; the last few operations,
+which the chip can't run, stay on the CPU in full precision. We proved the cut is exact: the two halves together give
+the original output to within 1e-7. Then Hailo's compiler emulates the chip's integer arithmetic, so we can feed the
+same frames to the full-precision and quantized versions and see where the values diverge, down to individual layers.
+* Difference between first and second window
+Both windows run the same model, cut the same way: the backbone on the Hailo-8, the final decoding on the CPU in full
+precision. The only difference is inside the chip. In window 1, every layer computes with 8-bit integers. In window 2,
+we told the compiler to keep one kind of layer, the depthwise convolutions, at 16-bit integers. The chip supports that,
+but it costs space and speed: one extra chip context and about 2.7 ms per frame. That one change takes the skeleton from
+off the body to on it. As you can see in the still, though, it doesn't make it steady.
