@@ -12,3 +12,29 @@ precision. The only difference is inside the chip. In window 1, every layer comp
 we told the compiler to keep one kind of layer, the depthwise convolutions, at 16-bit integers. The chip supports that,
 but it costs space and speed: one extra chip context and about 2.7 ms per frame. That one change takes the skeleton from
 off the body to on it. As you can see in the still, though, it doesn't make it steady.
+* Video Protocol
+Why the protocol has more than a still
+
+Jitter is only one of the protocol's measurements. Each part serves a different one:
+
+|--------------------------------------+----------------------------------------------------------------------------------------------------------------------|
+| Part                                 | What it gives the study                                                                                              |
+|--------------------------------------+----------------------------------------------------------------------------------------------------------------------|
+| End still (15–30 s)                  | the zero-motion reference: jitter against known-true zero motion                                                     |
+| Short stills (4 counts) between runs | extra quiet stretches, and clear boundaries between segments for per-move labels                                     |
+| Basic                                | the easy baseline: upright, facing the camera, little occlusion                                                      |
+| Turns                                | the hard case: back-facing views and left/right confusion. Where keypoints fail first, including FP32's own mistakes |
+| Grapevine with level drop            | legs crossing (occlusion), travel sideways, and the body height changing (scale)                                     |
+| Isolated (after a still)             | a clean, complete instance of each move, guaranteed                                                                  |
+| Natural (inside the dance flow)      | the realistic version: faster transitions, motion blur, in-between poses                                             |
+|--------------------------------------+----------------------------------------------------------------------------------------------------------------------|
+
+Isolated vs natural isn't about the model remembering context; per-frame models have none. It's about what the frames
+look like. Natural dancing produces faster motion, more blur and transitional poses that a clean isolated move
+doesn't. If quantization error grows in the natural run, that's because those frames are harder, and it's a finding for
+real use.
+
+So the take answers three questions at once:
+1. Error by movement type: does quantization hurt more in turns and grapevines than in the basic? [later]
+2. Error under realistic dancing: isolated vs natural.
+3. Stability: jitter in the stills.
