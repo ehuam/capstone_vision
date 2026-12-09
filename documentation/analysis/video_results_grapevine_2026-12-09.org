@@ -1,0 +1,101 @@
+#+TITLE: Video results 2026-12-09: grapevine take, front and side camera, against the turns take
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-12-09 Wed>
+#+FILETAGS: :results:video:jitter:fidelity:viewpoint:rtmpose:yolo:hailo8:presentation:
+#+STARTUP: overview
+
+Renders =grapevine_demo/48f1031f92cf9158= (front) and =grapevine_side_demo/ab4f7aa3f1e0c422= (side), render 1.1.0,
+git =09bc34d=; compared with =turns_demo/ffe18ee59da1d352= ([[file:claude/video_results_2026-12-08.org]]). How they were
+made: [[file:claude/video_clip_runbook.org]]. INT8 from the Hailo-8 on VM 103 (*edge proxy*); error is INT8 against FP32
+on the same frame, scaled by the detector's box height.
+
+* 1. What was measured
+| Item | Turns (T02) | Grapevine front (T03) | Grapevine side (T03) |
+|------+-------------+-----------------------+----------------------|
+| take | =eval_01_T02_turns_20261204T052437Z= | =eval_01_T03_grapevine_20261204T054046Z= | same take |
+| camera, view of the dancer | front, facing | front, facing | side, *profile* |
+| frames | 1,794 | 1,794 | 1,784 (side camera's own span, no gaps) |
+| boxes | =bffa22b81f9af552= | =c7fc999ef2eb24ef= | =0754cae7c488540c= |
+| detection | all frames, none carried | all frames, none carried | all frames, none carried |
+| chip records (8-bit, dw16, YOLO) | =6d4aad0a=, =4db88aed=, =f245d870= | =45777cdc=, =a09534d0=, =d2fcecf9= | =6c791747=, =9937dab2=, =174d48a1= |
+| end still (RTMPose rule) | frame 640, 38.5 s | frame 813, 32.7 s | frame 1316, 15.6 s (dancer still from about 813: section 5) |
+Same three configurations, detector and render settings in every video.
+
+* 2. Results
+** 2.1 Error against FP32, whole take (median % of box height; p95 in brackets)
+| Config | Turns front | Grapevine front | Grapevine side |
+|--------+-------------+-----------------+----------------|
+| RTMPose 8-bit | 47.0 % | 47.4 % (55.0) | 48.2 % (59.3) |
+| RTMPose 16-bit depthwise | 2.8 % | 2.8 % (4.6) | *18.4 %* (24.7) |
+| YOLOv8s L4 r0.3 | 0.70 % | 0.60 % (0.77) | 0.64 % (0.83) |
+** 2.2 Jitter in the end still, right ankle (RMS px per frame, FP32 / INT8, ratio)
+| Config | Turns front | Grapevine front | Grapevine side |
+|--------+-------------+-----------------+----------------|
+| RTMPose 8-bit | 1.01 / 214 (212x) | 1.20 / 236 (196x) | 1.42 / 365 (257x) |
+| RTMPose 16-bit depthwise | 1.01 / 16.1 (16x) | 1.20 / 16.4 (14x) | 1.42 / *169* (119x) |
+| YOLOv8s L4 r0.3 | 0.53 / 5.4 (10x) | 0.82 / 6.2 (8x) | 0.71 / 5.3 (7x) |
+** 2.3 Spike rate in the still (INT8 ankle step above 1 % of box height)
+| Config | Turns front | Grapevine front | Grapevine side |
+|--------+-------------+-----------------+----------------|
+| RTMPose 8-bit | 86 % | 83 % | 83 % |
+| RTMPose 16-bit depthwise | 81 % | 78 % | 85 % |
+| YOLOv8s L4 r0.3 | 30 % | 43 % | 15 % |
+Rates (spikes / still frames), not counts: the stills differ in length. The spike threshold is a reporting
+choice; RMS jitter is the headline.
+** 2.4 Chip latency (median ms)
+8-bit 10.8, 16-bit depthwise 13.5, YOLOv8s 19.3-19.8 in every take and view: latency does not depend on content.
+
+* 3. Findings
+1. *The turns result repeats on a second move.* From the front, grapevine gives the same numbers as turns: 8-bit
+   broken (47 %), 16-bit depthwise placed (2.8 %) but restless (14-16x FP32's still jitter), YOLO close and calm.
+2. *16-bit depthwise does not hold in profile.* Same performance, same model, only the viewpoint changed: error
+   2.8 % -> 18.4 % of box height, still jitter 16 px -> 169 px. The error is as large in the still (170 px) as over
+   the take (151 px): not a moment, the whole view. At frame 960 (standing, before the rule's still) it is 24 % of
+   box height.
+3. *YOLOv8s is insensitive to the viewpoint*: 0.60 % front, 0.64 % side; still jitter 5-6 px in every view.
+4. *FP32 is slightly less steady in profile* (RTMPose 1.42 vs 1.20 px per frame front, same take). Small next to
+   INT8; the INT8 conclusions stand.
+5. *The probe screen did not predict the profile failure.* The 32 probe frames that ranked 16-bit depthwise at
+   5 px come from calib_01 take 10, front camera: a configuration chosen on one viewpoint was not tested on another.
+   (Whether the calibration and probe sets held profile views: to check in the set records.)
+
+* 4. Interpretation (hypotheses, not shown)
+- SimCC (see finding 4 of the 12-08 results): in profile the far arm and leg are hidden behind the near ones, so the
+  score rows are already ambiguous in FP32; quantization noise then picks the wrong peak more often. Consistent with
+  findings 2-4; the score-gap check on side frames would test it directly.
+- Calibration coverage: if the quantization ranges were set mostly on front views, profile activations may fall
+  outside them. Check what the calibration set contains before claiming this.
+
+* 5. Caveats
+- One take per view, one subject; error against FP32, not ground truth (in profile FP32 also guesses the hidden limbs).
+- *The side still is shorter by the rule, not by the dance.* Review 2026-12-09: the dancer is standing from about
+  frame 813 in both views, with a slight front-back rock of the upper body (visible at the head in profile, not at
+  the ankles). The rule walks back from the end until FP32's right ankle first steps more than 0.5 % of box height in
+  one frame; in profile some FP32 ankle step between 813 and 1316 crosses that (finding 4), so the rule's still
+  starts at 1316. The side numbers therefore use the last 15.6 s of a 32 s still: a valid but smaller sample of the
+  same stillness. Rates and RMS are comparable across views; raw spike counts are not.
+- The rocking seen in profile is the motion the front camera sees only as depth, and the reason the ankle is the
+  trace joint: the upper body moves, the ankles do not.
+- Edge proxy (VM 103), not the board.
+
+* 6. For the presentation
+- One line: "Same dance, same quantized model, only the camera angle changed: from the front 16-bit depthwise is
+  2.8 % off; in profile 18 %. YOLO stays under 1 % in both."
+- Stills: front frame 1,304 and side frame 1,551 (both in the end still) side by side.
+- Pair with the jitter line: placement and stability are separate properties, and the viewpoint is a third axis
+  the probe screen did not cover.
+
+* 7. Next
+- [X] Review the side video between frames 813 and 1316: standing from about 813, upper-body rock only; the late
+      still start comes from the rule (FP32 ankle in profile).
+- [ ] (optional) A still start that does not depend on one FP32 step: e.g. a spec override (=still_from_s=) or a
+      rule on a rolling window; design first. Or rerender the side spec with a looser =still_pct_box= and report it.
+- [ ] Turns from the side (=turns_side_demo=, in progress): replicate the profile result on a second move.
+- [ ] Check which facings the calibration and probe sets contain.
+- [ ] SimCC score-gap check, now with side frames as the strongest case.
+- [ ] W8 over all eval_01 takes and both cameras: per facing (F, D) and per camera.
+
+* Change Log
+- 2026-12-09: first version.
+- 2026-12-09: side review: still from about 813 in both views; caveat rewritten (rule vs dance, upper-body rock);
+  frame 960 error added to finding 2; next items updated.
