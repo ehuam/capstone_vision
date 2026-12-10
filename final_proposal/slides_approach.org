@@ -4,28 +4,30 @@
 #+STARTUP: overview
 
 * 2. How Our Approach Compares with Existing Solutions
-** 2.1 The Research Gap: Two Disconnected Literature Threads
-Existing literature splits into two separate tracks that rarely intersect on real hardware:
+** 2.1 Possible Oversight in literature
+Existing literature splits into two separate tracks that don't overlap on hardware deployment:
 1. **Dance & Movement Evaluation Works:** Focus on temporal pose refinement, 3D lifting, or movement scoring on
-   full-precision (FP32) desktop GPUs, treating temporal jitter as a downstream smoothing problem rather than an
-   artifact of low-bit quantization.
-2. **Edge Quantization & Compression Works:** Focus on single-frame image classification or static object detection on
-   embedded NPUs, omitting continuous video stability (jitter), foot-specific keypoint topologies, and multi-host
-   compiler provenance.
+   full-precision (FP32) desktop GPUs, treating temporal jitter as a downstream smoothing problem.
 
-Our project bridges this gap by **isolating quantization noise directly on Hailo-8 silicon across two distinct pose
-architectures (YOLOv8-pose and RTMPose/RTMW)** under continuous dance movement—backed by **`pipekit`**, a ledger-driven
-provenance engine that provides cost accounting, configuration integrity, and auditable reproducibility across
-heterogeneous compute hosts[cite: 265, 266].
+2. **Edge Quantization & Compression Works:** Focus on single-frame image classification or static object detection on
+   embedded NPUs. Does not include continuous video stability (jitter). With respect to our experiment, it doesn't evaluate
+   foot topologies.
+
+
+Our project moves in the direction of **isolating quantization noise directly on Hailo-8 silicon across two distinct pose
+architectures (YOLOv8-pose and RTMPose/RTMW)** under continuous dance movement— structured with **`pipekit`**, a
+ledger-driven design that provides cost accounting, configuration integrity, and auditable reproducibility across
+different computational features made available by the host/environment.
 
 ** 2.2 Comparative Matrix Against Prior Work
-| Dimension                   | Tang et al. (2022)                                                 | Zeng et al. (2022)                                                  | Jacob et al. (2018)                        | Lechner & Jantsch (2025)                               | Wang et al. (2026)                        | **Our Approach (2026)**                                                                     |
-|-----------------------------+--------------------------------------------------------------------+---------------------------------------------------------------------+--------------------------------------------+--------------------------------------------------------+-------------------------------------------+-------------------------------------------------------------------------------------------|
-| **Application Domain**        | Dance movement evaluation                                          | Video pose refinement (incl. AIST++ dance)                          | ImageNet classification & COCO detection   | Embedded vision classification                         | Anti-UAV small-object detection           | **Solo Bachata pose & footwork analysis**                                                   |
-| **Target Hardware**           | Desktop NVIDIA RTX 3070 GPU                                        | Desktop CPU & NVIDIA A100 / GTX 1080 Ti                             | Mobile ARM CPUs (Snapdragon) & Hexagon DSP | Jetson Nano, Orin Nano & **Hailo-8 NPU**                 | Raspberry Pi CM4 + **Hailo-8 NPU**          | **Low-power x86 host + Hailo-8 M.2 NPU**                                                    |
-| **Numerical Precision**       | Full-precision FP32                                                | Full-precision FP32                                                 | Integer-only INT8 (`r = S(q - Z)`)         | INT8 (default Hailo-RT compile)                        | INT8 post-training quantization           | **UINT8, 4-bit weights (`0–0.6`), & 16-bit selective layers**                               |
-| **How Jitter Is Handled**     | Observed qualitatively; patched via moving average on final scores | Trained FP32 temporal-only network (`SmoothNet`) minimizing `Accel` | Not evaluated (static images only)         | Not evaluated (static images only)                     | Not evaluated (noted as future work)      | **Isolated & quantified in stationary end-stills (`RMS px/frame` vs. FP32)**                |
-| **Model / Compiler Strategy** | Off-the-shelf VideoPose3D                                          | Post-hoc temporal refinement head                                   | Quantization-Aware Training (QAT)          | Hardware-aware channel pruning (`Stacking`/`Clipping`) | Unified training + standard Hailo compile | **Exact backbone/tail graph splits + mixed-precision (`16-bit dw`) + `pipekit` provenance** |
+| Dimension                   | Tang et al. (2022)                                                 | Zeng et al. (2022)                                                  | Jacob et al. (2018)                        | Lechner & Jantsch (2025)                                             | Wang et al. (2026)                        | **Our Approach (2026)**                                                          |
+|-----------------------------+--------------------------------------------------------------------+---------------------------------------------------------------------+--------------------------------------------+----------------------------------------------------------------------+-------------------------------------------+--------------------------------------------------------------------------------|
+| **Application Domain**        | Dance movement evaluation                                          | Video pose refinement (incl. AIST++ dance)                          | ImageNet classification & COCO detection   | Embedded vision classification                                       | Anti-UAV small-object detection           | **Solo Bachata pose & footwork analysis**                                        |
+| **Target Hardware**           | Desktop NVIDIA RTX 3070 GPU                                        | Desktop CPU & NVIDIA A100 / GTX 1080 Ti                             | Mobile ARM CPUs (Snapdragon) & Hexagon DSP | Jetson Nano, Orin Nano & **Hailo-8 NPU**                               | Raspberry Pi CM4 + **Hailo-8 NPU**          | **Low-power x86 host + Hailo-8 M.2 NPU**                                         |
+| **Numerical Precision**       | Full-precision FP32                                                | Full-precision FP32                                                 | Integer-only INT8 (`r = S(q - Z)`)         | INT8 (default Hailo-RT compile)                                      | INT8 post-training quantization           | **UINT8, 4-bit weights (`0–0.6`), & 16-bit selective layers**                    |
+| **How Jitter Is Handled**     | Observed qualitatively; patched via moving average on final scores | Trained FP32 temporal-only network (`SmoothNet`) minimizing `Accel` | Not evaluated (static images only)         | Not evaluated (static images only)                                   | Not evaluated (noted as future work)      | **Isolated & quantified in stationary end-stills (`RMS px/frame` vs. FP32)**     |
+| **Model / Compiler Strategy** | VideoPose3D                                                        | Post-hoc temporal refinement                                        | Quantization-Aware Training (QAT)          | Hardware-aware channel pruning roudn up/down (`Stacking`/`Clipping`) | Unified training + standard Hailo compile | **Exact backbone/tail graph splits + mixed-precision (`16-bit dw`) + `pipekit`** |
+
 
 ** 2.3 Detailed Literature Positioning & IEEE Citations
 
@@ -33,23 +35,25 @@ heterogeneous compute hosts[cite: 265, 266].
 - **IEEE Citation:** H. Tang, Y. Luo, and J. Yang, "Research on Dance Movement Evaluation Method Based on Deep Learning
   Posture Estimation," in *2022 2nd International Conference on Big Data Engineering and Education (BDEE)*, Chengdu,
   China, 2022, pp. 173–177, doi: 10.1109/BDEE55929.2022.00036.
-- **How Their Contribution Aligns & Where We Diverge:** Tang et al. (2022) run a full-precision multi-frame 3D model
-  (**VideoPose3D** via MMPose) on a desktop **NVIDIA RTX 3070 GPU** (not an edge device or quantized model), qualitatively
-  observe strong pose jitter during occlusions and camera shake, and patch its impact post-hoc by applying a
-  time-windowed moving average directly to the final dance similarity scores. In contrast, we deploy quantized
-  single-frame models onto a **Hailo-8 edge NPU** and directly measure the underlying joint-level jitter rather than
-  masking it in downstream scoring.
+- **How Their Contribution Aligns:** Tang et al. (2022) run a full-precision multi-frame 3D model (**VideoPose3D** via
+  MMPose) on a desktop **NVIDIA RTX 3070 GPU** (not an edge device or quantized model), qualitatively observe strong pose
+  jitter during occlusions and camera shake, and correct the noise by applying a time-windowed moving average directly
+  to the final dance similarity scores -- smoothening.
+
+  We deploy quantized single-frame models onto a **Hailo-8 edge NPU** and directly measure the underlying joint-level
+  jitter against a relative FP32 reference.
 
 *** 2. Temporal Pose Refinement Without Quantization
 - **IEEE Citation:** A. Zeng, L. Yang, X. Ju, J. Li, J. Wang, and Q. Xu, "SmoothNet: A Plug-and-Play Network for Refining
   Human Poses in Videos," in *Computer Vision – ECCV 2022*, S. Avidan, G. Brostow, M. Cissé, G. M. Farinella, and
   T. Hassner, Eds., Cham: Springer Nature Switzerland, 2022, pp. 621–637.
-- **How Their Contribution Aligns & Where We Diverge:** Zeng et al. (2022) demonstrate that pose estimation jitter spikes
-  severely during rapid, rare, or occluded movements (such as dance on AIST++) and introduce a full-precision,
-  temporal-only refinement network (`SmoothNet`) trained via standard gradient descent to minimize joint acceleration
-  error (`Accel`). However, their model is trained and evaluated entirely in **FP32** without addressing low-bit integer
-  quantization or NPU deployment—whereas our work isolates how quantization itself amplifies input noise into `16×`
-  standing ankle jitter before any temporal filter is applied.
+- **How Their Contribution Aligns:** Zeng et al. (2022) demonstrate that pose estimation jitter spikes severely during
+  rapid, rare, or occluded movements (dance on AIST++) and introduce a full-precision, temporal-only refinement
+  network (`SmoothNet`) trained via standard gradient descent to minimize joint acceleration error (`Accel`).
+
+  Their model is trained and evaluated entirely in **FP32** excluding low-bit integer quantization or NPU deployment. Our
+  work isolates how quantization itself amplifies input noise into `16×` standing ankle jitter before any temporal
+  filter is applied.
 
 *** 3. Foundational Integer-Arithmetic-Only Quantization Theory
 - **IEEE Citation:** B. Jacob, S. Kligys, B. Chen, M. Zhu, M. Tang, A. Howard, H. Adam, and D. Kalenichenko, "Quantization
