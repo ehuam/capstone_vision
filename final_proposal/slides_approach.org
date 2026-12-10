@@ -1,0 +1,101 @@
+#+TITLE: Capstone Presentation Write-Up — Part 2: How Our Approach Compares with Existing Solutions
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-12-10 Thu>
+#+STARTUP: overview
+
+* 2. How Our Approach Compares with Existing Solutions
+** 2.1 The Research Gap: Two Disconnected Literature Threads
+Existing literature splits into two separate tracks that rarely intersect on real hardware:
+1. **Dance & Movement Evaluation Works:** Focus on temporal pose refinement, 3D lifting, or movement scoring on
+   full-precision (FP32) desktop GPUs, treating temporal jitter as a downstream smoothing problem rather than an
+   artifact of low-bit quantization.
+2. **Edge Quantization & Compression Works:** Focus on single-frame image classification or static object detection on
+   embedded NPUs, omitting continuous video stability (jitter), foot-specific keypoint topologies, and multi-host
+   compiler provenance.
+
+Our project bridges this gap by **isolating quantization noise directly on Hailo-8 silicon across two distinct pose
+architectures (YOLOv8-pose and RTMPose/RTMW)** under continuous dance movement—backed by **`pipekit`**, a ledger-driven
+provenance engine that provides cost accounting, configuration integrity, and auditable reproducibility across
+heterogeneous compute hosts[cite: 265, 266].
+
+** 2.2 Comparative Matrix Against Prior Work
+| Dimension                   | Tang et al. (2022)                                                 | Zeng et al. (2022)                                                  | Jacob et al. (2018)                        | Lechner & Jantsch (2025)                               | Wang et al. (2026)                        | **Our Approach (2026)**                                                                     |
+|-----------------------------+--------------------------------------------------------------------+---------------------------------------------------------------------+--------------------------------------------+--------------------------------------------------------+-------------------------------------------+-------------------------------------------------------------------------------------------|
+| **Application Domain**        | Dance movement evaluation                                          | Video pose refinement (incl. AIST++ dance)                          | ImageNet classification & COCO detection   | Embedded vision classification                         | Anti-UAV small-object detection           | **Solo Bachata pose & footwork analysis**                                                   |
+| **Target Hardware**           | Desktop NVIDIA RTX 3070 GPU                                        | Desktop CPU & NVIDIA A100 / GTX 1080 Ti                             | Mobile ARM CPUs (Snapdragon) & Hexagon DSP | Jetson Nano, Orin Nano & **Hailo-8 NPU**                 | Raspberry Pi CM4 + **Hailo-8 NPU**          | **Low-power x86 host + Hailo-8 M.2 NPU**                                                    |
+| **Numerical Precision**       | Full-precision FP32                                                | Full-precision FP32                                                 | Integer-only INT8 (`r = S(q - Z)`)         | INT8 (default Hailo-RT compile)                        | INT8 post-training quantization           | **UINT8, 4-bit weights (`0–0.6`), & 16-bit selective layers**                               |
+| **How Jitter Is Handled**     | Observed qualitatively; patched via moving average on final scores | Trained FP32 temporal-only network (`SmoothNet`) minimizing `Accel` | Not evaluated (static images only)         | Not evaluated (static images only)                     | Not evaluated (noted as future work)      | **Isolated & quantified in stationary end-stills (`RMS px/frame` vs. FP32)**                |
+| **Model / Compiler Strategy** | Off-the-shelf VideoPose3D                                          | Post-hoc temporal refinement head                                   | Quantization-Aware Training (QAT)          | Hardware-aware channel pruning (`Stacking`/`Clipping`) | Unified training + standard Hailo compile | **Exact backbone/tail graph splits + mixed-precision (`16-bit dw`) + `pipekit` provenance** |
+
+** 2.3 Detailed Literature Positioning & IEEE Citations
+
+*** 1. Dance Movement Evaluation on Desktop GPUs
+- **IEEE Citation:** H. Tang, Y. Luo, and J. Yang, "Research on Dance Movement Evaluation Method Based on Deep Learning
+  Posture Estimation," in *2022 2nd International Conference on Big Data Engineering and Education (BDEE)*, Chengdu,
+  China, 2022, pp. 173–177, doi: 10.1109/BDEE55929.2022.00036.
+- **How Their Contribution Aligns & Where We Diverge:** Tang et al. (2022) run a full-precision multi-frame 3D model
+  (**VideoPose3D** via MMPose) on a desktop **NVIDIA RTX 3070 GPU** (not an edge device or quantized model), qualitatively
+  observe strong pose jitter during occlusions and camera shake, and patch its impact post-hoc by applying a
+  time-windowed moving average directly to the final dance similarity scores. In contrast, we deploy quantized
+  single-frame models onto a **Hailo-8 edge NPU** and directly measure the underlying joint-level jitter rather than
+  masking it in downstream scoring.
+
+*** 2. Temporal Pose Refinement Without Quantization
+- **IEEE Citation:** A. Zeng, L. Yang, X. Ju, J. Li, J. Wang, and Q. Xu, "SmoothNet: A Plug-and-Play Network for Refining
+  Human Poses in Videos," in *Computer Vision – ECCV 2022*, S. Avidan, G. Brostow, M. Cissé, G. M. Farinella, and
+  T. Hassner, Eds., Cham: Springer Nature Switzerland, 2022, pp. 621–637.
+- **How Their Contribution Aligns & Where We Diverge:** Zeng et al. (2022) demonstrate that pose estimation jitter spikes
+  severely during rapid, rare, or occluded movements (such as dance on AIST++) and introduce a full-precision,
+  temporal-only refinement network (`SmoothNet`) trained via standard gradient descent to minimize joint acceleration
+  error (`Accel`). However, their model is trained and evaluated entirely in **FP32** without addressing low-bit integer
+  quantization or NPU deployment—whereas our work isolates how quantization itself amplifies input noise into `16×`
+  standing ankle jitter before any temporal filter is applied.
+
+*** 3. Foundational Integer-Arithmetic-Only Quantization Theory
+- **IEEE Citation:** B. Jacob, S. Kligys, B. Chen, M. Zhu, M. Tang, A. Howard, H. Adam, and D. Kalenichenko, "Quantization
+  and Training of Neural Networks for Efficient Integer-Arithmetic-Only Inference," in *Proc. IEEE/CVF
+  Conf. Comput. Vis. Pattern Recognit. (CVPR)*, Salt Lake City, UT, USA, Jun. 2018, pp. 2704–2713, doi:
+  10.1109/CVPR.2018.00286[cite: 87].
+- **How Their Contribution Aligns & Where We Diverge:** Jacob et al. (2018) formalize affine integer-only quantization ($r
+  = S(q - Z)$) with 32-bit accumulators and show that depthwise-separable architectures suffer severe degradation under
+  uniform 8-bit quantization due to wide per-channel weight disparities[cite: 89, 90, 91]. Their analysis provides the
+  mathematical foundation for why our depthwise-heavy **RTMPose-m** and **RTMW-l** backbones collapsed under naive 8-bit PTQ
+  (`47.0%` whole-take error) and why promoting depthwise layers to 16-bit integers with bias correction (`E2`) was
+  required to restore localization[cite: 1, 21, 91].
+
+*** 4. Hardware-Aware Optimization & Step-Function Latency on Hailo-8
+- **IEEE Citation:** M. Lechner and A. Jantsch, "Hardware-Aware Pruning for Efficient Inference on Embedded Devices," *IEEE
+  Access*, vol. 13, pp. 189358–189371, Nov. 2025, doi: 10.1109/ACCESS.2025.3628133[cite: 73].
+- **How Their Contribution Aligns & Where We Diverge:** Lechner and Jantsch (2025) demonstrate that inference latency on
+  parallel accelerators like the **Hailo-8** follows discrete hardware step functions rather than smooth FLOP reductions,
+  requiring hardware-aware optimization strategies (`Stacking`, `Clipping`, `Rounding`)[cite: 74, 78]. While they
+  optimize channel counts via structural pruning, our work isolates **bit-width quantization**—confirming the same
+  discrete silicon behavior on Hailo-8: 4-bit weight ratios (`0.0–0.6`) and optimization levels (`L0–L4`) leave on-chip
+  context counts unchanged (`2` for YOLOv8n/s, `3` for YOLOv8m), whereas promoting depthwise layers to 16-bit triggers
+  discrete context jumps (`3 -> 4` for RTMPose-m, `5 -> 8` for RTMW-l)[cite: 1, 2, 74].
+
+*** 5. Algorithm-to-Hardware Co-Optimization Gap on Hailo-8
+- **IEEE Citation:** Y. Wang, R. Rayhana, S. Baidachnyi, H. Liu, Y. Hu, C. Baker-Davidson, D. Kovalevskiy, and Z. Liu,
+  "Edge-Deployable Drone Detection: A Systematic Benchmark of Modern YOLO Variants," in *Proc. Int. Conf. Smart Appl.,
+  Commun. Netw. (SmartNets)*, 2026, doi: 10.1109/SMARTNETS69662.2026.11604654[cite: 97].
+- **How Their Contribution Aligns & Where We Diverge:** Wang et al. (2026) benchmark five YOLO generations on a Raspberry
+  Pi + **Hailo-8 NPU** and uncover a pronounced algorithm-to-hardware gap where **YOLOv8s** delivers dramatically higher
+  edge throughput (`185.6 FPS`) than newer attention-heavy variants (`~21 FPS`) due to superior Hailo compiler
+  alignment—explicitly noting in their conclusion that future work must incorporate *video-based metrics to evaluate
+  temporal stability*[cite: 97, 101]. Our study directly answers that open call in the human pose domain, contrasting
+  hardware-aligned **YOLOv8-pose** against attention-based **RTMPose/RTMW** across continuous video sequences[cite: 43,
+  101].
+
+** 2.4 Methodological Differentiator: Cost Accounting & Provenance (`pipekit`)
+Unlike ad-hoc benchmark scripts reported in prior literature, executing a 50-configuration sweep across a local
+capture/compile workstation (`VM 102`), an HPC GPU cluster (`NVIDIA A100`), and an edge proxy (`VM 103`) exposed silent
+toolchain hazards[cite: 10, 265, 266]. By building **`pipekit`**, our approach adds three assurances missing from existing
+edge benchmarks:
+1. **End-to-End Cost Accounting:** Tracks not just edge inference latency and chip energy (`mJ/frame`), but also upstream
+   compilation and optimization costs (`46.0 A100-hours` across the 27 GPU YOLO runs; `30 h 10 min` compile time for
+   `RTMW-l E2 cmax`)[cite: 9, 265].
+2. **Cryptographic Provenance:** Every graph cut, calibration frame list, `.alls` model script, and `.hef` binary is
+   content-addressed by SHA-256 and tracked in atomic JSON ledgers[cite: 264, 265].
+3. **Automated Integrity Gates:** Enforced runtime gates (`normalization`, `emulation tf32=False`, `level`, `ratio`,
+   `gpu`, `calib-check`) caught silent hardware math drift (Ampere TF32 `4.0e-3` error) and missing script lines before
+   they could contaminate results[cite: 63, 265].
