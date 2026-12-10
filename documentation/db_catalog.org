@@ -1,0 +1,425 @@
+#+TITLE: Capstone Vision Data Catalog
+#+OPTIONS: toc:2
+
+* Purpose and scope
+
+This catalog describes the **queryable tables and views** built by
+=pipekit.catalog=, rather than the Python dataclasses or every JSON file in the
+repository. It is intended to help a user discover columns, understand their
+values, and choose data for analysis.
+
+The current catalog schema is version 2. The checked-in schema-2 catalog
+snapshot contains 22 tables, including edge benchmarks, frame timings, and host
+observer samples. Older checked-in snapshots use schema 1 and do not contain
+those later tables. A catalog build’s =catalog.json= gives its schema version,
+row counts, and included Parquet files.
+
+**Important scope distinction:** the catalog does not ingest every JSON record.
+The current readers load split, optimize, compile, edgecheck, and bench records;
+they also read keypoint-screen JSONL, tag YAML, chip-sweep outputs, and optional
+observer CSVs. Files such as =calib.json= and =ref.json= exist in the project
+but are not currently catalog tables. A field in an input record is queryable
+as a top-level column only when the catalog reader maps it there. Some record
+tables also retain the full input record in =raw=.
+
+* Reading the schema
+
+- =text= is textual data; timestamps are ISO-8601 UTC strings.
+- =double= is a floating-point number; =bigint= is an integer; =boolean= is true/false.
+- =json= holds structured JSON content, such as a list, map, or nested object.
+- A nullable column may be =NULL= when the source did not provide that value or it did not apply.
+- Unless noted otherwise, data tables include =source_path= and =source_sha256=, identifying the source file and its
+  hash. Record tables marked with =raw= retain the complete source record as JSON.
+- Declared primary and foreign keys are checked by the catalog builder; they are not necessarily enforced as database
+  constraints. Inspect =v_problems= for reported issues.
+
+* Base tables and columns
+
+** Catalog bookkeeping
+
+*** =catalog_meta= — one row describing the catalog build
+
+- =catalog_key= (text): identifier derived from catalog schema, code, and sources.
+- =catalog_schema= (bigint): catalog schema version.
+- =built_at= (text): build time in UTC.
+- =pipekit_commit= (text): setup repository commit, if available.
+- =code_sha256= (text): hash of catalog code and views.
+- =config= (json): catalog configuration used for the build.
+- =counts= (json): row counts by table.
+
+*** =sources= — source files read or hashed
+
+- =path= (text): absolute source-file path.
+- =sha256= (text): source-file hash.
+- =bytes= (bigint): source-file size.
+- =reader= (text): reader category, such as =split=, =bench=, or =observer=.
+- =status= (text): =ok=, =skipped= (for example, an older schema), or =error=.
+- =message= (text): skip/error details, when present.
+
+*** =checks= — catalog consistency findings
+
+- =check_id= (text): identifier for the finding.
+- =severity= (text): =error=, =warning=, or =info=.
+- =kind= (text): check category, such as =foreign_key=, =contexts=, or =manifest=.
+- =table_name= (text): affected table, when applicable.
+- =subject= (text): affected key or path.
+- =message= (text): explanation of the finding.
+
+** Model lineage and compilation
+
+*** =splits= — one row per split record
+
+- =split_key= (text): split record key.
+- =model_name= (text): model identifier.
+- =net_name= (text): DFC network name.
+- =contract_key= (text): workflow contract identifier.
+- =onnx_sha256= (text): source ONNX hash.
+- =hw_arch= (text): target hardware architecture, for example =hailo8=.
+- =simplify= (boolean): whether model simplification was enabled.
+- =backbone_sha256=, =tail_sha256=, =har_sha256= (text): hashes of produced artifacts.
+- =end_nodes= (json): selected split boundary nodes.
+- =host_ops= (json): host-side operator counts.
+- =max_abs_diff= (json): verification differences by output.
+- =tools= (json): tool/version information.
+- =schema= (bigint): source record schema version.
+- =raw= (json): full split record.
+- =source_path=, =source_sha256= (text): provenance.
+
+*** =split_cuts= — one row per tensor crossing a split boundary
+
+- =split_key= (text): related split; joins to =splits.split_key=.
+- =tensor= (text): crossing tensor name.
+- =producer= (text): producer node.
+- =producer_op= (text): producer operator type.
+- =shape= (json): tensor shape.
+
+Use this table to inspect what data crosses from the device backbone to the
+host-side tail, or to find splits whose boundary is produced by a particular
+operator.
+
+*** =optimize= — one row per optimization record
+
+- =optimize_key= (text): optimization record key.
+- =model_name= (text): model identifier.
+- =split_key= (text): source split; joins to =splits.split_key=.
+- =contract_key= (text): workflow contract identifier.
+- =opt_level= (bigint): optimization level.
+- =ratio_requested=, =ratio_achieved= (double): requested and achieved 4-bit weight ratios.
+- =synthetic= (boolean): whether synthetic calibration/probe data was used.
+- =tag= (text): experiment label; empty if not set.
+- =calib_set=, =probe_set= (text): calibration and probe set identifiers.
+- =calibset_size= (bigint): number of calibration frames.
+- =calib_source= (text): calibration data origin.
+- =dfc_version= (text): compiler version.
+- =worker_sha256= (text): optimization worker hash.
+- =gates= (json): gate outcomes.
+- =gates_passed= (boolean): true when the available gates all pass.
+- =script= (text): model script used by DFC.
+- =script_extra= (json): script lines beyond the base script.
+- =precision_overrides= (json): precision override settings parsed from the script; empty list if none.
+- =sixteen_bit=, =dw16=, =conv16= (boolean): whether 16-bit settings are present in the script.
+- =script_drift= (json): differences between script and record fields; empty list if none.
+- =timings_s= (json): stage timing values in seconds.
+- =schema= (bigint): source record schema version.
+- =raw= (json): full optimize record.
+- =source_path=, =source_sha256= (text): provenance.
+
+*** =optimize_outputs= — one row per output tensor in an optimization record
+
+- =optimize_key= (text): related optimization; joins to =optimize.optimize_key=.
+- =output= (bigint): output index.
+- =shape= (json): tensor shape.
+- =native_vs_fp_rel= (double): relative difference between native and FP output.
+- =fp_vs_quant_snr_db= (double): FP-versus-quantized signal-to-noise ratio.
+- =native_vs_quant_snr_db= (double): native-versus-quantized signal-to-noise ratio.
+
+Useful for comparing emulation quality by output rather than relying on a record-wide summary.
+
+*** =compile= — one row per compilation record
+
+- =compile_key= (text): compile record key.
+- =model_name= (text): model identifier.
+- =optimize_key= (text): source optimization; joins to =optimize.optimize_key=.
+- =contract_key= (text): workflow contract identifier.
+- =opt_level= (bigint), =ratio_requested=, =ratio_achieved= (double): optimization settings/outcome.
+- =synthetic= (boolean): whether the source optimization used synthetic data.
+- =tag= (text): experiment label.
+- =hw_arch= (text): hardware architecture.
+- =compiler_script=, =compiler_extra= (json): compiler script lines and extra arguments.
+- =contexts_record= (bigint): context count recorded in =compile.json=.
+- =contexts_log= (bigint): context count parsed from the compile log.
+- =contexts_source= (text): where the parsed count came from, such as =kernels=, =partition=, or =mapping=.
+- =partitions_selected= (json): selected partition details parsed from the log.
+- =single_context_failed= (boolean): whether single-context compilation failed.
+- =compile_s= (double): compilation duration in seconds.
+- =hef_name= (text), =hef_sha256= (text), =hef_bytes= (bigint): compiled HEF filename, hash, and size.
+- =tail_sha256= (text): host-side tail hash.
+- =dfc_version= (text): compiler version.
+- =schema= (bigint): source record schema version.
+- =raw= (json): full compile record.
+- =source_path=, =source_sha256= (text): provenance.
+
+The distinct context-count columns support cross-checking the stored count
+against the log and, in other tables/views, against measurements on the chip.
+
+*** =tags= — externally assigned record labels
+
+- =record_key= (text): key of the optimize or compile record being labeled.
+- =tag= (text): label from a tags YAML file.
+- =source_path=, =source_sha256= (text): provenance of the tags file.
+
+** Keypoint comparison
+
+*** =kpt= — one row per keypoint-screen JSONL result
+
+- =kpt_id= (text): identifier made from the JSONL file hash prefix and line number.
+- =line= (bigint): line number in the JSONL file.
+- =optimize_key= (text): screened optimization key; may not have a matching current optimize row.
+- =tool_version=, =created_on=, =status= (text): tool version, creation time, and result status.
+- =model_name=, =layout=, =tag= (text): model, keypoint layout, and experiment label.
+- =opt_level= (bigint), =ratio_requested= (double): optimization settings.
+- =n_frames= (bigint): compared frame count.
+- =gate_passed= (boolean), =gate_rel= (double): native-vs-FP gate outcome and relative difference.
+- =err_median_px=, =err_p90_px=, =err_max_px= (double): keypoint error in model-input pixels.
+- =err_median_pct_box=, =err_p90_pct_box= (double): keypoint error as a percentage of person-box height.
+- =box_iou_median= (double): median detected-box intersection over union, when available.
+- =misses= (bigint): quantized detector misses relative to FP32.
+- =score_fp32=, =score_quant= (double): mean keypoint scores.
+- =message= (text): result explanation or error message.
+- =raw= (json): full keypoint result.
+- =source_path=, =source_sha256= (text): JSONL source provenance.
+
+*** =kpt_groups= — per-group keypoint errors
+
+- =kpt_id= (text): related keypoint-screen row.
+- =group_name= (text): group such as =body=, =ankles=, =feet=, =face=, or =hands=.
+- =unit= (text): =px= or =pct_box=.
+- =median= (double): group median error in the stated unit.
+- =source_path=, =source_sha256= (text): provenance.
+
+Example: join =kpt= to =kpt_groups= to compare ankle or foot error across
+models while retaining each result’s overall p90 error.
+
+** Chip sweep data
+
+*** =chip_sessions= — one row per chip sweep folder
+
+- =session_id= (text): sweep folder identifier.
+- =utc_start=, =utc_end= (text): sweep time bounds.
+- =host=, =kernel=, =hailortcli= (text): host and runtime details.
+- =firmware=, =firmware_flags=, =serial=, =part=, =product=, =arch= (text): device identity and firmware.
+- =pcie_bdf=, =pcie_speed= (text), =pcie_width= (bigint): PCIe location/link details.
+- =cpu_model= (text), =cpus= (bigint), =avx_flags= (json): host CPU information.
+- =settings= (json): sweep settings.
+- =manifest_ok= (boolean), =manifest_files= (bigint): input manifest verification result and file count.
+- =unparsed= (json): environment fields that were not otherwise parsed.
+- =source_path=, =source_sha256= (text): provenance.
+
+*** =chip_hefs= — one row per HEF folder in a sweep
+
+- =session_id=, =folder= (text): session and HEF-folder identity.
+- =label= (text): run label.
+- =drift= (boolean): whether the label marks a drift run.
+- =hef_sha256=, =hef_path=, =input_sha256=, =input_path= (text): HEF and input identities.
+- =contexts= (bigint): context count parsed from the HEF.
+- =hef_streams= (json): HEF input/output stream details.
+- =idle_w= (double), =idle_samples= (bigint): idle power and sample count.
+- =temp_start_c= (double): warm-up temperature.
+- =utc_start=, =utc_end= (text): run time bounds.
+- =source_path=, =source_sha256= (text): provenance.
+
+*** =chip_runs= — one row per hailortcli run or warm-up
+
+- =session_id=, =folder=, =tool= (text): session, HEF folder, and run kind (=benchmark=, =run=, or =warmup=).
+- =repeat= (bigint): repeat number.
+- =status= (text): CLI status description.
+- =fps=, =hw_only_fps= (double): end-to-end and hardware-only throughput.
+- =frames= (bigint): frame count.
+- =hw_latency_ms=, =overall_latency_ms= (double): hardware and overall latency in milliseconds.
+- =power_min_w=, =power_avg_w=, =power_max_w= (double): power readings in watts.
+- =temp_min_c=, =temp_avg_c=, =temp_max_c= (double): temperature readings in Celsius.
+- =source_path=, =source_sha256= (text): provenance.
+
+*** =chip_steps= — one row per sweep step
+
+- =session_id=, =folder=, =step= (text): sweep, HEF folder, and step name.
+- =utc_start=, =utc_end= (text): step time bounds.
+- =rc= (bigint): command return code.
+- =source_path=, =source_sha256= (text): provenance.
+
+*** =chip_counters= — start/end host counters for a HEF run
+
+- =session_id=, =folder= (text): sweep and HEF folder.
+- =which= (text): =start= or =end=.
+- =utc= (text): counter capture time.
+- =cpu= (json): CPU jiffies by field from =/proc/stat=.
+- =hailo_interrupts= (text): Hailo interrupt line, if present.
+- =interrupts_comparable= (boolean): whether interrupt readings can be compared across captures.
+- =source_path=, =source_sha256= (text): provenance.
+
+** Edge checks and Python-runner benchmarks
+
+*** =edgechecks= — one row per edge-host check
+
+- =edgecheck_key= (text): edgecheck record key.
+- =platform=, =verdict= (text): target name and =pass=, =warn=, or =fail= result.
+- =module_serial=, =hailort=, =firmware=, =driver= (text): device/runtime identity.
+- =pcie=, =virtualization= (text): PCIe link and virtualization details.
+- =cpu_model=, =cpu_cores= (text/bigint), =avx= (json): CPU facts and AVX features.
+- =memory_gb= (double), =os_version=, =kernel=, =environment_id= (text): host/environment facts.
+- =telemetry_levels=, =observers= (json): available measurement levels and observer sources.
+- =power_probe_w= (double): power probe average in watts, when available.
+- =not_passed= (json): checks whose result is not pass.
+- =created_utc= (text): creation time.
+- =raw= (json): full edgecheck record.
+- =source_path=, =source_sha256= (text): provenance.
+
+*** =bench= — one row per benchmark record
+
+- =bench_key= (text): benchmark record key.
+- =compile_key=, =optimize_key= (text): related compilation and optimization keys.
+- =model_name= (text): model identifier.
+- =opt_level= (bigint), =ratio_requested= (double), =tag= (text): optimization settings and experiment label.
+- =platform=, =module_serial=, =environment_id=, =hailort= (text): target and device/runtime identity.
+- =probe_set=, =decoder= (text): probe input and output decoder.
+- =clip_set= (text): clip-set identifier for clip-mode measurements; null for probe-set records.
+- =contexts=, =contexts_record= (bigint): HEF-parsed and compile-record context counts.
+- =hef_sha256=, =tail_sha256= (text): HEF and host-tail hashes.
+- =idle_w=, =idle_temp_c=, =cooldown_s= (double): idle power, idle temperature, and cooldown duration.
+- =scheduling=, =power_mode= (text): chip scheduling and power mode.
+- =params=, =notes= (json): benchmark parameters and notes.
+- =bundle_id=, =created_utc= (text): execution bundle and creation time.
+- =raw= (json): full benchmark record.
+- =source_path=, =source_sha256= (text): provenance.
+
+*** =bench_windows= — one row per measured benchmark window
+
+Each row identifies a benchmark, mode, and telemetry level. Latency values below
+are in milliseconds; power is in watts; temperature is in Celsius.
+
+- =bench_key= (text): parent benchmark.
+- =mode=, =level= (text): workload mode and telemetry level. Common modes include =single=, =pipelined=, and =paced=; levels
+  include =T1= and =T2=.
+- =utc_start=, =utc_end= (text): window bounds.
+- =frames= (bigint), =seconds=, =fps= (double): workload size, duration, and throughput.
+- =lat_p50=, =lat_p95=, =lat_p99=, =lat_mean=, =lat_min=, =lat_max= (double): end-to-end latency statistics.
+- =chip_p50=, =chip_p95=, =tail_p50=, =tail_p95=, =decode_p50=, =decode_p95= (double): chip, host-tail, and decode latency statistics.
+- =release_p50=, =release_p95= (double): paced-mode latency from scheduled release.
+- =late_releases= (bigint): paced sends later than the allowed timing threshold.
+- =power_avg_w=, =power_min_w=, =power_max_w= (double): chip power statistics.
+- =power_samples= (bigint), =power_error= (text): power sample count and any measurement error.
+- =temp_start_c=, =temp_end_c= (double): window temperatures.
+- =mj_per_frame= (double): energy per frame.
+- =busy_j=, =steal_j=, =total_j=, =self_cpu_j=, =hailo_irq= (bigint): guest CPU jiffies, interrupt counts, and runner CPU use.
+- =spec= (json): window configuration.
+- =source_path=, =source_sha256= (text): provenance.
+
+*** =bench_frames= — one row per frame timing
+
+Timing columns are monotonic nanoseconds. =idx= is the frame index within the
+window; the corresponding probe frame is =idx modulo probe-set size=.
+
+- =bench_key=, =mode=, =level= (text): parent benchmark and window identity.
+- =idx= (bigint): frame index within the window.
+- =t_release=, =t_send=, =t_chip=, =t_tail=, =t_decode= (bigint): release, send, chip, host-tail, and decode timestamps.
+- =source_path=, =source_sha256= (text): timing-file provenance.
+
+This table supports per-frame latency calculations and outlier inspection; it
+does not contain keypoint coordinates.
+
+** Host observer data
+
+*** =observer_sessions= — one row per host-observer CSV
+
+- =observer_file= (text): observer file identity.
+- =host=, =vmid=, =pid=, =bdf= (text): host, virtual-machine, process, and device identifiers.
+- =interval_s= (double): sampling interval.
+- =kernel=, =rapl= (text): kernel and energy-counter metadata.
+- =utc_start=, =utc_end= (text): observation bounds.
+- =samples=, =bad_rows= (bigint): accepted and malformed row counts.
+- =source_path=, =source_sha256= (text): provenance.
+
+*** =observer_samples= — one row per observer sample
+
+- =observer_file= (text): parent observer file.
+- =seq= (bigint): source line number.
+- =utc= (text), =epoch_ns= (bigint): sample time.
+- =vcpu_run_ns=, =vcpu_wait_ns=, =vcpu_slices= (bigint): VM scheduling/run counters.
+- =qemu_utime=, =qemu_stime= (bigint): QEMU user/system CPU counters.
+- =vfio_irq= (bigint): VFIO interrupt counter.
+- =rapl_uj= (bigint): RAPL energy counter in microjoules.
+- =load1= (double): one-minute load average.
+- =source_path=, =source_sha256= (text): provenance.
+
+* Views for analysis
+
+Views are derived from the base tables in =pipekit/catalog/views.sql=. Use them
+when they match the question; use the base tables when you need the underlying
+measurements.
+
+- =v_chip_summary=: summarizes chip-sweep throughput, latency, power, temperature, repeat spread, and energy per frame per HEF folder.
+- =v_drift=: summarizes drift-run FPS range and the relationship between power and temperature.
+- =v_config=: joins compile and optimize lineage; resolves tags and chooses the best available HEF context count, with
+  =contexts_source= explaining its origin.
+- =v_config_chip=: joins configurations to non-drift chip summaries for comparing measured configurations.
+- =v_kpt_latest=: newest successful keypoint-screen result per optimization record.
+- =v_fidelity_cost=: combines non-synthetic chip costs with latest keypoint errors, misses, and group errors.
+- =v_h1_within_model=: compares throughput and energy ranges across optimization levels within the same
+  model/ratio/precision/compiler-script group.
+- =v_ratio_effect=: compares each configuration with the matching requested-zero-ratio baseline.
+- =v_precision_effect=: compares precision-override configurations with otherwise matching baseline configurations.
+- =v_h2_contexts=: exposes contexts alongside model, compile, throughput, and latency measures.
+- =v_bench_latest=: newest probe-set bench per compile/platform/module/parameters; excludes clip-mode records.
+- =v_bench_summary=: pivots benchmark windows into single, pipelined, and paced latency/throughput/power metrics and
+  derives host share, energy-above-idle, pipeline gain, and saturation.
+- =v_bench_vs_chip=: compares Python-runner benchmarks with hailortcli chip-sweep measurements for the same HEF.
+- =v_bench_agreement=: compares guest VM CPU/interrupt counters with Proxmox observer counters over overlapping windows.
+- =v_fidelity_cost_bench=: adds edge benchmark metrics to the fidelity/cost results.
+- =v_problems=: concise listing of catalog checks and issues.
+
+For example, the views support questions such as “Which model/optimization
+settings have the lowest median keypoint error?”, “How does requested 4-bit
+ratio affect FPS and energy?”, and “Do guest CPU counters agree with host
+observer measurements?”
+
+* Example queries
+
+#+begin_src sql
+  -- Inspect the available columns and values for a table.  SELECT * FROM bench LIMIT 5;
+
+  -- Compare per-window throughput and energy by model, platform, and mode.  SELECT model_name, platform, mode, level,
+  AVG(fps) AS avg_fps, AVG(mj_per_frame) AS avg_mj_per_frame FROM bench_windows w JOIN bench b USING (bench_key) GROUP BY
+  model_name, platform, mode, level ORDER BY model_name, platform, mode, level;
+
+  -- Find large keypoint errors and keep the relevant experiment details.  SELECT model_name, tag, opt_level,
+  ratio_requested, err_median_px, err_p90_px, misses FROM v_fidelity_cost ORDER BY err_p90_px DESC;
+
+  -- Inspect why records/files were excluded or flagged.  SELECT severity, kind, table_name, subject, message FROM
+  v_problems ORDER BY severity, kind;
+#+end_src
+
+* Examples from project data
+
+A schema-2 catalog snapshot in =corpus/data/catalog/53305a1906b5132c/catalog.json= reports 50 bench rows, 300 bench-window
+rows, and 218,252 frame-timing rows, alongside model, chip-sweep, edgecheck, and observer data. A real benchmark record
+in the corpus uses model =rtmpose_m_halpe26_256x192=, platform =edgesim=, decoder =simcc=, and =contexts= 4. Its clip window
+records 1,794 frames, 73.864 FPS, and a median end-to-end latency of 13.5245 ms. Those values illustrate the source
+record; only values mapped by the reader become columns such as =bench_windows.fps= and =bench_windows.lat_p50=.
+
+The project also contains a =ref.json= for that clip with =frames= 1794 and inference summary statistics. That file is **not
+currently read into a catalog table**; its values are not available through the catalog unless a future reader/table is
+added.
+
+* Data coverage and interpretation
+
+- =raw= is useful when the source record contains a field not promoted to a column. It does not imply that every source
+  JSON has a corresponding catalog row.
+- Source records are schema-validated by their record readers. Older or invalid records can be recorded in =sources= with
+  a skipped/error status rather than loaded into the main tables.
+- Missing or inapplicable measurements are generally =NULL=, not zero. For example, power fields may be absent at a
+  telemetry level that does not measure power.
+- Join through record keys such as =compile_key=, =optimize_key=, =split_key=, and =bench_key=. The =checks= table and =v_problems=
+  are the place to inspect missing lineage or conflicting measurements.
+- The current catalog schema is the source of truth for available tables. A specific built catalog may have fewer
+  populated tables depending on configured inputs; check its =catalog.json= counts and schema version.
+  
