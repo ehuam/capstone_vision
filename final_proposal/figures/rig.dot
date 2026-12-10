@@ -12,7 +12,7 @@ digraph rig {
   tp    [label=<<B>PoE switch</B><BR/>TP-Link TL-SG2428P<BR/>VLAN 85 (access)>];
 
   /* Core & L2 Switching Path */
-  sw    [label=<<B>1st-floor switch</B><BR/>Catalyst C1300<BR/>VLAN 85 (isolated L2)>];
+  sw    [label=<<B>Lab switch</B><BR/>Catalyst C1300<BR/>VLAN 85 (isolated L2)>];
   core  [label=<<B>Core switch</B><BR/>CBS350<BR/>Trunk 85>];
   desk  [label=<<B>Desk switch</B><BR/>CBS350 (Switch-Desk)<BR/>Native 20, Tagged 85>];
   mac   [label=<<B>Mac Studio</B><BR/>192.168.85.10 (vlan0)<BR/>notebooks, figures, slides>];
@@ -44,7 +44,7 @@ digraph rig {
   s2_2 -> tp   [label=" PoE (1/0/3)"];
   tp   -> sw   [label=" 1 GbE trunk"];
   sw   -> hv   [label=" 1 GbE trunk"];
-  sw   -> core [label=" MoCA (~400 Mbps measured)"];
+  sw   -> core [label=" MoCA (2.5 gbps)"];
   core -> desk [label=" 1 GbE trunk"];
   desk -> mac  [label=" Tagged 85"];
 
