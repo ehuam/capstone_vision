@@ -1,0 +1,70 @@
+* Overall:
+the design has a strong foundation for reproducible experiments: canonical parameter objects feed deterministic hashes;
+important inputs such as model files and calibration frames are content-hashed; records preserve inputs, outputs, tool
+versions, and host context; and output markers are written last. But the hashes currently identify different things in
+different workflows. They are not yet a consistent guarantee that “same key means same experiment recipe,” and
+measurement records can overwrite prior observations.
+** *What’s working well*
+- A contract key is derived from workflow, ordered stages, and normalized params. Excluding label, tag, and host
+  requirements is sensible: labels are descriptive, tags are annotations, and requirements determine where work can run
+  rather than what computation is requested.
+- Split, optimize, and compile records include useful lineage and artifact hashes. Optimize keys include
+  calibration/probe frame hashes, the model-script hash, DFC version, and worker hash/schema; compile keys include the
+  optimize record, HAR hash, architecture, DFC version, and compiler options.
+- Calibration sets are content-addressed by frame bytes plus preprocessing and source-item metadata. This is a good
+  basis for reusing identical inputs across machines.
+- Attempts record host/runtime context separately from the contract, while bundles archive source and inputs. That is a
+  useful separation between requested work and where it ran.
+* *Important gaps*
+
+1. **“Frozen” dataclasses are only shallowly frozen.** A frozen contract can still contain a mutable `params` dictionary,
+   and many parameter/record classes hold mutable dictionaries and lists. Mutating one after creation can change its
+   computed key or make stored values disagree with the key. Hash inputs should be normalized and copied into immutable
+   or otherwise protected canonical data before hashing.
+
+2. **Recipe identity, artifact identity, and run identity are conflated.** The 16-hex-character keys are truncated to 64
+   bits. More importantly, benchmark outputs are observations: rerunning the same benchmark recipe can yield different
+   FPS, latency, temperature, or power, but the same key maps to the same directory and `bench.json` is replaced. Edge
+   checks similarly key largely on platform/device identity and replace the record for that identity. These keys are
+   useful for grouping equivalent recipes/devices, but they should not be the only identity for a run whose result must
+   be preserved.
+
+3. **The split artifact key omits verification parameters.** The split contract includes `equivalence_seed` and
+   `equivalence_tolerance`, but the split record key hashes neither. The seed is written into the record; tolerance is
+   not recorded. Thus distinct contracts can write to the same split-record path even though the recorded verification
+   seed or acceptance threshold differs. Consider separating the *split artifact key* from a *verification-run key*, or
+   include verification settings and record the tolerance.
+
+4. **Some recorded environment details do not affect keys.** For example, reference records store ONNX Runtime, NumPy, and
+   OpenCV versions, but those versions are not part of the reference key. Split keys include selected graph-tool and DFC
+   versions, but not the implementation revision. If code or a library changes behavior without a corresponding key
+   input/version bump, a rerun can replace a result under the old identity. Bundle source metadata helps audit this, but
+   it does not make the artifact key itself code-versioned.
+
+5. **Equivalent computation can obscure distinct provenance.** The optimize key hashes calibration/probe frame content
+   rather than the set keys. That can reasonably define numerical equivalence, but records also carry set identity and
+   synthetic/source metadata. If identical pixels came from sets with different provenance, they can map to one optimize
+   key and overwrite each other’s provenance. Decide whether the key means “same numerical inputs” or “same inputs and
+   lineage”; if both matter, store separate recipe and provenance identities.
+
+6. **Keys are not consistently re-derived when records are read.** Readers validate schemas and some paths verify artifact
+   hashes, but loading a record generally does not recompute its key from its recorded inputs and confirm the result. A
+   mismatched or edited record can therefore retain a plausible key. Recomputing recipe keys at read/ingest time would
+   make the provenance claim checkable.
+* *Recommended direction*
+
+Define three explicit identifiers:
+
+- **Recipe key:** a canonical manifest of all inputs that can affect the computation—input content hashes, effective
+  parameters/defaults, relevant tool/runtime versions, and implementation/container version.
+- **Run ID:** unique per execution/measurement, so repeated benchmarks and checks remain available even for the same
+  recipe.
+- **Artifact hash:** hash of each produced file, used to verify what was actually produced.
+
+Keep recipe keys for deduplication and comparisons, but give measurement records unique run IDs and retain all
+repeats. For artifact-producing workflows, make overwrite/reuse behavior explicit: either verify an existing artifact
+against the full recipe and reuse it, or create a new run record linked to the recipe. Store the full SHA-256 in records
+and use a longer prefix for paths if a shorter directory name is desired.
+
+The core idea is sound; the main design decision to settle is whether a key asserts *equivalent requested computation*,
+*equivalent provenance*, or *identical execution*. Today those meanings vary by workflow.
