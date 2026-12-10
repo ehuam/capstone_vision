@@ -6,9 +6,8 @@ digraph capture_stage {
          fontname="Helvetica", fontsize=9, margin="0.12,0.06"];
   edge  [color="#4A5568", fontname="Helvetica", fontsize=8, arrowsize=0.6];
 
-  /* Power & Control */
+  /* Power */
   pwr   [label=<<B>AC Household Circuit</B><BR/>100–240 V (610 W max draw)<BR/>Taped cables to stand bases>, fillcolor="#EDF2F7"];
-  app   [label=<<B>amaran App / DMX</B><BR/>Bluetooth / NFC Control<BR/>Plain CCT Mode (Effects OFF)>, shape=note, fillcolor="#FFFBEB", color="#B7791F"];
 
   /* Lighting Kit (Light A & Light B) */
   subgraph cluster_lights {
@@ -29,7 +28,7 @@ digraph capture_stage {
 
   /* Camera Rig & Geometry */
   subgraph cluster_cameras {
-    label="Portrait Dual-Camera Rig (77°–90° Orthogonal Separation)";
+    label="Portrait Dual-Camera Rig (Approx. Orthogonal Separation)";
     style="rounded,dashed";
     color="#718096";
     fontcolor="#4A5568";
@@ -38,28 +37,25 @@ digraph capture_stage {
     cam1  [label=<<B>OAK-D S2 (side / primary)</B><BR/>192.168.85.102 | Portrait Mount<BR/>1280&times;720 @ 30 fps (H.265 VBR)<BR/>Exp &le; 5 ms | ISO 100 | WB 5600 K>, fillcolor="#E8F0FA"];
     rig1  [label=<<B>Support 1: Video Tripod</B><BR/>Fluid head + QR plate<BR/>Pos: (0.5, 0.5) ft | Lens H: ~1.0 m>];
 
-    cam2  [label=<<B>OAK-D S2 (side2 / orthogonal)</B><BR/>192.168.85.103 | Portrait Mount<BR/>1280&times;720 @ 30 fps (H.265 VBR)<BR/>Exp &le; 5 ms | ISO 100 | WB 5600 K>, fillcolor="#E8F0FA"];
+    cam2  [label=<<B>OAK-D S2 (side2 / approx. orthogonal)</B><BR/>192.168.85.103 | Portrait Mount<BR/>1280&times;720 @ 30 fps (H.265 VBR)<BR/>Exp &le; 5 ms | ISO 100 | WB 5600 K>, fillcolor="#E8F0FA"];
     rig2  [label=<<B>Support 2: Tripod + Leofoto LH-25</B><BR/>Low-profile ball head (PU-25)<BR/>Pos: (8.5, 0.5) ft | Lens H: ~1.0 m>];
   }
 
-  /* Capture Zone & Calibration/Metering */
+  /* Capture Zone & Metering */
   subgraph cluster_stage {
-    label="11 ft x 10 ft Room — Taped Capture Zone";
+    label="11 ft x 10 ft Room — Spike-Taped Capture Zone";
     style="rounded,solid";
     color="#2B6CB0";
     fontcolor="#2B6CB0";
     fontsize=9;
 
-    floor [label=<<B>Dancer Capture Mark (+)</B><BR/>Origin (4.5, 5.5) ft | 5&times;6 ft Spike Tape Box<BR/>Throw: 1.95 m (6.4 ft) &rarr; 2.57 m vert. coverage<BR/>Target Illuminance: ~1,000–2,000 lux>, fillcolor="#EBF8FF", color="#2B6CB0"];
+    floor [label=<<B>Dancer Capture Mark (+)</B><BR/>Origin (4.5, 5.5) ft | 5&times;6 ft Spike Tape Box<BR/>Straight-line &amp; tape grid (approx. orthogonal)<BR/>Throw: 1.95 m (6.4 ft) &rarr; 2.57 m vert. coverage<BR/>Target Illuminance: ~1,000–2,000 lux>, fillcolor="#EBF8FF", color="#2B6CB0"];
     meter [label=<<B>Sekonic L-308X-U + Lumidisc</B><BR/>Incident Lux Meter (chest height)<BR/>Acceptance: T-L2 drift &le; &plusmn;3%>, shape=octagon, fillcolor="#F0FFF4", color="#2F855A"];
-    charuco [label=<<B>ChArUco Target + 3&times;360&deg; Laser</B><BR/>Extrinsics (R, T) &amp; floor plumb grid<BR/>flicker_probe.py (CV &le; 0.5%)>, shape=octagon, fillcolor="#F0FFF4", color="#2F855A"];
   }
 
-  /* Power & Control Connections */
+  /* Power Connections */
   pwr  -> la    [label=" 305 W AC"];
   pwr  -> lb    [label=" 305 W AC"];
-  app  -> la    [label=" intensity / CCT", style=dotted, color="#B7791F"];
-  app  -> lb    [label=" intensity / CCT", style=dotted, color="#B7791F"];
 
   /* Mechanical & Optical Paths */
   stda -> la    [label=" 5/8\" stud + safety"];
@@ -73,13 +69,10 @@ digraph capture_stage {
   moda -> floor [label=" key/fill beam (beside/behind cam)", style=dashed, color="#D69E2E"];
   modb -> floor [label=" key/fill beam (beside/behind cam)", style=dashed, color="#D69E2E"];
 
-  cam1 -> floor [label=" 69° HFOV / 55° VFOV (portrait)"];
-  cam2 -> floor [label=" 69° HFOV / 55° VFOV (portrait)"];
+  cam1 -> floor [label=" 69° vert. / 55° horiz. FOV (portrait)"];
+  cam2 -> floor [label=" 69° vert. / 55° horiz. FOV (portrait)"];
 
-  /* Verification & Calibration Links */
-  meter   -> floor [label=" measures lux @ chest", style=dashed, color="#2F855A"];
-  charuco -> floor [label=" defines (0,0,0) & axes", style=dashed, color="#2F855A"];
-  charuco -> cam1  [label=" solves extrinsics / flicker", style=dotted, color="#2F855A"];
-  charuco -> cam2  [label=" solves extrinsics / flicker", style=dotted, color="#2F855A"];
+  /* Metering Link */
+  meter -> floor [label=" measures lux @ chest", style=dashed, color="#2F855A"];
 }
 #+end_src

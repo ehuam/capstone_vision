@@ -7,8 +7,8 @@ digraph rig {
   edge  [color="#4A5568", fontname="Helvetica", fontsize=8, arrowsize=0.6];
 
   /* Cameras & PoE Aggregation */
-  s2_1  [label=<<B>OAK-D S2 (front)</B><BR/>192.168.85.102<BR/>H.265 VBR + raw depth (~121 Mbps)>];
-  s2_2  [label=<<B>OAK-D S2 (side)</B><BR/>192.168.85.103<BR/>H.265 VBR + raw depth (~123 Mbps)>];
+  s2_1  [label=<<B>OAK-D S2 (front)</B><BR/>192.168.85.102<BR/>~440 Mbps raw | ~121 Mbps H.265+depth>];
+  s2_2  [label=<<B>OAK-D S2 (side)</B><BR/>192.168.85.103<BR/>~440 Mbps raw | ~123 Mbps H.265+depth>];
   tp    [label=<<B>PoE switch</B><BR/>TP-Link TL-SG2428P<BR/>VLAN 85 (802.3x flow control)>];
 
   /* Core & L2 Switching Path */
@@ -42,7 +42,7 @@ digraph rig {
   /* Physical & L2 Links */
   s2_1 -> tp   [label=" PoE (1/0/1)"];
   s2_2 -> tp   [label=" PoE (1/0/3)"];
-  tp   -> sw   [label=" 1 GbE trunk (~245 Mbps load\n~772 Mbps max vs ~880 Mbps raw)"];
+  tp   -> sw   [label=" 1 GbE trunk (~245 Mbps @ 30 fps\n~772 Mbps max vs ~880 Mbps raw)"];
   sw   -> hv   [label=" 1 GbE trunk"];
   sw   -> core [label=" MoCA (2.5 Gbps)"];
   core -> desk [label=" 1 GbE trunk"];
