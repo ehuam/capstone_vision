@@ -1,0 +1,118 @@
+#+TITLE: Capstone Presentation Write-Up — Part 5: Evaluation Results & Key Takeaways
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-12-10 Thu>
+#+STARTUP: overview
+
+* 5. Evaluation Results (Edge Proxy VM 103, Hailo-8)
+All accuracy and jitter metrics compare quantized Hailo-8 inference directly against each model's unquantized **FP32 ONNX
+Runtime reference** on identical frames (rather than marker-based motion capture ground truth).
+
+** 5.1 Lead Finding: Model Architecture Dictates Quantization Survival (Notebook Fig. 4.5 F4)
+Backbone output Signal-to-Noise Ratio (SNR, FP32 vs. quantized, where higher preserves more signal and `0 dB` means
+quantization error equals signal energy) separates the two model families immediately:
+
+| Model Family              | L0 (Naive 8-Bit) | Best Configuration                                    |
+|---------------------------+------------------+-------------------------------------------------------|
+| **YOLOv8n / s / m-pose**    | `13–17 dB`       | `24–28 dB` at `L4`                                    |
+| **RTMPose-m (Halpe-26)**    | `~ -1.0 dB`      | `+0.5 dB` at `L1` (`5.3 dB` at `L2 dw16`, unscreened) |
+| **RTMW-l (Whole-Body 133)** | `0.8 dB`         | `10.9 dB` with `16-bit depthwise` (`E2`)              |
+
+- **Architectural Divergence:** Dense convolutional YOLOv8 backbones retain strong output signal even under naive 8-bit
+  PTQ, whereas CSPNeXt backbones (RTMPose/RTMW) collapse below `1 dB` at 8-bit due to quantization noise amplification
+  at depthwise-to-pointwise layer boundaries.
+- **Caveat (SNR ≠ Keypoint Fidelity):** Output SNR is a coarse screen, not a direct measure of pose usability. RTMPose-m
+  with 16-bit depthwise layers still sits near `-0.3` to `+3.6 dB` at the cut tensor yet places keypoints within `5.1
+  px` of FP32 because SimCC coordinate classification only requires preserving the highest-scoring bin peak.
+
+** 5.2 Per-Frame Spatial Accuracy on 32 Held-Out Probe Frames (Notebook Fig. 4.4, 4.3, 4.5 F3)
+- **YOLOv8-Pose Grid (`% of FP32 person box height` in 640×640 letterbox):**
+  - *Pure 8-bit (`r=0.0`):* `L0` starts at `0.85–0.94%`; `L4 r0.3` reaches best overall fidelity at **`0.58–0.64%`**
+    (`2.27–2.54 px`).
+  - *Heavy 4-bit Compression (`r=0.6`):* At `L0` without AdaRound, compressing 60% of weights breaks person
+    detection—worst on the largest model (`yolov8n` misses `16/32`, `yolov8s` misses `31/32`, `yolov8m` misses
+    **`32/32`**). From `L2` onward, 100% of detections recover, and `L3/L4` AdaRound restores `r=0.6` error to
+    `0.67–0.89%`.
+- **RTMPose-m (`px` in 256×192 person crop):**
+  - Standard 8-bit quantization fails at every optimization level (`~57 px` at `L1`, `102 px` at `L0`).
+  - 16-bit depthwise layers alone without bias correction (`E2-L0`) fail at `105 px`; combining **16-bit depthwise + L1
+    bias correction (`E2`)** restores median error to **`5.1 px`**.
+  - Promoting regular convolutions to 16-bit (`E1`, `E4`, `E5`) degrades accuracy (`44–80 px`).
+- **RTMW-l (`px` in 384×288 person crop):**
+  - Improves from `2.7 px` at `L1` to **`1.0 px`** with 16-bit depthwise (`E2`), reaching the half-pixel quantization
+    floor of SimCC bins.
+- *(Note: YOLO errors are scaled by bounding-box height while RTM probe records store crop pixels without box heights, so
+  trade-off plots display the two families on separate rows.)*
+
+** 5.3 Practicality in Continuous Dance Video: Temporal Jitter & Viewpoint Collapse (Notebook Fig. 4.6, 4.7)
+Evaluating full 60-second takes from `eval_01` (`T02 turns` and `T03 grapevine`, 1,784–1,794 frames @ 30 FPS) using
+identical FP32 detector crops exposes failure modes hidden by static probe averages:
+
+| Take & Camera View     | Configuration              | Per-Frame Error (% box, med / p95) | End-Still Ankle Jitter FP32 → INT8 (RMS px) |
+|------------------------+----------------------------+------------------------------------+---------------------------------------------|
+| **T02 Turns (Front)**    | RTMPose-m INT8 (8-bit)     | `47.0 / 53.1`                      | `1.01 → 213.9 px` (**212×**)                  |
+| **T02 Turns (Front)**    | RTMPose-m INT8 + 16-bit dw | `2.8 / 7.8`                        | `1.01 → 16.1 px` (**16×**)                    |
+| **T02 Turns (Front)**    | YOLOv8s INT8 (`L4 r0.3`)   | **`0.70 / 0.86`**                    | **`0.53 → 5.4 px`** (**10×**)                   |
+| **T02 Turns (Side)**     | RTMPose-m INT8 + 16-bit dw | **`28.4 / 45.2`**                    | `1.10 → 222.0 px` (**203×**)                  |
+| **T02 Turns (Side)**     | YOLOv8s INT8 (`L4 r0.3`)   | **`0.66 / 0.94`**                    | **`0.59 → 7.2 px`** (**12×**)                   |
+| **T03 Grapevine (Side)** | RTMPose-m INT8 + 16-bit dw | **`18.4 / 24.7`**                    | `1.42 → 169.0 px` (**119×**)                  |
+
+1. **Placement ≠ Temporal Stability:** On frontal video, the 16-bit depthwise fix puts RTMPose-m back onto the body
+   (`2.8%` median error), yet during the stationary end-still the right ankle swings `±15 px` frame-to-frame (`16.1 px`
+   RMS jitter—**16×** worse than FP32's `1.01 px`, with an `8 px` static offset and `81%` of still frames spiking >1%
+   box height). Per-frame median error across 26 joints (`5.1 px` probe) is masked by torso stability while distal feet
+   (`8.6 px` probe) shimmer.
+2. **Profile Viewpoint Failure:** Changing only the camera angle from front to side (`profile`) causes RTMPose-m 16-bit
+   depthwise error to surge from `2.8%` to `18.4–28.4%` (`169–222 px` still jitter). Mid-spin at frame 301 when the
+   dancer faces the side camera, error drops back to `4.0%`—proving body orientation and self-occlusion govern the
+   failure.
+3. **The Topology Trade-Off:** YOLOv8s (`L4 r0.3`) remains calm and viewpoint-invariant (`0.60–0.70%` error, `5.3–7.2 px`
+   jitter), but lacks the toe and heel landmarks needed to measure foot turnout and step mechanics.
+
+** 5.4 Edge Throughput, Latency & Energy Efficiency (Notebook Fig. 4.8, 4.3)
+| Model & Variant           | Ctx | Single Latency p50 (ms) | Host CPU Share      | Pipelined FPS (Chip-Only) | Pipelined Energy (mJ/fr) | 30 FPS Real-Time?       |
+|---------------------------+-----+-------------------------+---------------------+---------------------------+--------------------------+-------------------------|
+| **RTMPose-m (8-bit)**       |   3 | `10.7 ms`               | `4%` (`0.54 ms`)    | `96.0 FPS` (`95.6`)       | `12.1 mJ`                | Yes (broken skeleton)   |
+| **RTMPose-m (16-bit dw)**   |   4 | `13.4 ms`               | `4%` (`0.54 ms`)    | `77.6 FPS` (`77.3`)       | `15.5 mJ` (`+3.4 mJ`)    | Yes (shimmers in still) |
+| **YOLOv8n (15-HEF med)**    |   2 | `15.1 ms`               | **`46%`** (`6.98 ms`) | **`100.0 FPS`** (`195.7`)   | `13.9 mJ`                | Yes (host CPU capped)   |
+| **YOLOv8s (15-HEF med)**    |   2 | `17.5–18.3 ms`          | **`38%`** (`6.96 ms`) | **`97.9 FPS`** (`112.2`)    | `23.2 mJ`                | Yes (no feet keypoints) |
+| **YOLOv8m (15-HEF med)**    |   3 | `26.3 ms`               | `26%` (`6.94 ms`)   | `55.0 FPS` (`54.4`)       | `51.5 mJ`                | Yes (`0–4` late)        |
+| **RTMW-l (8-bit L1)**       |   5 | `43.9 ms`               | `8%` (`4.68 ms`)    | `24.4 FPS` (`24.3`)       | `62.5 mJ`                | **No**                    |
+| **RTMW-l (16-bit dw cmax)** |   8 | `54.6 ms`               | `8%` (`4.68 ms`)    | `20.2 FPS` (`20.2`)       | `77.9 mJ`                | **No** (`450/451` late)   |
+
+- **Real-Time Deadlines:** Both RTMPose-m (`10.7–13.4 ms`) and YOLOv8n/s (`15.1–18.3 ms`) easily clear the `33.3 ms`
+  budget for 30 FPS video. Whole-body RTMW-l (`43.9–54.6 ms` p50) cannot sustain 30 FPS on this silicon.
+- **Host CPU Bottleneck:** The ONNX Runtime post-processing tail on the non-AVX edge CPU takes a fixed `~6.8–6.9 ms`
+  across all YOLO sizes—consuming `46%` of YOLOv8n's frame budget and capping pipelined throughput at `~100 FPS` (half
+  its `195.7 FPS` chip-only rate).
+- **Camera-Rate Idle Power:** At `30 FPS` (`paced` mode), static chip idle draw (`~0.90 W`) dominates energy budgets
+  (`~33–35 mJ/frame` for small models vs. `3–5 mJ` dynamic compute energy).
+
+** 5.5 Upstream Compute Cost & Model Footprint (Notebook Fig. 4.5 F1–F3, 4.2)
+- **Compute Budget:** Across all non-synthetic records, the sweep consumed **`46.0 GPU-hours`** (NVIDIA A100), **`10
+  CPU-hours`** of optimization, and **`45 CPU-hours`** of compilation (including `30 h 10 min` for `RTMW-l E2 cmax`).
+- **Diminishing Returns on YOLO:** `L2` QFT (`6–10 GPU min`) captures the bulk of accuracy recovery (`YOLOv8n` `0.90% →
+  0.70%`); `L4` AdaRound (`2–6 GPU hours`) adds marginal gains at 8-bit (`0.70% → 0.63%`) but is essential to rescue
+  `r=0.6` 4-bit compression (`1.30% → 0.67%`).
+- **CPU-Only Fix for RTMPose:** `RTMPose-m E2` was solved entirely on VM 102's CPU in **`9 minutes`** (`16-bit depthwise` +
+  `L1` bias correction), requiring zero GPU hours.
+- **Binary Footprint:** Quantizing FP32 ONNX models to 8-bit `.hef` binaries shrinks model size by **`1.9×`** (`YOLOv8n`) up
+  to **`4.8×`** (`RTMW-l`), with `r=0.6` 4-bit compression trimming YOLO `.hef` sizes by an additional **`9.5–15%`**.
+
+** 5.6 Methodological & Experimental Limitations
+1. **Edge Proxy vs. Target Hardware:** Benchmarks reflect `VM 103` (Gracemont E-cores @ 4.1 GHz, PCIe Gen3 x2) and one
+   Hailo-8 module rather than the physical UP Squared Pro (Pentium N4200, PCIe Gen2 x2).
+2. **Relative Reference & Sample Scope:** Errors are measured against FP32 ONNX inference on a single dancer (`P01`), 32
+   probe frames per model, and continuous takes from `eval_01` rather than optical motion capture.
+3. **Pending Baselines & Units:** RTM probe errors are reported in crop pixels (lacking bounding-box heights); 3D
+   millimeter depth projections (`depth.u16.zst` join) and unaccelerated ONNX Runtime `cpu` mode latency baselines
+   remain to be executed.
+
+** 5.7 Mapping Results to Notebook Figures
+| Presentation Section / Claim                   | Notebook Source Figure / Table                                    |
+|------------------------------------------------+-------------------------------------------------------------------|
+| Experimental Rig & Topology                    | `4.1` Rig diagram                                                 |
+| Model Parameters & Binary Size Compression     | `4.2` Both size charts                                            |
+| Accuracy vs. Latency / Energy Pareto Trade-Off | `4.3` Trade-off scatter & `4.4` Summary table                     |
+| Optimization Cost & Family Sensitivity         | `4.5` Totals, `F1`, `F2`, `F3`, `F4`                              |
+| Continuous Video Jitter & Viewpoint Collapse   | `4.6` Video tables & `4.7` Right-ankle trace (+ side-by-side MP4) |
+| Edge Latency, Host Share & Energy Breakdown    | `4.8` Both latency/energy charts & `FPS` catalog query            |

@@ -1,0 +1,46 @@
+#+TITLE: Capstone Presentation Write-Up — Part 4: How We Designed the System
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-12-10 Thu>
+#+STARTUP: overview
+
+* 4. How We Designed the System
+** 4.1 Compute Topology
+Our experiment was facilitated by a split three-host architecture on a Proxmox hypervisor-(`prod-node1`, Intel Core
+i9-13900H):
+
+| System Tier                                                | Hardware & Environment                                                                                       | Assigned Role & Why                                                                                                                                                                                  |
+|------------------------------------------------------------+--------------------------------------------------------------------------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| **Workstation (`VM 102`, `capstone-ws`)**                    | 16 vCPUs, 48 GB RAM, 800 GB ZFS corpus disk; isolated venvs                                                  | Dual-camera capture and general workstation; ONNX graph splitting, FP32 ONNX Runtime reference, CPU quantization (`L0–L1`), and all `.hef` compilations.                                             |
+| **GPU Optimization Cluster (Hofstra HPC)**                   | NVIDIA A100-SXM4-80GB nodes under Slurm; custom Apptainer image                                              | Executes heavy optimization levels (`L2` QFT and `L3/L4` AdaRound, totaling `46.0 A100-hours`). Required because DFC 3.34's has dependencies (TensorFlow 2.18) that don't work with Blackwell eGPU . |
+| **Edge Proxy (`VM 103`, `capstone-edgesim`) & Target Board** | 4 E-cores (`16–19`), `custom-edge-goldmont` ISA (**0 AVX flags**), 8 GB RAM, PCIe passthrough to **Hailo-8 M.2** | Simulate target pcb. Non-AVX instruction ceiling target **AAEON UP Squared Pro (Pentium N4200)**                                                                                                       |
+
+** 4.2 `pipekit`: Ledger-Backed Provenance & Accounting
+Running 50 model configurations across three hosts revealed that actual execution on multi-host compiler sweeps can be
+fragile.  We could not afford to realize afterwards that our computation requests deviated during runtime and were very
+picky in how we marked things done. **`pipekit`** is our implementation of those requirements:
+- **Content-Addressed Records & Atomic Ledgers:** Every graph cut, calibration frame list, `.alls` model script, and
+  `.hef` binary is hashed by SHA-256 and tracked via file-locked (linux) JSON ledgers (`fcntl.flock`) with marker-last writes
+  (`split.json`, `optimize.json`, `compile.json`, `bench.json`).
+- **Portable Bundles:** `pipekit bundle` packages `git archive HEAD`, verified `SHA256SUMS`, input tensors,
+  and isolated task ledgers for offline execution on the HPC and edge proxy. We handled the possibility of a compute
+  request (implemented by contract object) being shipped to an external compute environment.
+- **Runtime Checkers:** Every optimization run must pass 6 automated checks (`normalization`, `emulation tf32=False`,
+  `level`, `ratio`, `gpu`, `calib-check`). These gates caught deviations in the HPC and exited.  Ampere A100 default
+  TF32 math introducing `4.0e-3` relative error (corrected by disabling TF32 during emulation). We also discovered undocumented parts of the
+  vendor's API. 
+- **Frame Accounting:** Frame metadata (`calib_lists` vs. `clips`) was compared to prevent leakage into our held out frames (evaluation takes).
+  We also had to verify that all 44 recorded video streams across `calib_01` and `eval_01` had zero dropped frames (`decoded == rgb.csv == manifest`)
+  during their travels.
+
+** 4.3 Environmental Metrology & One-Off Calibration Experiments
+To ensure that frame-to-frame keypoint jitter reflected model quantization rather than capture artifacts, we conducted a
+sequence of controlled one-off experiments to lock every physical variable in the living-room capture space ($11\text{
+ft} \times 10\text{ ft}$):
+
+| Variable / Constraint                                        | One-Off Experiment & Observation                                                                                                                                                                                                                                                  | Locked System Design Decision                                                                                                                                                                                                           |
+|--------------------------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| **Network Bandwidth & Codec (`T000–T002`)**                    | Uncompressed dual 720p RGB + depth required `~880 Mbps`, exceeding Mac MoCA (`~390 Mbps`) and 1 GbE switch limits (`~580 Mbps` ceiling, >1,200 dropped frames). Constant Bitrate (CBR) H.265 padded P-frames and starved I-frames (`I/P = 1.00`), risking a `1 Hz` quality pulse. | Moved capture to **VM 102** ; enabled on-camera **H.265 VBR (20 Mbps, 1 s GOP, 0 B-frames, `I/P = 1.35`)** + lossless Zstd depth (`~245–257 Mbps` aggregate, **0 gaps**). A 1 Hz spectral control check on FP32 jitter.                       |
+| **Scene Illumination & Flicker (`ae_probe`, `flicker_probe`)** | Residential room lighting pinned auto-exposure at `30,000 µs` (30 ms) and max gain (`ISO 1599`), producing severe motion blur (`~22 px`) and sensor grain.                                                                                                                        | Installed two **amaran Halo 300x** monolights (`100%`, `5,600 K`, room lights off) with 90 cm Octa Domes + grids; verified **`1,300–1,600 lux`** via Sekonic `L-308X-U` meter and **`0.01–0.02%` flicker CV** (ruling out 120 Hz mains beat). |
+| **Shutter Speed vs. Motion Blur (`blur_01_T01/T02`)**          | Tested `2,500 µs / ISO 300` against `5,000 µs / ISO 150` at equal brightness (`exposure × ISO = 750,000`). Lower sensor gain (`ISO 150`) reduced image noise on dark shoes, yielding higher foot keypoint confidence (`0.828` vs. `0.803` front; `0.813` vs. `0.745` side).       | Locked manual exposure at **`5,000 µs`**, **`ISO 150`**, **`WB 5,600 K`**, and manual lens focus **`116`**.                                                                                                                                     |
+| **Camera Geometry, Framing & Floor Grid**                      | Landscape mounting clipped feet/hands at `1.37–1.52 m` distance, and reflective backgrounds skewed side luma.                                                                                                                                                                     | Mounted both **OAK-D S2 PoE** cameras in **portrait orientation (`cw` rotation)** at `~1.95 m` throw distance (`2.57 m` vertical coverage); taped matte neon **gaffer spike crosshairs** (`[+]`) and boundary boxes on the floor .            |
+| **Subject, Attire & Take Structure (`calib_01`, `eval_01`)**   | Recorder barrier + first IDR keyframe wait attempts to time a deterministic `12–13 s` start-up delay (`313–339 ms` inter-camera offset).                                                                                                                                          | Standardized on single subject (`P01`), fixed outfit and dance shoes across sessions, 135 BPM Bachata (`basic`, `turns`, `grapevine` with level drop), and a **15–38.5 s stationary end-still** as the zero-motion jitter baseline.       |

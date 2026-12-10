@@ -1,0 +1,50 @@
+#+TITLE: Capstone Presentation Write-Up — Part 3: The Main Idea Behind the Project
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-12-10 Thu>
+#+STARTUP: overview
+
+* 3. The Main Idea Behind the Project
+** 3.1 Core Thesis: Controlled Noise Isolation on Edge Silicon
+The project began as wide-eyed dreams.  We wanted to take compatible and available architectures and compress them in a
+specific way so that they could be run in a closed loop within a portable and low-power edge hardware.
+
+As we broke ground, incrementally it evolved from a simple deployment exercise into observing and recording our physical
+and software environments. The Vendor provides an execution environment to emulate their hardware's circuity design and
+also provide different targets of quantizing and ability to relax 8bit constraint to 16bit by layer. We wanted to
+observe the trade off a when you compress a neural network weights and the function possibilities to fit in a 8bit
+Integer type down from a a Floating Point 32 data types -- wider data type. By fixing our lab conditions we aimed for
+preventing information about our the capture environment from leaking into experiments. Our project goals slowly built a
+lab.
+
+1. **Environmental & Sensor Noise:** Room lighting flicker, motion blur from slow shutter speeds, camera framing/distance
+   drift, network limitations requiring H.265 video compression.
+2. **Pipeline & Toolchain Drift:** Incorrect execution or interpretation of our requests. Such as mismatched hardware math
+   handling (such as NVIDIA Ampere TF32 rounding) or inconsistent/unauthorized preprocessing across compute hosts.
+3. **Quantization Noise:** The mathematical rounding and clipping penalties introduced by integer silicon—and how
+   different model architectures react to them over time.
+
+**The Main Idea:** *In our pursuit to measure what quantization actually does to human movement tracking, we
+systematically considered our environment in collecting to measure spatial placement and frame-to-frame temporal
+stability (jitter) against an FP32 reference.*
+
+** 3.2 Three Pillars of the Approach
+1. **Isolate the Backbone on Silicon (Exact Graph Splitting):** Because the Hailo Dataflow Compiler (DFC) cannot map SimCC
+   coordinate-classification heads or YOLO post-processing decode graphs onto the NPU without distortion, every model is
+   partitioned at an exact tensor boundary. The heavy convolutional backbone runs quantized on the Hailo-8, while the
+   lightweight head runs in FP32 on the host CPU—verified numerically equivalent to the original graph to within $\le
+   1.5 \times 10^{-6}$ so 100% of measured keypoint drift stems from backbone quantization.
+2. **Separate Calibration from Evaluation by Data Structure:**
+   - **Calibration (`calib_01`, 1,024 motion-balanced snapshots):** Fed in batches to DFC so the compiler observes the
+     full dynamic range $[r_{\min}, r_{\max}]$ of weights and activations across both high-motion dance frames (75%) and
+     low-motion frames (25%), preventing saturation clipping without overfitting to one static pose.
+   - **Evaluation (`eval_01`, 12 continuous 60 s streams @ 30 FPS):** Kept strictly separate from calibration and
+     processed sequentially without frame skipping, for frame-to-frame temporal jitter measurement. We fixed our noise tolerance
+     to the dancer's right ankle and defined what was still at the first encounter. 
+3. **Cross-Architecture Contrast (Regression vs. Classification Heads):** We contrast two different architecture
+   approaches to pose estimation across model scales (`YOLOv8n/s/m-pose` vs. `RTMPose-m` and `RTMW-l`):
+   - **YOLOv8-pose (Direct Coordinate Regression):** Outputs continuous $(x, y)$ coordinates, making it resilient to
+     quantization noise and viewpoint changes. However it lacks  toe/heel landmarks (COCO-17).
+   - **RTMPose / RTMW (SimCC 1D Coordinate Classification):** Tracks explicit heel and toe landmarks (Halpe-26 /
+     Whole-Body 133). The architecture was unusable under naive 8-bit PTQ at depthwise-to-pointwise layer
+     boundaries—requiring selective 16-bit depthwise precision + bias correction (`E2`).
+
