@@ -157,22 +157,22 @@ digraph pipeline {
          fontname="Helvetica", fontsize=10, margin="0.15,0.07"];
   edge  [color="#4A5568", fontname="Helvetica", fontsize=8, arrowsize=0.7];
 
-  capture  [label=<<B>Capture</B><BR/>2 &times; OAK-D S2 PoE (front, side)<BR/>H.265 VBR RGB + lossless Zstd depth>];
-  corpus   [label=<<B>Corpus</B><BR/>calib_01 (calibration, probe) | eval_01<BR/>(disjoint sessions, 44 streams, 0 gaps)>, shape=folder];
-  sets     [label=<<B>Sets</B><BR/>1,024 calibration frames, 32 probe frames<BR/>letterbox 640 / FP32 detector crops>];
-  split    [label=<<B>Split</B><BR/>ONNX &rarr; backbone (chip) + tail (CPU)<BR/>equivalence &le; 1.5e-6>];
-  opt      [label=<<B>Optimize</B><BR/>DFC 3.34: L0-L1 VM 102 CPU<BR/>L2-L4 A100 (HPC, TF32 off for emu)>];
-  comp     [label=<<B>Compile</B><BR/>VM 102 CPU &rarr; .hef<BR/>contexts &amp; utilization recorded>];
-  ref      [label=<<B>FP32 Reference</B><BR/>ONNX Runtime CPU>];
-  emu      [label=<<B>Emulator Screen</B><BR/>kpt_probe: quantized vs FP32>];
-  edge     [label=<<B>Edge Proxy (VM 103)</B><BR/>Hailo-8 + non-AVX host tail<BR/>chip sweep + continuous video clips>];
-  analysis [label=<<B>Analysis &amp; Catalog</B><BR/>2D px / % box &middot; jitter RMS &middot; viewpoint<BR/>FPS, latency p50/p95, host share, mJ/frame>];
+  capture    [label=<<B>Capture</B><BR/>2 &times; OAK-D S2 PoE (front, side)<BR/>H.265 VBR RGB + lossless Zstd depth>];
+  corpus     [label=<<B>Corpus</B><BR/>calib_01 (calibration, probe) | eval_01<BR/>(disjoint sessions, 44 streams, 0 gaps)>, shape=folder];
+  sets       [label=<<B>Sets</B><BR/>1,024 calibration frames, 32 probe frames<BR/>letterbox 640 / FP32 detector crops>];
+  split      [label=<<B>Split</B><BR/>ONNX &rarr; backbone (chip) + tail (CPU)<BR/>equivalence &le; 1.5e-6>];
+  opt        [label=<<B>Optimize</B><BR/>DFC 3.34: L0-L1 VM 102 CPU<BR/>L2-L4 A100 (HPC, TF32 off for emu)>];
+  comp       [label=<<B>Compile</B><BR/>VM 102 CPU &rarr; .hef<BR/>contexts &amp; utilization recorded>];
+  ref        [label=<<B>FP32 Reference</B><BR/>ONNX Runtime CPU>];
+  emu        [label=<<B>Emulator Screen</B><BR/>kpt_probe: quantized vs FP32>];
+  edge_proxy [label=<<B>Edge Proxy (VM 103)</B><BR/>Hailo-8 + non-AVX host tail<BR/>chip sweep + continuous video clips>];
+  analysis   [label=<<B>Analysis &amp; Catalog</B><BR/>2D px / % box &middot; jitter RMS &middot; viewpoint<BR/>FPS, latency p50/p95, host share, mJ/frame>];
 
   capture -> corpus -> sets;
   split -> opt; sets -> opt [label=" calibration"];
-  opt -> comp -> edge [label=" .hef + tail.onnx"];
+  opt -> comp -> edge_proxy [label=" .hef + tail.onnx"];
   opt -> emu; ref -> emu; corpus -> ref [label=" evaluation"];
-  emu -> analysis; edge -> analysis; ref -> analysis;
+  emu -> analysis; edge_proxy -> analysis; ref -> analysis;
 }
 #+end_src
 
