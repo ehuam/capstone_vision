@@ -95,26 +95,26 @@ toe landmarks remain usable for movement feedback[cite: 270].
 * Background and Scope
 ** Model Compression and Edge Hardware Co-Design
 Deploying deep neural networks onto resource-constrained edge silicon relies on reducing model storage footprint and
-arithmetic bit-width without sacrificing task accuracy[cite: 87, 300]. Foundational compression pipelines combine network pruning,
-weight quantization, and entropy coding to shrink memory bandwidth demands[cite: 325], while large-scale empirical audits
-demonstrate that compression methods must be evaluated across consistent efficiency-versus-accuracy frontiers rather
-than isolated single-point metrics. For fixed-function neural accelerators, integer-arithmetic-only quantization
-maps floating-point weights and activations onto uniform integer grids ($r = S(q - Z)$) with 32-bit integer
-accumulators, eliminating floating-point hardware overhead during inference. Comprehensive post-training quantization
-(PTQ) analyses establish that while uniform 8-bit quantization preserves accuracy on standard dense convolutions,
-architectures with severe per-channel dynamic range disparities --- notably depthwise-separable convolutions --- suffer
-sharp degradation unless mitigated via weight equalization, iterative bias correction, adaptive rounding (AdaRound), or
-selective mixed-precision bit-width allocation.
+arithmetic bit-width without sacrificing task accuracy [cite:@gholami2021survey]. Foundational compression pipelines
+combine network pruning, weight quantization, and entropy coding to shrink memory bandwidth demands
+[cite:@han2016deepcompression], while large-scale empirical audits demonstrate that compression methods must be
+evaluated across consistent efficiency-versus-accuracy frontiers rather than isolated single-point metrics
+[cite:@blalock2020pruning]. For fixed-function neural accelerators, integer-arithmetic-only quantization maps
+floating-point weights and activations onto uniform integer grids ($r = S(q - Z)$) with 32-bit integer accumulators,
+eliminating floating-point hardware overhead during inference [cite:@jacob2018quantization]. Comprehensive post-training
+quantization (PTQ) analyses establish that while uniform 8-bit quantization preserves accuracy on standard dense
+convolutions, architectures with severe per-channel dynamic range disparities --- notably depthwise-separable
+convolutions --- suffer sharp degradation unless mitigated via weight equalization, iterative bias correction, adaptive
+rounding (AdaRound), or selective mixed-precision bit-width allocation [cite:@nagel2021whitepaper].
 
 Furthermore, compression effectiveness is governed by target hardware alignment rather than theoretical operation counts
-(FLOPs) alone[cite: 299, 300]. Hardware-aware optimization studies demonstrate that execution latency on parallel edge accelerators
---- including the Hailo-8 NPU --- follows discrete hardware step functions dictated by channel alignment, memory tiling,
-and multi-context partitioning[cite: 270, 298, 299]. Modern human pose estimation has diverged into single-stage coordinate-regression
-models (such as the YOLOv8-pose family) [CITATION NEEDED: Maji et al., 2022, YOLO-Pose; Jocher et al., 2023, Ultralytics
-YOLOv8] and top-down SimCC coordinate-classification networks (such as RTMPose and whole-body RTMW) [CITATION NEEDED:
-Jiang et al., 2023, RTMPose; Fang et al., 2023, AlphaPose/Halpe-26]. What remains unexamined in prior literature is how
-these competing pose topologies degrade in both spatial placement and frame-to-frame temporal stability when compiled
-onto fixed-function integer silicon under continuous human movement[cite: 270].
+(FLOPs) alone [cite:@lechner2025hardware]. Hardware-aware optimization studies demonstrate that execution latency on
+parallel edge accelerators --- including the Hailo-8 NPU --- follows discrete hardware step functions dictated by
+channel alignment, memory tiling, and multi-context partitioning[cite: 270, 298, 299]. Modern human pose estimation has
+diverged into single-stage coordinate-regression models (such as the YOLOv8-pose family) and top-down SimCC
+coordinate-classification networks (such as RTMPose and whole-body RTMW). What remains unexamined in prior literature is
+how these competing pose topologies degrade in both spatial placement and frame-to-frame temporal stability when
+compiled onto fixed-function integer silicon under continuous human movement[cite: 270].
 
 ** Scope and Compiler Controls
 The scope is bounded to evaluating pretrained 2D pose networks compressed through a controlled pipeline and deployed onto
@@ -128,7 +128,6 @@ script/ (=.alls=). Table [[tab:dfc-controls]] summarizes the primary optimizatio
 #+NAME: tab:dfc-controls
 #+CAPTION: Hailo Dataflow Compiler (DFC 3.34.0) optimization and compression controls evaluated in the sweep[cite: 270].
 #+ATTR_LATEX: :environment tabularx :width \textwidth :font \footnotesize :align >{\raggedright\arraybackslash}p{1.8in} >{\raggedright\arraybackslash}p{0.8in} >{\raggedright\arraybackslash}X :booktabs t
-
 | Control | Values | Mechanism and Observed DFC Behavior |
 |---------+--------+-------------------------------------|
 | =optimization_level= | 0--4 | =L0=: activation statistics only (CPU); =L1=: adds Iterative Bias Correction + Layer Noise Analysis (CPU); =L2=: Quantization-Aware Fine-Tuning (QFT, 4 epochs, GPU); =L3=: AdaRound on 256 images (GPU); =L4=: AdaRound on 1,024 images (3.6\(\times\) L3 runtime, GPU)[cite: 270]. |
@@ -267,7 +266,6 @@ frames reveal a sharp architectural divide between dense YOLO backbones and dept
 #+NAME: tab:probe-results
 #+CAPTION: Output SNR and median keypoint error against FP32 on the 32 held-out probe frames (DFC emulator)[cite: 270, 277].
 #+ATTR_LATEX: :environment tabularx :width \textwidth :font \footnotesize :align >{\raggedright\arraybackslash}p{0.8in} >{\raggedright\arraybackslash}p{1.1in} >{\raggedright\arraybackslash}p{0.8in} >{\raggedright\arraybackslash}p{1.3in} >{\raggedright\arraybackslash}X :booktabs t
-
 | Model | Configuration | Output SNR (dB) | Median Keypoint Error | Key Behavioral Observation |
 |-------+---------------+-----------------+-----------------------+----------------------------|
 | YOLOv8n-pose | =L0 r0.0= / =L4 r0.3= | 12.8 / 26.6 dB | 3.54 px (0.90%) / **2.54 px (0.64%)** | =L0 r0.6= misses 16/32 people; =L4= recovers 32/32[cite: 2, 277, 279]. |
@@ -371,8 +369,7 @@ and =vfio-msi= interrupts within 1--4%), hardware performance separates into chi
 - Assemble the physical UP Squared Pro with the second Hailo-8 module, run =edgecheck=, execute the 50-HEF sweep
   (=warmup_s=10=), perform the two-module serial cross-check, and measure the ONNX Runtime =cpu= baseline[cite: 9, 30, 53].
 - Quantify per-frame orientation curves (shoulder-width / box-height ratio vs. error) across all 12 =eval_01= takes,
-  measure SimCC top-1/top-2 score-gap margins, and benchmark One Euro temporal filtering [CITATION NEEDED: Casiez et
-  al., 2012, 1 Euro Filter] on RTMPose =E2=[cite: 1, 6].
+  measure SimCC top-1/top-2 score-gap margins, and benchmark One Euro temporal filtering on RTMPose =E2=.
 - Join upright keypoints with aligned stereo depth maps (=depth.u16.zst=) via device timestamps (=ts_dev=) to report 3D
   millimeter error, and implement hardware =fsync= across both OAK-D S2 cameras for multi-view fusion[cite: 270].
 
