@@ -1,65 +1,57 @@
-#+TITLE: Quantization Trade-Offs & Architectural Comparison: YOLOv8-Pose vs. RTMPose on Hailo-8
-#+AUTHOR: Edgar Huamantla
-#+DATE: <2026-12-09 Wed>
-#+FILETAGS: :capstone:architecture:yolo:rtmpose:quantization:jitter:hailo8:
-#+STARTUP: overview
+@inproceedings{jacob2018quantization,
+  author    = {Jacob, Benoit and Kligys, Skirmantas and Chen, Bo and Zhu, Menglong and
+               Tang, Matthew and Howard, Andrew and Adam, Hartwig and Kalenichenko, Dmitry},
+  title     = {Quantization and Training of Neural Networks for Efficient
+               Integer-Arithmetic-Only Inference},
+  booktitle = {Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)},
+  year      = {2018},
+  pages     = {2704--2713},
+  doi       = {10.1109/CVPR.2018.00286}
+}
 
-* 1. What is a Keypoint?
-A **keypoint** is a specific anatomical landmark on the human body—such as a nose, shoulder, hip, knee, ankle, heel, or big toe—represented as a 2D pixel coordinate $(x, y)$ paired with a confidence score in each video frame. Connecting these landmarks forms a digital wireframe skeleton[cite: 74, 75].
+@article{nagel2021whitepaper,
+  author        = {Nagel, Markus and Fournarakis, Marios and Amjad, Rana Ali and
+                   Bondarenko, Yelysei and van Baalen, Mart and Blankevoort, Tijmen},
+  title         = {A White Paper on Neural Network Quantization},
+  journal       = {arXiv preprint arXiv:2106.08295},
+  year          = {2021},
+  eprint        = {2106.08295},
+  archivePrefix = {arXiv}
+}
 
-| Model Family | Keypoint Topology | Input Size | Anatomical Coverage & Dance Impact |
-|--------------+-------------------+------------+------------------------------------|
-| **YOLOv8-pose (`n, s, m`)** | COCO-17 (17 joints) | 640×640 (letterbox) | Tracks head, torso, arms, hips, knees, and **terminates at the ankles**. Omits toe and heel landmarks, so it cannot directly measure foot turnout or heel-to-toe vectors. |
-| **RTMPose-m** | Halpe-26 (26 joints) | 256×192 (person crop) | Extends body keypoints with **6 explicit foot landmarks** (big toe, small toe, and heel on both feet), capturing foot placement and direction. |
-| **RTMW-l** | COCO-WholeBody (133 joints) | 384×288 (person crop) | Tracks body, 6 foot landmarks, 42 hand joints (21/hand), and 68 facial landmarks[cite: 1, 2, 17, 75]. |
+@inproceedings{han2016deepcompression,
+  author    = {Han, Song and Mao, Huizi and Dally, William J.},
+  title     = {Deep Compression: Compressing Deep Neural Networks with Pruning,
+               Trained Quantization and Huffman Coding},
+  booktitle = {International Conference on Learning Representations (ICLR)},
+  year      = {2016}
+}
 
----
+@inproceedings{blalock2020pruning,
+  author    = {Blalock, Davis and Gonzalez Ortiz, Jose Javier and Frankle, Jonathan and Guttag, John},
+  title     = {What is the State of Neural Network Pruning?},
+  booktitle = {Proceedings of Machine Learning and Systems (MLSys)},
+  volume    = {2},
+  pages     = {129--146},
+  year      = {2020}
+}
 
-* 2. Core Experimental Trade-Off: Accuracy & Stability vs. Speed & Energy
-Compressing pretrained pose models from 32-bit floating-point (**FP32**) to integer arithmetic (**INT8 / 4-bit**) on the 26-TOPS **Hailo-8** accelerator demonstrates that **spatial placement, temporal stability (jitter), and camera viewpoint are distinct failure modes**.
+@article{lechner2025hardware,
+  author  = {Lechner, Martin and Jantsch, Axel},
+  title   = {Hardware-Aware Pruning for Efficient Inference on Embedded Devices},
+  journal = {IEEE Access},
+  volume  = {13},
+  pages   = {189358--189371},
+  year    = {2025},
+  doi     = {10.1109/ACCESS.2025.3628133}
+}
 
-| Model & Configuration | Frontal Error vs. FP32 | Profile Error vs. FP32 | Standing Ankle Jitter (RMS) | Edge Proxy Latency (p50) | Pipelined FPS (Chip-Only) | Chip Energy / Frame | 30 FPS Real-Time? |
-|-----------------------+------------------------+------------------------+-----------------------------+--------------------------+---------------------------+---------------------+-------------------|
-| **RTMPose-m (8-bit L1)** | 47.0–47.4% box (`332 px`) | 47.6–48.2% box | `214–365 px` (196–273× FP32) | `10.68 ms` | `96.0 FPS` (`95.6`) | `12.1 mJ` | Yes (broken skeleton) |
-| **RTMPose-m (16-bit dw, E2)** | **2.8% box** (`19.9 px`) | **18.4–28.4% box** | **`16.1–16.4 px`** (14–16× FP32) | `13.39 ms` | `77.6 FPS` (`77.3`) | `15.5 mJ` | Yes (shimmers in still) |
-| **YOLOv8s (L4 r0.3 INT8)** | **0.60–0.70% box** (`5.0 px`) | **0.64–0.66% box** | **`5.3–7.2 px`** (7–12× FP32) | `18.28 ms` | `97.9 FPS` (`112.2`) | `23.2 mJ` | Yes (no feet keypoints) |
-| **YOLOv8n (L4 r0.3 INT8)** | 0.64% box (`2.54 px` probe) | — | — | `15.13 ms` | `100.0 FPS` (`195.7`) | `13.9 mJ` | Yes (host CPU capped) |
-| **RTMW-l (16-bit dw, cmax)** | `1.00 px` (probe median) | — | — | `54.60 ms` | `20.2 FPS` (`20.2`) | `77.9 mJ` | **No** (450/451 late)[cite: 1, 2, 3, 6, 9] |
-
-** 2.1 What Models Lose (Accuracy, Stability & Viewpoint Robustness)
-- **Naive INT8 Collapses Foot-Capable Models:** Standard 8-bit quantization destroys RTMPose-m (`47.0–47.4%` box height error, landing ankles ~650 px away from FP32) because pointwise ($1 \times 1$) convolutions amplify narrow-range quantization noise from preceding depthwise layers[cite: 6, 74].
-- **Mixed Precision Fixes Placement, Not Temporal Jitter:** Promoting depthwise layers to 16-bit integers (`quantization_param({dw*}, precision_mode=a16_w16)`) with L1 bias correction snaps RTMPose-m onto the body from the front (`2.8%` box height error). However, during standing stills, quantization amplifies tiny input/compression noise **16×**—causing the right ankle to shimmer at `16.1–16.4 px/frame` (vs. `1.01–1.20 px` in FP32), with ~80% of still frames spiking above 1% of box height[cite: 1, 6, 74].
-- **Profile Viewpoint Failure:** In side/profile views (where contralateral limbs occlude one another during Bachata turns and grapevines), RTMPose 16-bit depthwise error climbs from `2.8%` to **`18.4–28.4%`** and still jitter surges to `169–222 px`. When the dancer spins to face the side camera mid-turn (frame 301), error instantaneously recovers to `4.0%`, proving failure is governed by body orientation rather than camera hardware[cite: 1].
-- **YOLOv8s Holds Across Views, Requires AdaRound for 4-Bit Weights:** `YOLOv8s L4 r0.3` stays under `0.70%` error and `5.3–7.2 px` jitter across both front and side views. Without AdaRound (`L0/L1`), compressing 60% of weights to 4 bits (`r=0.6`) collapses person detection (`yolov8m` misses 32/32 probe frames), whereas `L3/L4` AdaRound restores full detection and `0.67–0.72%` fidelity[cite: 1, 2].
-
-** 2.2 What Models Gain (Speed & Energy Efficiency)
-- **Real-Time 30 FPS Execution at ~1.2–2.9 W Chip Power:** Both RTMPose-m (`10.68–13.39 ms` p50) and YOLOv8n/s (`15.13–18.28 ms` p50) comfortably clear the `33.3 ms` real-time frame budget at 30 FPS while drawing only `1.2–2.6 W` on the Hailo-8 (`12.1–23.2 mJ/frame` total, or `2.6–13.7 mJ/frame` above the `0.90 W` idle baseline). Whole-body RTMW-l (`20.2–24.4 FPS`) fails real-time 30 FPS deadlines[cite: 3, 9].
-- **Mixed-Precision Context Penalty:** Rescuing RTMPose-m with 16-bit depthwise layers splits the compiled binary across **4 on-chip execution contexts instead of 3**, costing `-19%` throughput (`96.0 -> 77.6 FPS`), `+2.7 ms` latency, and `+3.4 mJ/frame`[cite: 3, 9].
-- **Host CPU Bottlenecks Cap Small Models:** Because unmappable post-processing heads execute on the non-AVX edge CPU (`~6.95 ms` tail + decode for YOLO vs. `0.54 ms` for RTMPose), small models like `yolov8n` spend 46% of their frame time off-chip and saturate the 4 CPU cores at `100.0 FPS`—nearly half their `195.7 FPS` chip-only ceiling[cite: 3].
-
----
-
-* 3. Architectural Differences: YOLOv8-Pose vs. RTMPose (and Why YOLO Performed Better Under Quantization)
-
-| Architectural Dimension | YOLOv8-Pose (`n, s, m`) | RTMPose-m / RTMW-l |
-|-------------------------+-------------------------+--------------------|
-| **Detection Paradigm** | **Single-stage, bottom-up:** Detects bounding boxes and all 17 keypoints simultaneously in one pass over a 640×640 letterboxed image. | **Two-stage, top-down:** Requires a separate person detector (`yolov8m-pose`) first, then crops and warps each person into 256×192 (or 384×288) before running pose estimation. |
-| **Backbone Design** | **Modified CSPDarknet53 (`C2f` + `SPPF`):** Relies primarily on standard dense $3 \times 3$ convolutions with wider, smoother activation distributions. | **CSPNeXt (`5×5` depthwise separable blocks + channel attention):** Decouples spatial filtering (`5×5` depthwise) from channel mixing (`1×1` pointwise) with wide activation ranges (up to 305) and large pointwise kernel weights (up to ±71). |
-| **Prediction Head Math** | **Direct Coordinate Regression + DFL:** Outputs continuous $(x, y)$ offsets directly per anchor grid cell across 3 strides (P3/8, P4/16, P5/32). | **SimCC (1D Coordinate Classification):** Treats localization as 1D classification across discrete sub-pixel bins (e.g., 384 horizontal × 512 vertical bins) using `ScaleNorm`, GAU self-attention, and `argmax`[cite: 1, 2, 17, 21, 74, 75]. |
-
-** 3.1 Why YOLOv8-Pose Performed Better Under Quantization
-1. **Continuous Regression vs. Discrete `Argmax` Bin Jumping (Stability):**
-   - YOLOv8-pose outputs **continuous coordinates** via regression. Small INT8 quantization noise slightly nudges the predicted $(x, y)$ numbers by a fraction of a pixel, keeping the skeleton calm (`5.3–7.2 px` still jitter)[cite: 1, 6].
-   - RTMPose's **SimCC head** picks the single highest-scoring bin (`argmax`) along 1D horizontal and vertical score vectors. When quantization noise flattens peak margins or creates near-ties between distant spatial bins (especially during standing stills or profile self-occlusion), `argmax` jumps abruptly from one peak to another—producing `16.1–222 px` jitter and `18.4–28.4%` profile errors[cite: 1, 6, 74].
-2. **Dense Convolutions vs. Depthwise-to-Pointwise Amplification (Backbone Resilience):**
-   - In RTMPose's CSPNeXt backbone, depthwise convolutions filter each channel independently without cross-channel mixing, creating severe per-channel dynamic range disparities. Under 8-bit quantization, small-range depthwise channels lose resolution, and the subsequent $1 \times 1$ pointwise convolutions—which carry large compensatory weights—amplify that rounding error across the network[cite: 21, 74].
-   - YOLOv8's dense `C2f` residual convolutions mix channels continuously and exhibit narrower activation ranges, allowing standard 8-bit quantization (`L0–L2`) to preserve 8–22 dB output SNR without needing 16-bit layer overrides[cite: 21, 26].
-
----
-
-* 4. Are Either of These Models Predicting Future Movement?
-**No.** Neither YOLOv8-pose nor RTMPose predicts where your body *will* be in future frames[cite: 74].
-
-- **Single-Frame Spatial Inference:** In machine learning terminology, "prediction" simply refers to the model's mathematical estimation for the **current single image at time $t$** ("one frame in, one skeleton out")[cite: 74].
-- **Zero Temporal Memory:** Both architectures are strictly **per-frame spatial models** with no recurrent state, optical flow, or memory of previous frames. Furthermore, your evaluation pipeline re-detects the bounding box independently on every frame (`1,794/1,794` frames in `T02`) so that zero state carries over between frames[cite: 6, 74].
-- **Why Standing-Still Jitter Proves Input-Noise Amplification:** Because consecutive frames during the end-still contain the exact same stationary pose and differ only in sensor noise and H.265 compression noise, frame-to-frame motion directly measures **input-noise sensitivity**: FP32 shifts the ankle by `~1.0 px`, whereas INT8 RTMPose shifts it by `~16.1 px` (`16×` noise amplification)[cite: 1, 6, 74].
+@article{gholami2021survey,
+  author        = {Gholami, Amir and Kim, Sehoon and Dong, Zhewei and Yao, Zhewei and
+                   Mahoney, Michael W. and Keutzer, Kurt},
+  title         = {A Survey of Quantization Methods for Efficient Neural Network Inference},
+  journal       = {arXiv preprint arXiv:2103.13630},
+  year          = {2021},
+  eprint        = {2103.13630},
+  archivePrefix = {arXiv}
+}

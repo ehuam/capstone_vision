@@ -127,7 +127,8 @@ script/ (=.alls=). Table [[tab:dfc-controls]] summarizes the primary optimizatio
 
 #+NAME: tab:dfc-controls
 #+CAPTION: Hailo Dataflow Compiler (DFC 3.34.0) optimization and compression controls evaluated in the sweep[cite: 270].
-#+ATTR_LATEX: :environment tabularx :width \textwidth :align l l >{\raggedright\arraybackslash}X :booktabs t
+#+ATTR_LATEX: :environment tabularx :width \textwidth :font \footnotesize :align >{\raggedright\arraybackslash}p{1.8in} >{\raggedright\arraybackslash}p{0.8in} >{\raggedright\arraybackslash}X :booktabs t
+
 | Control | Values | Mechanism and Observed DFC Behavior |
 |---------+--------+-------------------------------------|
 | =optimization_level= | 0--4 | =L0=: activation statistics only (CPU); =L1=: adds Iterative Bias Correction + Layer Noise Analysis (CPU); =L2=: Quantization-Aware Fine-Tuning (QFT, 4 epochs, GPU); =L3=: AdaRound on 256 images (GPU); =L4=: AdaRound on 1,024 images (3.6\(\times\) L3 runtime, GPU)[cite: 270]. |
@@ -230,7 +231,7 @@ lightweight head (=tail.onnx=) in FP32 on the host CPU (Table [[tab:splits]])[ci
 
 #+NAME: tab:splits
 #+CAPTION: Exact graph partitioning boundaries and FP32 numerical equivalence verification[cite: 270].
-#+ATTR_LATEX: :environment tabularx :width \textwidth :align l l l r :booktabs t
+#+ATTR_LATEX: :environment tabularx :width \textwidth :font \footnotesize :align l >{\raggedright\arraybackslash}p{1.2in} >{\raggedright\arraybackslash}p{1.4in} >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}p{1.1in} :booktabs t
 | Model | Chip End Nodes | Cut Tensor Shapes (NCHW) | Host Tail | FP32 Max Abs Diff |
 |-------+----------------+--------------------------+-----------+-------------------|
 | YOLOv8n / s / m-pose | 9 head convolutions | 3 scales \(\times\) (64 box, 1 score, 51 kpt) | DFL decode + NMS | \(\approx 1.0 \times 10^{-6}\)[cite: 270] |
@@ -265,7 +266,8 @@ frames reveal a sharp architectural divide between dense YOLO backbones and dept
 
 #+NAME: tab:probe-results
 #+CAPTION: Output SNR and median keypoint error against FP32 on the 32 held-out probe frames (DFC emulator)[cite: 270, 277].
-#+ATTR_LATEX: :environment tabularx :width \textwidth :align l l r r >{\raggedright\arraybackslash}X :booktabs t
+#+ATTR_LATEX: :environment tabularx :width \textwidth :font \footnotesize :align >{\raggedright\arraybackslash}p{0.8in} >{\raggedright\arraybackslash}p{1.1in} >{\raggedright\arraybackslash}p{0.8in} >{\raggedright\arraybackslash}p{1.3in} >{\raggedright\arraybackslash}X :booktabs t
+
 | Model | Configuration | Output SNR (dB) | Median Keypoint Error | Key Behavioral Observation |
 |-------+---------------+-----------------+-----------------------+----------------------------|
 | YOLOv8n-pose | =L0 r0.0= / =L4 r0.3= | 12.8 / 26.6 dB | 3.54 px (0.90%) / **2.54 px (0.64%)** | =L0 r0.6= misses 16/32 people; =L4= recovers 32/32[cite: 2, 277, 279]. |
@@ -296,7 +298,7 @@ two critical failure modes invisible in static frontal probe screens (Table [[ta
 
 #+NAME: tab:video-jitter
 #+CAPTION: Whole-take keypoint error (% of detector box height, median / p95) and end-still right-ankle RMS jitter (px/frame, FP32 \(\to\) INT8) on continuous =eval_01= video[cite: 1, 6].
-#+ATTR_LATEX: :environment tabularx :width \textwidth :align l l r r r :booktabs t
+#+ATTR_LATEX: :environment tabularx :width \textwidth :font \footnotesize :align >{\raggedright\arraybackslash}p{1.2in} >{\raggedright\arraybackslash}p{1.4in} >{\raggedright\arraybackslash}p{0.9in} >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}p{0.9in} :booktabs t
 | Take & Camera View | Configuration | Whole-Take Error (% Box) | End-Still Jitter (RMS px) | Still Spike Rate (>1% Box) |
 |--------------------+---------------+--------------------------+---------------------------+----------------------------|
 | =T02= Turns (Front) | RTMPose-m 8-bit (=L1=) | 47.0% (53.1) | 1.01 \(\to\) 213.9 px (212\(\times\)) | 86%[cite: 1, 6] |
@@ -329,7 +331,7 @@ and =vfio-msi= interrupts within 1--4%), hardware performance separates into chi
 
 #+NAME: tab:edge-bench
 #+CAPTION: Compilation contexts, binary footprint, edge proxy latency (=single= p50/p95), host CPU share, throughput (=pipelined= vs. chip-only), and chip energy per frame[cite: 2, 3, 9, 275].
-#+ATTR_LATEX: :environment tabularx :width \textwidth :align l c r r r r r c :booktabs t
+#+ATTR_LATEX: :environment tabularx :width \textwidth :font \footnotesize\setlength{\tabcolsep}{3pt} :align >{\raggedright\arraybackslash}X c r >{\raggedright\arraybackslash}p{0.85in} >{\raggedright\arraybackslash}p{0.8in} >{\raggedright\arraybackslash}p{0.8in} >{\raggedright\arraybackslash}p{0.6in} >{\raggedright\arraybackslash}p{0.85in} :booktabs t
 | Model & Variant | Ctx | HEF MB | Single p50 / p95 | Host Share | Pipelined FPS (Chip) | Energy mJ/fr | 30 FPS Paced |
 |-----------------+-----+--------+------------------+------------+----------------------+--------------+--------------|
 | RTMPose-m (8-bit =L1=) | 3 | 12.2 | 10.68 / 10.71 ms | 4% (0.54 ms) | 96.0 (95.6) | 12.1 mJ | Yes (0 late)[cite: 3, 9, 23] |
