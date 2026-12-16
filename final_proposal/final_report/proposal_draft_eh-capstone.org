@@ -1,0 +1,390 @@
+#+TITLE: Quantization and Compression Trade-offs for Real-Time Human Pose Estimation on an Embedded AI Accelerator
+#+SUBTITLE: A Dance Movement Case Study --- Capstone Report (CSC 300 / CSC 303)
+#+AUTHOR: Edgar Huamantla @@latex:\\[4pt]{\small Advisor: Tzer (Jordan) Hung Low}@@
+#+DATE: December 2026
+#+LANGUAGE: en
+#+OPTIONS: toc:t num:t H:3 ^:{} broken-links:mark
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+#+PROPERTY: header-args:dot :eval yes :exports results :cache yes :mkdirp yes
+
+#+LATEX_CLASS: article
+#+LATEX_CLASS_OPTIONS: [11pt,letterpaper]
+#+LATEX_HEADER: \usepackage[margin=1in]{geometry}
+#+LATEX_HEADER: \usepackage{booktabs,tabularx,siunitx,graphicx}
+#+LATEX_HEADER: \hypersetup{hidelinks}
+#+LATEX_HEADER: \usepackage{lmodern}
+#+LATEX_HEADER: \usepackage{microtype}
+#+LATEX_HEADER: \sisetup{detect-all}
+
+#+BIBLIOGRAPHY: refs.bib
+#+CITE_EXPORT: biblatex apa
+
+# Figures are Graphviz sources rendered to vector PDF at export time.
+# Emacs: (org-babel-do-load-languages 'org-babel-load-languages '((dot . t)))
+
+#+begin_abstract
+Real-time human pose estimation can provide immediate feedback on movement and form, yet accurate pose networks are
+designed for power-hungry server GPUs. Aside from owning or being next to such a data center, a user is left to stream
+the video of a person's body to the cloud, introducing latency and privacy concerns. Running models on an edge device
+requires compressing existing architectures; in this project, we focus specifically on reducing numerical bit-width.
+Our target platform, a 26-TOPS Hailo-8 accelerator, executes fixed-function integer arithmetic, so we quantize
+models to UINT8 (with selective 16-bit layers and 4-bit weight compression) to reduce memory footprint and exploit the
+hardware's compute fabric. Compression can degrade spatial accuracy in both static and high-motion frames, leading to
+frame-to-frame keypoint jitter---a temporal instability that undermines form feedback even when single-frame accuracy
+appears acceptable.
+
+This project measures that trade-off across five pretrained 2D pose models: YOLOv8-pose (n, s, m), RTMPose-m (with foot
+keypoints), and whole-body RTMW-l, deployed on a Hailo-8 accelerator paired with a low-power x86 edge host. Because the
+vendor's compiler cannot natively map SimCC coordinate-classification heads or post-convolution decode graphs, each
+model is partitioned at an exact tensor boundary into a Hailo-8 backbone and a lightweight CPU tail verified numerically
+equivalent to the original. YOLOv8-pose variants are swept across compiler optimization levels 0--4 and 4-bit
+weight-compression ratios (0, 0.3, 0.6) using CPU post-training quantization and NVIDIA A100 GPU nodes. For the RTM
+models, where standard quantization collapses keypoint localization due to depthwise-to-pointwise layer sensitivity, we
+evaluate a mixed-precision configuration (16-bit depthwise convolutions with bias correction) that restores keypoints to
+within a few pixels of full precision at the cost of additional on-chip execution contexts. Because multi-host compiler
+sweeps can silently override intended parameters and introduce configuration drift, we built a lightweight, ledger-backed
+provenance tool (=pipekit=). Every graph cut, calibration set, and compiled binary is recorded as an immutable,
+SHA-256--verified transaction, providing an auditable guarantee that downstream accuracy changes stem solely from
+quantization rather than pipeline variance.
+
+Evaluation uses a purpose-recorded corpus of solo Bachata movement patterns (basics, turns, and grapevines) whose rapid
+footwork and rotational turns introduce motion blur and self-occlusion, captured with two Luxonis OAK-D S2 PoE
+stereo-depth cameras under fixed lighting. Compiled models are evaluated against a full-precision (FP32) reference for
+2D pixel error, frame-to-frame temporal jitter, and viewpoint sensitivity, while inference latency (p50/p95), throughput,
+host CPU share, and chip power are benchmarked on an ISA-matched x86 edge proxy.
+#+end_abstract
+
+* Introduction
+Real-time human pose estimation on continuous movement --- rather than on still images --- is the condition under which
+a compressed model's weaknesses become visible: single-frame accuracy can look acceptable while frame-to-frame behavior
+degrades in ways static benchmarks do not surface[cite: 270]. State-of-the-art pose estimation networks meet the per-frame accuracy
+requirement but assume server-class GPUs running 32-bit floating-point arithmetic (FP32); deploying them to cloud
+infrastructure introduces latency, bandwidth dependence, and privacy exposure when the subject is a person's body[cite: 270].
+
+Edge deployment removes those liabilities but imposes hard constraints. Fixed-function neural accelerators such as the
+Hailo-8 execute integer arithmetic exclusively and expose a limited spatial compute fabric, so any model must first be
+converted from floating point into a quantized, hardware-scheduled binary (a =.hef=)[cite: 270]. That conversion is lossy, and the
+magnitude of the loss is model-, layer-, and data-dependent[cite: 270].
+
+This project measures that loss. Rather than proposing a new neural architecture, it treats compression and hardware
+compilation as the object of study[cite: 270]. Given one edge accelerator platform and one application domain (solo Bachata), it
+addresses three core questions:
+1. How much spatial keypoint fidelity is sacrificed, relative to the identical unquantized FP32 model, as quantization
+   and 4-bit weight compression become more aggressive[cite: 270]?
+2. What does each configuration return and cost on the accelerator in terms of on-chip execution contexts, throughput
+   (FPS), latency percentiles (p50/p95), host CPU overhead, and chip energy per frame[cite: 3, 270]?
+3. Does quantization introduce frame-to-frame temporal instability (jitter) or viewpoint-dependent collapse that static
+   single-frame benchmarks fail to capture[cite: 1, 270]?
+
+Three empirical findings emerged that extend beyond the initial proposal[cite: 269, 270]. First, top-down architectures carrying explicit
+foot keypoints (RTMPose-m and RTMW-l) collapse completely under standard 8-bit post-training quantization; isolating the
+failure to depthwise-to-pointwise layer sensitivity and promoting depthwise layers to 16-bit integers with bias
+correction restores frontal keypoint placement, but at a measurable cost in on-chip execution contexts and throughput[cite: 269, 270].
+Second, continuous video evaluation reveals that spatial placement, temporal jitter, and camera viewpoint are distinct
+failure axes: even repaired 16-bit-depthwise RTMPose exhibits 14--16\(\times\) higher standing ankle jitter than FP32
+and collapses in profile views due to limb self-occlusion, whereas coordinate-regression YOLOv8s remains calm and
+viewpoint-invariant but lacks toe and heel landmarks[cite: 1, 6]. Third, multi-host compression sweeps across workstations, GPU
+clusters, and edge devices suffer silent configuration drift unless every step is pinned and gated; the ledger-backed
+provenance tool (=pipekit=) built in response serves as a methodological contribution of this study[cite: 270].
+
+Solo Latin dance (Bachata) is chosen as the evaluation domain because rotational turns induce limb self-occlusion and
+syncopated footwork produces motion blur --- stressing a quantized model's weakest layers while testing whether heel and
+toe landmarks remain usable for movement feedback[cite: 270].
+
+* Background and Scope
+** Model Compression and Edge Hardware Co-Design
+Deploying deep neural networks onto resource-constrained edge silicon relies on reducing model storage footprint and
+arithmetic bit-width without sacrificing task accuracy[cite: 87, 300]. Foundational compression pipelines combine network pruning,
+weight quantization, and entropy coding to shrink memory bandwidth demands[cite: 325], while large-scale empirical audits
+demonstrate that compression methods must be evaluated across consistent efficiency-versus-accuracy frontiers rather
+than isolated single-point metrics. For fixed-function neural accelerators, integer-arithmetic-only quantization
+maps floating-point weights and activations onto uniform integer grids ($r = S(q - Z)$) with 32-bit integer
+accumulators, eliminating floating-point hardware overhead during inference. Comprehensive post-training quantization
+(PTQ) analyses establish that while uniform 8-bit quantization preserves accuracy on standard dense convolutions,
+architectures with severe per-channel dynamic range disparities --- notably depthwise-separable convolutions --- suffer
+sharp degradation unless mitigated via weight equalization, iterative bias correction, adaptive rounding (AdaRound), or
+selective mixed-precision bit-width allocation.
+
+Furthermore, compression effectiveness is governed by target hardware alignment rather than theoretical operation counts
+(FLOPs) alone[cite: 299, 300]. Hardware-aware optimization studies demonstrate that execution latency on parallel edge accelerators
+--- including the Hailo-8 NPU --- follows discrete hardware step functions dictated by channel alignment, memory tiling,
+and multi-context partitioning[cite: 270, 298, 299]. Modern human pose estimation has diverged into single-stage coordinate-regression
+models (such as the YOLOv8-pose family) [CITATION NEEDED: Maji et al., 2022, YOLO-Pose; Jocher et al., 2023, Ultralytics
+YOLOv8] and top-down SimCC coordinate-classification networks (such as RTMPose and whole-body RTMW) [CITATION NEEDED:
+Jiang et al., 2023, RTMPose; Fang et al., 2023, AlphaPose/Halpe-26]. What remains unexamined in prior literature is how
+these competing pose topologies degrade in both spatial placement and frame-to-frame temporal stability when compiled
+onto fixed-function integer silicon under continuous human movement[cite: 270].
+
+** Scope and Compiler Controls
+The scope is bounded to evaluating pretrained 2D pose networks compressed through a controlled pipeline and deployed onto
+one accelerator architecture[cite: 270]. The project does not train pose models from scratch, build a dance-pattern classifier, or
+score against marker-based motion-capture ground truth[cite: 270]. Instead, all accuracy and stability metrics measure deviation
+from each model's unquantized FP32 reference on identical frames, isolating quantization-induced distortion[cite: 270].
+
+The Hailo Dataflow Compiler (DFC) 3.34.0 quantizes a parsed network using a calibration dataset and a text /model
+script/ (=.alls=). Table [[tab:dfc-controls]] summarizes the primary optimization and compression parameters explored[cite: 270].
+
+#+NAME: tab:dfc-controls
+#+CAPTION: Hailo Dataflow Compiler (DFC 3.34.0) optimization and compression controls evaluated in the sweep[cite: 270].
+#+ATTR_LATEX: :environment tabularx :width \textwidth :align l l >{\raggedright\arraybackslash}X :booktabs t
+| Control | Values | Mechanism and Observed DFC Behavior |
+|---------+--------+-------------------------------------|
+| =optimization_level= | 0--4 | =L0=: activation statistics only (CPU); =L1=: adds Iterative Bias Correction + Layer Noise Analysis (CPU); =L2=: Quantization-Aware Fine-Tuning (QFT, 4 epochs, GPU); =L3=: AdaRound on 256 images (GPU); =L4=: AdaRound on 1,024 images (3.6\(\times\) L3 runtime, GPU)[cite: 270]. |
+| =auto_4bit_weights_ratio= | 0, 0.3, 0.6 | Fraction of weight memory compressed to 4-bit (=a8_w4=), assigned whole layers at a time (achieved ratios recorded per run, e.g., 0.30--0.31 and 0.61--0.62)[cite: 9, 270]. |
+| =precision_mode= | =a8_w8=, =a16_w16= | Selective 16-bit activations and weights applied via =quantization_param({dw*}, precision_mode=a16_w16)= to rescue sensitive depthwise layers in RTM models[cite: 9, 270]. |
+| =compiler_optimization_level= | default, =max= | Controls allocator search effort when partitioning networks across on-chip execution /contexts/ (sequentially loaded hardware schedules)[cite: 270]. |
+
+** System Components
+#+NAME: tab:components
+#+CAPTION: Hardware and software testbed components as built and verified[cite: 270].
+#+ATTR_LATEX: :environment tabularx :width \textwidth :align l >{\raggedright\arraybackslash}X :booktabs t
+| Role | Hardware / Software Specification |
+|------+-----------------------------------|
+| Sensors | Two Luxonis OAK-D S2 PoE stereo-depth cameras (=front= =.103= and =side= =.102=), portrait-mounted (rotation =cw=), on an isolated Layer-2 VLAN (VLAN 85) via a TP-Link TL-SG2428P PoE switch; a third unit (OAK-D S1) is parked offline[cite: 270]. |
+| Lighting & Metrology | Two amaran Halo 300x bi-color LED monolights (5,600 K, 100%) with 90 cm Octa Dome softboxes and grids; room lights off; incident illuminance verified at 1,300--1,600 lux via Sekonic L-308X-U meter; flicker CV 0.01--0.02%[cite: 13, 270]. |
+| Hypervisor | Minisforum MS-01 (Intel Core i9-13900H, 14C/20T, 62 GiB RAM), Proxmox VE 9.1.1, Chrony NTP sync (\(\approx 6\text{--}67\,\mu\text{s}\))[cite: 52, 65]. |
+| Workstation (VM 102) | Ubuntu 22.04.5, 16 vCPU (=host=), 48 GB RAM, 800 GB ZFS corpus disk; hosts capture, ONNX graph splitting, FP32 ONNX Runtime reference, CPU optimization (=L0--L1=), and all =.hef= compilations. Attached RTX 5070 Ti Blackwell eGPU (=sm_120=) is unsupported by DFC's TensorFlow 2.18 / CUDA 12.5 backend[cite: 52, 66, 270]. |
+| GPU Cluster | Hofstra University HPC, NVIDIA A100-SXM4-80GB nodes under Slurm, executing a custom Apptainer container of the DFC 3.34.0 runtime (=dfc-3.34.0_fd22ba98ba76.sif=, CUDA 12.5.1, cuDNN 9.3.0) for =L2--L4= optimization[cite: 59, 61, 270]. |
+| Edge Proxy (VM 103) | Ubuntu 22.04.5, 4 vCPU pinned to host E-cores 16--19 (=custom-edge-goldmont= ISA: SSE4.2, SHA-NI, **0 AVX flags**), 8 GB RAM, PCIe Gen3 x2 passthrough to a Hailo-8 M.2 module (HM218B1C2LA, serial =HLLWMB0214600100=, firmware 4.24.0), offline lock-hashed venv (=edge-ce7b1688306e=)[cite: 9, 30, 52, 270]. |
+| Target Edge Board | AAEON UP Squared Pro (Intel Pentium N4200, 4C/4T, 8 GB LPDDR4, 64 GB eMMC, M.2 PCIe Gen2 x2) with a second Hailo-8 M.2 module (assembly pending; VM 103 results are labeled /edge proxy/)[cite: 65, 270]. |
+| Provenance Engine | =pipekit=: ledger-backed workflow engine enforcing SHA-256 content-addressed records, portable bundles, and automated equivalence gates[cite: 270]. |
+
+#+begin_src dot :file figures/pipeline_final.pdf
+digraph pipeline {
+  graph [rankdir=TB, fontname="Helvetica", fontsize=10, nodesep=0.35, ranksep=0.35];
+  node  [shape=box, style="rounded,filled", fillcolor="#F4F6F8", color="#4A5568",
+         fontname="Helvetica", fontsize=10, margin="0.15,0.07"];
+  edge  [color="#4A5568", fontname="Helvetica", fontsize=8, arrowsize=0.7];
+
+  capture  [label=<<B>Capture</B><BR/>2 &times; OAK-D S2 PoE (front, side)<BR/>H.265 VBR RGB + lossless Zstd depth>];
+  corpus   [label=<<B>Corpus</B><BR/>calib_01 (calibration, probe) | eval_01<BR/>(disjoint sessions, 44 streams, 0 gaps)>, shape=folder];
+  sets     [label=<<B>Sets</B><BR/>1,024 calibration frames, 32 probe frames<BR/>letterbox 640 / FP32 detector crops>];
+  split    [label=<<B>Split</B><BR/>ONNX &rarr; backbone (chip) + tail (CPU)<BR/>equivalence &le; 1.5e-6>];
+  opt      [label=<<B>Optimize</B><BR/>DFC 3.34: L0-L1 VM 102 CPU<BR/>L2-L4 A100 (HPC, TF32 off for emu)>];
+  comp     [label=<<B>Compile</B><BR/>VM 102 CPU &rarr; .hef<BR/>contexts &amp; utilization recorded>];
+  ref      [label=<<B>FP32 Reference</B><BR/>ONNX Runtime CPU>];
+  emu      [label=<<B>Emulator Screen</B><BR/>kpt_probe: quantized vs FP32>];
+  edge     [label=<<B>Edge Proxy (VM 103)</B><BR/>Hailo-8 + non-AVX host tail<BR/>chip sweep + continuous video clips>];
+  analysis [label=<<B>Analysis &amp; Catalog</B><BR/>2D px / % box &middot; jitter RMS &middot; viewpoint<BR/>FPS, latency p50/p95, host share, mJ/frame>];
+
+  capture -> corpus -> sets;
+  split -> opt; sets -> opt [label=" calibration"];
+  opt -> comp -> edge [label=" .hef + tail.onnx"];
+  opt -> emu; ref -> emu; corpus -> ref [label=" evaluation"];
+  emu -> analysis; edge -> analysis; ref -> analysis;
+}
+#+end_src
+
+#+NAME: fig:pipeline
+#+CAPTION: Experimental pipeline as built. Every stage produces content-addressed records tracked by =pipekit= ledgers and consolidated into an analytical DuckDB catalog[cite: 270].
+#+ATTR_LATEX: :width 0.65\linewidth :placement [htbp]
+#+RESULTS:
+[[file:figures/pipeline_final.pdf]]
+
+* Methodology
+** Phase 1 --- Capture Rig Validation and Corpus Acquisition
+Prior to data collection, controlled metrology tests established the physical boundaries required to isolate model
+quantization noise from sensor and network artifacts[cite: 270]:
+- *Network Bandwidth and Codec Selection:* Uncompressed dual-camera 1280\(\times\)720 RGB plus aligned depth required
+  \(\approx 880\text{ Mbps}\), saturating both a MoCA link (\(\approx 390\text{ Mbps}\)) and the 1 GbE switch uplink
+  (\(\approx 580\text{ Mbps}\) ceiling, >1,200 dropped frames)[cite: 36, 42]. Moving capture to VM 102 one switch hop from the cameras with
+  on-camera H.265 Main encoding (20 Mbps, 1 s GOP, no B-frames) and lossless Zstd depth reduced aggregate load to
+  245--257 Mbps with zero sequence gaps[cite: 13, 33, 66, 270]. Switching from constant bitrate (CBR) to variable bitrate (VBR) eliminated
+  keyframe starvation at the 1 Hz GOP boundary[cite: 68, 70].
+- *Illumination, Flicker, and Motion-Blur Calibration:* Ambient room lighting pinned auto-exposure at 30 ms and maximum
+  gain (ISO 1599)[cite: 68, 70]. Installing two 305 W Halo 300x monolights (5,600 K, 100%) yielded 1,300--1,600 lux at the dancer mark
+  with 0.01--0.02% luminance coefficient of variation (ruling out 120 Hz mains flicker)[cite: 13, 33, 71]. A controlled exposure bracket
+  comparing 2,500 \(\mu\)s / ISO 300 against 5,000 \(\mu\)s / ISO 150 at identical brightness showed higher foot-keypoint
+  confidence at 5,000 \(\mu\)s (0.828 vs. 0.803 front; 0.813 vs. 0.745 side) due to lower sensor noise on dark shoes,
+  locking capture settings at 5,000 \(\mu\)s, ISO 150, 5,600 K, and manual focus 116[cite: 13].
+
+#+NAME: tab:corpus
+#+CAPTION: Disjoint calibration and evaluation corpus recorded on Subject P01 at 135 BPM (Bachata)[cite: 270].
+#+ATTR_LATEX: :environment tabularx :width \textwidth :align l l r l >{\raggedright\arraybackslash}X :booktabs t
+| Session | Date | Kept Takes | Facings | Structure and Role |
+|---------+------+------------+---------+--------------------|
+| =calib_01= | 2026-12-01 | 10 (1 excl.) | F, D, S | 60 s takes across =basic=, =turns=, and =grapevine= (with level drop). Takes 1--9 feed calibration; Take 10 (=D=, =turns=) is held out as the 32-frame probe set[cite: 270]. |
+| =eval_01= | 2026-12-04 | 12 (14 excl.) | F, D | Two repeats each of =basic=, =turns=, and =grapevine= with 13--15 choreographed segment labels per take, ending in a 15--38.5 s stationary hold used as the zero-motion jitter baseline[cite: 1, 33, 270]. |
+
+Every stream across all 22 kept takes (44 video streams) was verified frame-by-frame (=decoded frames == rgb.csv rows ==
+manifest=, 0 gaps)[cite: 19, 33, 270]. Because recorder barrier synchronization and initial IDR keyframe waits produce a deterministic
+12--13 s start-up delay (and a 313--339 ms inter-camera offset), the stationary hold at the end of each take serves as
+the zero-motion reference[cite: 19, 33, 270]. Using =calib-select=, 1,024 motion-balanced calibration frames (75% high-motion dance, 25%
+low-motion) and 32 held-out probe frames were extracted and verified via =calib-check= into 640\(\times\)640 letterboxes
+(pad 114) and FP32-detector top-down crops (256\(\times\)192 and 384\(\times\)288, 1.25\(\times\) padding)[cite: 57, 270].
+
+** Phase 2 --- Model Architectures and Exact Graph Partitioning
+Five pretrained models spanning two architectural paradigms were evaluated[cite: 270]:
+1. *YOLOv8n / s / m-pose (COCO-17, 640\(\times\)640):* Single-stage coordinate-regression models with CSPDarknet/C2f
+   backbones; terminates at the ankles (omitting toe and heel landmarks)[cite: 74, 270].
+2. *RTMPose-m (Halpe-26, 256\(\times\)192 crop):* Top-down CSPNeXt backbone with a SimCC 1D coordinate-classification
+   head; adds six explicit foot keypoints (big toe, small toe, and heel per foot)[cite: 17, 74, 270].
+3. *RTMW-l (Whole-Body 133, 384\(\times\)288 crop):* Multi-scale CSPNeXt + SimCC architecture predicting body, feet,
+   hands (42 points), and face (68 points)[cite: 17, 41, 74, 270].
+
+None of the five architectures compiles whole onto the Hailo-8 because DFC 3.34.0 cannot map SimCC's spatial
+flatten-and-=MatMul= head or YOLO's post-convolution decode graph[cite: 270]. Each ONNX graph was partitioned at an exact tensor
+boundary immediately prior to the head reshape operations, executing the convolutional backbone on the Hailo-8 and the
+lightweight head (=tail.onnx=) in FP32 on the host CPU (Table [[tab:splits]])[cite: 41, 270].
+
+#+NAME: tab:splits
+#+CAPTION: Exact graph partitioning boundaries and FP32 numerical equivalence verification[cite: 270].
+#+ATTR_LATEX: :environment tabularx :width \textwidth :align l l l r :booktabs t
+| Model | Chip End Nodes | Cut Tensor Shapes (NCHW) | Host Tail | FP32 Max Abs Diff |
+|-------+----------------+--------------------------+-----------+-------------------|
+| YOLOv8n / s / m-pose | 9 head convolutions | 3 scales \(\times\) (64 box, 1 score, 51 kpt) | DFL decode + NMS | \(\approx 1.0 \times 10^{-6}\)[cite: 270] |
+| RTMPose-m | =Reshape_212= input | =[1, 26, 48]= | 37 ops (ScaleNorm, GAU, SimCC) | \(1.5 \times 10^{-7}\)[cite: 270] |
+| RTMW-l | =Reshape_403=, =Reshape_422= | =[1, 133, 108]=, =[1, 133, 432]= | 46 ops (dual-scale SimCC) | \(1.3 \times 10^{-6}\)[cite: 270] |
+
+** Phase 3 --- Compression Sweep, Diagnosis, and Provenance Gates
+- *YOLOv8-Pose Full Grid (45 Configurations):* All three scales (n, s, m) were swept across =optimization_level=
+  \(\in \{0, 1, 2, 3, 4\}\) and =auto_4bit_weights_ratio= \(\in \{0, 0.3, 0.6\}\) using 1,024 calibration frames (=L0--L1=
+  on VM 102 CPU; =L2--L4= on Hofstra HPC NVIDIA A100 nodes)[cite: 270].
+- *RTM Mixed-Precision Diagnosis (=E1--E5=):* Because naive 8-bit PTQ collapsed RTMPose-m, controlled single-variable
+  experiments tested 16-bit regular convolutions (=E1=), 16-bit depthwise convolutions (=E2=), equalization (=E3=),
+  combined 16-bit layers (=E4=, =E5=), =E2= without bias correction (=E2-L0=), and =E2= with QFT (=E2 L2=), before
+  transferring the winning =E2= recipe to RTMW-l[cite: 270].
+- *Compilation and Edge Benchmarking:* All 50 optimized models (45 YOLO + 5 RTM) were compiled to =.hef= binaries on
+  VM 102[cite: 270]. On VM 103 (=edge proxy=), each HEF was benchmarked in =chip= mode (20 s idle power, 5 s warm-up, 3 \(\times\)
+  15 s =hailortcli benchmark= and =run= repeats) and end-to-end Python modes (=single= latency p50/p95, =pipelined= max
+  throughput, and =paced= 30 FPS camera rate), cross-checked against a read-only Proxmox host observer[cite: 3, 9, 270]. Continuous
+  60 s evaluation takes (=eval_01= =T02= turns and =T03= grapevine, front and side views) were executed on the physical
+  Hailo-8 using shared FP32 =yolov8m-pose= detector crops so keypoint drift and end-still RMS ankle jitter isolate
+  pose-model quantization[cite: 1, 6].
+- *Provenance and Integrity Gates (=pipekit=):* Every contract, ledger state, and content-addressed artifact record is
+  hashed by SHA-256[cite: 270]. Six automated gates (=normalization=, =emulation=, =level=, =ratio=, =gpu=, =calib-check=) enforce
+  numerical validity --- notably disabling Ampere TF32 math during A100 emulation (=tf32: false=) after discovering that
+  default TF32 rounding introduced \(4.0 \times 10^{-3}\) relative error against a \(10^{-4}\) tolerance[cite: 63, 270].
+
+* Results
+** R1. Architecture Sensitivity and Average Spatial Accuracy (32 Probe Frames)
+Backbone output Signal-to-Noise Ratio (SNR, FP32 vs. quantized) and downstream keypoint error on the 32 held-out probe
+frames reveal a sharp architectural divide between dense YOLO backbones and depthwise-separable CSPNeXt backbones (Table
+[[tab:probe-results]])[cite: 270, 277].
+
+#+NAME: tab:probe-results
+#+CAPTION: Output SNR and median keypoint error against FP32 on the 32 held-out probe frames (DFC emulator)[cite: 270, 277].
+#+ATTR_LATEX: :environment tabularx :width \textwidth :align l l r r >{\raggedright\arraybackslash}X :booktabs t
+| Model | Configuration | Output SNR (dB) | Median Keypoint Error | Key Behavioral Observation |
+|-------+---------------+-----------------+-----------------------+----------------------------|
+| YOLOv8n-pose | =L0 r0.0= / =L4 r0.3= | 12.8 / 26.6 dB | 3.54 px (0.90%) / **2.54 px (0.64%)** | =L0 r0.6= misses 16/32 people; =L4= recovers 32/32[cite: 2, 277, 279]. |
+| YOLOv8s-pose | =L0 r0.0= / =L4 r0.3= | 16.5 / 27.1 dB | 3.27 px (0.85%) / **2.27 px (0.58%)** | =L0 r0.6= misses 31/32 people; best overall YOLO fidelity[cite: 2, 277, 279]. |
+| YOLOv8m-pose | =L0 r0.0= / =L4 r0.3= | 15.3 / 28.1 dB | 3.73 px (0.94%) / **2.43 px (0.63%)** | =L0/L1 r0.6= misses **32/32**; AdaRound (=L3/L4=) restores 0 misses[cite: 2, 277, 279]. |
+| RTMPose-m | =L0= / =L1= (8-bit) | -0.8 / +0.5 dB | 102.0 px / ~57.0 px (crop) | Complete localization collapse; ankles >240 px off FP32[cite: 20, 270, 277]. |
+| RTMPose-m | =E2= (16-bit dw + =L1=) | +3.59 dB (cut) | **5.06 px** (feet 8.55 px) | Restores skeleton; =E2-L0= without bias correction fails (105 px)[cite: 21, 270]. |
+| RTMPose-m | =E2 L2= (16-bit dw + QFT) | +5.30 dB | 6.52 px (cosine 0.88 vs. 0.77) | Closer backbone features, slightly worse keypoint peaks[cite: 7, 270, 277]. |
+| RTMW-l | =L1= (8-bit) / =E2= (16-bit dw) | +1.9 / +10.9 dB | 2.69 px / **1.00 px** (feet 1.58 px) | Transfers cleanly to 133-point whole-body topology[cite: 23, 270, 277]. |
+
+Three findings govern static quantization fidelity:
+1. *Depthwise-to-Pointwise Collapse in RTM Backbones:* Per-layer noise analysis located RTMPose's collapse at the
+   \(1 \times 1\) pointwise convolutions immediately following narrow-range depthwise layers (e.g., =dw3= at 17.4 dB
+   dropping to -6.38 dB at =conv16=)[cite: 21, 270]. Promoting depthwise layers to 16-bit (=a16_w16=) combined with =L1= iterative bias
+   correction (=E2=) repairs both RTMPose-m (5.06 px) and RTMW-l (1.00 px), whereas promoting regular convolutions (=E1=,
+   =E4=, =E5=) degrades accuracy (44--80 px)[cite: 21, 270].
+2. *4-Bit Weight Compression Requires AdaRound:* Without 4-bit weights (=r=0.0=), even =L0= CPU quantization keeps YOLOv8
+   error under 0.94% of bounding-box height[cite: 2, 270]. However, at =r=0.6= without AdaRound, detection collapses --- worst on the
+   largest model (YOLOv8m misses 32/32 frames)[cite: 2, 270]. GPU-accelerated AdaRound (=L3/L4=) repairs =r=0.6= across all three scales
+   to 0.67--0.72% box height[cite: 2, 270].
+3. *Backbone SNR Is a Screen, Not a Verdict:* Because SimCC heads select the maximum bin peak (=argmax=), RTMPose =E2=
+   achieves 5.06 px localization despite modest cut-tensor SNR, and QFT (=L2=) raises feature cosine without improving
+   keypoint coordinates[cite: 7, 270].
+
+** R2. Continuous Dance Video: Temporal Jitter and Viewpoint Collapse
+Evaluating full 60-second takes from =eval_01= (=T02= turns and =T03= grapevine, 1,784--1,794 frames at 30 FPS) exposes
+two critical failure modes invisible in static frontal probe screens (Table [[tab:video-jitter]])[cite: 1, 6, 270].
+
+#+NAME: tab:video-jitter
+#+CAPTION: Whole-take keypoint error (% of detector box height, median / p95) and end-still right-ankle RMS jitter (px/frame, FP32 \(\to\) INT8) on continuous =eval_01= video[cite: 1, 6].
+#+ATTR_LATEX: :environment tabularx :width \textwidth :align l l r r r :booktabs t
+| Take & Camera View | Configuration | Whole-Take Error (% Box) | End-Still Jitter (RMS px) | Still Spike Rate (>1% Box) |
+|--------------------+---------------+--------------------------+---------------------------+----------------------------|
+| =T02= Turns (Front) | RTMPose-m 8-bit (=L1=) | 47.0% (53.1) | 1.01 \(\to\) 213.9 px (212\(\times\)) | 86%[cite: 1, 6] |
+| =T02= Turns (Front) | RTMPose-m 16-bit dw (=E2=) | **2.8%** (7.8) | 1.01 \(\to\) **16.1 px** (16\(\times\)) | 81%[cite: 1, 6] |
+| =T02= Turns (Front) | YOLOv8s INT8 (=L4 r0.3=) | **0.70%** (0.86) | 0.53 \(\to\) **5.4 px** (10\(\times\)) | 30%[cite: 1, 6] |
+| =T02= Turns (Side / Profile) | RTMPose-m 16-bit dw (=E2=) | **28.4%** (45.2) | 1.10 \(\to\) **222.0 px** (203\(\times\)) | 95%[cite: 1] |
+| =T02= Turns (Side / Profile) | YOLOv8s INT8 (=L4 r0.3=) | **0.66%** (0.94) | 0.59 \(\to\) **7.2 px** (12\(\times\)) | 38%[cite: 1] |
+| =T03= Grapevine (Front) | RTMPose-m 16-bit dw (=E2=) | **2.8%** (4.6) | 1.20 \(\to\) **16.4 px** (14\(\times\)) | 78%[cite: 1] |
+| =T03= Grapevine (Front) | YOLOv8s INT8 (=L4 r0.3=) | **0.60%** (0.77) | 0.82 \(\to\) **6.2 px** (8\(\times\)) | 43%[cite: 1] |
+| =T03= Grapevine (Side / Profile) | RTMPose-m 16-bit dw (=E2=) | **18.4%** (24.7) | 1.42 \(\to\) **169.0 px** (119\(\times\)) | 85%[cite: 1] |
+| =T03= Grapevine (Side / Profile) | YOLOv8s INT8 (=L4 r0.3=) | **0.64%** (0.83) | 0.71 \(\to\) **5.3 px** (7\(\times\)) | 15%[cite: 1] |
+
+- *Spatial Placement \(\ne\) Temporal Stability:* From the front view, 16-bit depthwise RTMPose-m places joints cleanly
+  on the body (2.8% median error), yet during the stationary end-still its right ankle oscillates at 16.1--16.4 px/frame
+  (14--16\(\times\) FP32's 1.01--1.20 px, with 78--81% of still frames spiking above 1% box height)[cite: 1, 6]. Quantization noise in
+  SimCC's discrete 1D bin distribution creates near-ties between distant bins that flip under subtle sensor and codec
+  noise[cite: 1, 6].
+- *Body-Orientation Collapse:* Changing only the camera angle from front to side (=profile=) causes RTMPose-m =E2= error
+  to surge from 2.8% to 28.4% (=turns=) and 18.4% (=grapevine=)[cite: 1]. Crucially, when the dancer spins mid-turn to face the
+  side camera (frame 301 of =T02= side), error drops instantaneously to 4.0% before breaking again in profile --- proving
+  that contralateral limb self-occlusion and body orientation, not camera hardware, govern the collapse[cite: 1].
+- *The Dance Topology Trade-Off:* Coordinate-regression YOLOv8s (=L4 r0.3=) remains calm and viewpoint-invariant across
+  all four renders (0.60--0.70% error, 5.3--7.2 px still jitter), but lacks the toe and heel keypoints required for foot
+  turnout analysis[cite: 1, 6].
+
+** R3. Edge Proxy Hardware Performance, Context Placement, and Compute Cost
+Across the 50-HEF sweep on VM 103 (0.24% FPS drift over 5 hours; guest counters agreeing with Proxmox host =schedstat=
+and =vfio-msi= interrupts within 1--4%), hardware performance separates into chip-bound and host-bound regimes (Table
+[[tab:edge-bench]])[cite: 3, 9].
+
+#+NAME: tab:edge-bench
+#+CAPTION: Compilation contexts, binary footprint, edge proxy latency (=single= p50/p95), host CPU share, throughput (=pipelined= vs. chip-only), and chip energy per frame[cite: 2, 3, 9, 275].
+#+ATTR_LATEX: :environment tabularx :width \textwidth :align l c r r r r r c :booktabs t
+| Model & Variant | Ctx | HEF MB | Single p50 / p95 | Host Share | Pipelined FPS (Chip) | Energy mJ/fr | 30 FPS Paced |
+|-----------------+-----+--------+------------------+------------+----------------------+--------------+--------------|
+| RTMPose-m (8-bit =L1=) | 3 | 12.2 | 10.68 / 10.71 ms | 4% (0.54 ms) | 96.0 (95.6) | 12.1 mJ | Yes (0 late)[cite: 3, 9, 23] |
+| RTMPose-m (16-bit dw =E2=) | 4 | 12.3 | 13.39 / 13.42 ms | 4% (0.54 ms) | 77.6 (77.3) | 15.5 mJ | Yes (0 late)[cite: 3, 9, 23] |
+| YOLOv8n (15-HEF med.) | 2 | 6.9 | 15.13 / 19.06 ms | **46%** (6.98 ms) | **100.0** (195.7) | 13.9 mJ | Yes (0 late)[cite: 3, 9] |
+| YOLOv8s (15-HEF med.) | 2 | 15.5 | 18.28 / 22.13 ms | **38%** (6.96 ms) | **97.9** (112.2) | 23.2 mJ | Yes (0 late)[cite: 3, 9] |
+| YOLOv8m (15-HEF med.) | 3 | 28.7 | 26.17 / 27.73 ms | 26% (6.94 ms) | 55.0 (54.4) | 51.5 mJ | Yes (0--4 late)[cite: 3, 9] |
+| RTMW-l (8-bit =L1=) | 5 | 45.5 | 43.9 / 45.6 ms | 8% (4.68 ms) | 24.4 (24.3) | 62.5 mJ | **No** (misses)[cite: 3, 9] |
+| RTMW-l (16-bit dw =cmax=) | 8 | 50.6 | 54.6 / 55.0 ms | 8% (4.68 ms) | 20.2 (20.2) | 77.9 mJ | **No** (450/451)[cite: 3, 9] |
+
+1. *Context Invariance vs. Mixed-Precision Penalty:* Every one of the 45 YOLO compiles retained its model's context
+   count (2 for n/s; 3 for m) regardless of optimization level or 4-bit ratio, and chip FPS varied by \(\le 7.5\%\)
+   within each scale[cite: 2, 9]. Conversely, promoting depthwise layers to 16-bit added one context to RTMPose-m (3 \(\to\) 4,
+   costing -19% FPS, +2.7 ms latency, and +3.4 mJ/frame) and pushed RTMW-l from 5 to 8 contexts (requiring 30 h 10 min
+   at =compiler_optimization_level=max= across five partition passes)[cite: 3, 7, 9].
+2. *Host CPU Tail Bottleneck on Small Models:* Executing the unmappable post-processing head on the non-AVX edge CPU
+   incurs a fixed \(\approx 6.95\text{ ms}\) overhead across all YOLOv8 sizes[cite: 3]. Under pipelined load, the 4 CPU cores
+   saturate at 100%, capping YOLOv8n at 100.0 FPS (48.6% below its 195.7 FPS chip-only ceiling) and erasing chip-level
+   4-bit throughput gains[cite: 3]. At 30 FPS (=paced= camera rate), static chip idle draw (\(\approx 0.90\text{ W}\)) dominates
+   energy budgets (33--35 mJ/frame for small models vs. 3--5 mJ dynamic compute)[cite: 3].
+3. *Offline Optimization Cost:* Across non-synthetic records, the sweep consumed 46.0 A100 GPU-hours, 10 CPU-hours of
+   optimization, and 45 CPU-hours of compilation. On YOLO, =L2= QFT (6--11 GPU min) captures most accuracy gains, while
+   =L4= AdaRound (2.0--5.9 GPU h) is justified only when rescuing 60% 4-bit compression; RTMPose =E2= required zero GPU
+   time (9 min on VM 102 CPU)[cite: 279, 280].
+
+* Limitations and Future Work
+** Limitations
+- *Edge Proxy vs. Target Hardware:* Hardware measurements reflect VM 103 (Gracemont E-cores @ 4.1 GHz, PCIe Gen3 x2)
+  and one Hailo-8 module rather than the physical UP Squared Pro (Pentium N4200, PCIe Gen2 x2)[cite: 1, 270].
+- *Relative Reference and Sample Scope:* Fidelity is measured against FP32 ONNX inference on a single dancer (=P01=), 32
+  probe frames per model, and continuous takes from =eval_01= rather than marker-based motion capture[cite: 1, 270].
+- *Pipeline Boundaries and Pending Baselines:* Edge latency excludes H.265 decode, cropping, and person detection; RTM
+  probe records lack bounding-box heights; 3D millimeter depth projections (=depth.u16.zst= join) and unaccelerated ONNX
+  Runtime =cpu= mode latency baselines remain to be executed[cite: 1, 270].
+
+** Future Work
+- Assemble the physical UP Squared Pro with the second Hailo-8 module, run =edgecheck=, execute the 50-HEF sweep
+  (=warmup_s=10=), perform the two-module serial cross-check, and measure the ONNX Runtime =cpu= baseline[cite: 9, 30, 53].
+- Quantify per-frame orientation curves (shoulder-width / box-height ratio vs. error) across all 12 =eval_01= takes,
+  measure SimCC top-1/top-2 score-gap margins, and benchmark One Euro temporal filtering [CITATION NEEDED: Casiez et
+  al., 2012, 1 Euro Filter] on RTMPose =E2=[cite: 1, 6].
+- Join upright keypoints with aligned stereo depth maps (=depth.u16.zst=) via device timestamps (=ts_dev=) to report 3D
+  millimeter error, and implement hardware =fsync= across both OAK-D S2 cameras for multi-view fusion[cite: 270].
+
+* Conclusion
+Quantizing human pose estimation models onto fixed-function integer silicon exposes two distinct architectural
+regimes rather than a single uniform trade-off[cite: 270]. Single-stage coordinate-regression models (YOLOv8-pose) preserve
+both spatial placement (<0.70% box height error) and temporal stability (5.3--7.2 px standing ankle jitter) across front
+and profile viewpoints, provided AdaRound (=L3/L4=) is used when compressing 4-bit weights, though they omit the toe
+and heel landmarks needed for dance footwork and bottleneck on non-AVX host CPUs at smaller scales[cite: 1, 2, 3]. Conversely,
+top-down CSPNeXt + SimCC models (RTMPose-m, RTMW-l) capture explicit foot landmarks but collapse under naive 8-bit
+quantization; selectively promoting depthwise convolutions to 16-bit with bias correction restores frontal placement at
+the cost of extra on-chip execution contexts, yet leaves distal foot joints vulnerable to 16\(\times\) standing jitter
+and profile self-occlusion[cite: 1, 6, 270]. Finally, enforcing SHA-256 content-addressed provenance and automated equivalence gates via
+=pipekit= proved essential to prevent silent compiler and GPU math drift from corrupting multi-host quantization
+experiments[cite: 270].
+
+#+PRINT_BIBLIOGRAPHY:
