@@ -317,7 +317,7 @@ configurations alongside offline optimization time and compute device. Table [[t
 families.
 
 #+NAME: fig:yolo-levels
-#+CAPTION: YOLOv8-pose median keypoint error versus FP32 (% of box height) across optimization levels =L0--L4= and 4-bit ratios {0.0, 0.3, 0.6}, annotated with median optimize time and device (notebook Fig. 4.5 F1/F2; catalog =f6c7e51646f97dfc=).
+#+CAPTION: YOLOv8-pose median keypoint error versus FP32 (% of box height) across optimization levels =L0--L4= and 4-bit ratios {0.0, 0.3, 0.6}, annotated with median optimize time and device (catalog =f6c7e51646f97dfc=).
 #+ATTR_LATEX: :width 0.96\linewidth :placement [htbp]
 [[file:figures/yolo_levels.png]]
 
@@ -377,7 +377,7 @@ Across the 50-HEF sweep on VM 103 (0.24% FPS drift over 5 hours; guest counters 
 and non-AVX host CPU tail overhead (Figure [[fig:host-share]] and Table [[tab:edge-bench]]).
 
 #+NAME: fig:host-share
-#+CAPTION: End-to-end =single= mode p50 latency split between the Hailo-8 chip and the non-AVX edge CPU host tail + decode, compared against the 33.3 ms (30 FPS) real-time budget (notebook Fig. 4.8; catalog =f6c7e51646f97dfc=).
+#+CAPTION: End-to-end =single= mode p50 latency split between the Hailo-8 chip and the non-AVX edge CPU host tail + decode, compared against the 33.3 ms (30 FPS) real-time budget (catalog =f6c7e51646f97dfc=).
 #+ATTR_LATEX: :width 0.92\linewidth :placement [htbp]
 [[file:figures/host_share.png]]
 
