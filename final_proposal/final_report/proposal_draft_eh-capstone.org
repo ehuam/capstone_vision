@@ -227,7 +227,7 @@ RTMPose-m with 16-bit depthwise layers places keypoints within ~5.1 px of FP32 d
 #+NAME: fig:surviving
 #+CAPTION: Backbone output SNR (FP32 vs. quantized) across optimization levels =L0--L4= for both model families (notebook Fig. 4.5 F4; catalog =f6c7e51646f97dfc=).
 #+ATTR_LATEX: :width 0.92\linewidth :placement [htbp]
-[[file:figures/surviving_quantization.jpg]]
+[[file:figures/surviving_quantization.png]]
 
 Quantizing FP32 ONNX models into 8-bit =.hef= binaries reduces file footprint by 1.9$\times$ (YOLOv8n: 14 MB $\to$
 7.2 MB) up to 4.8$\times$ (RTMW-l: 229 MB $\to$ 47.7 MB), with 4-bit compression (=r0.6=) shrinking YOLO =.hef= files
@@ -236,7 +236,7 @@ by an additional 9.5--15% (Figure [[fig:size]]).
 #+NAME: fig:size
 #+CAPTION: Source FP32 ONNX size versus compiled Hailo-8 =.hef= binary size at 8-bit and 4-bit compression (notebook Fig. 4.2; catalog =f6c7e51646f97dfc=).
 #+ATTR_LATEX: :width 0.92\linewidth :placement [htbp]
-[[file:figures/size_compression.jpg]]
+[[file:figures/size_compression.png]]
 
 ** R2. Per-Frame Spatial Accuracy on 32 Held-Out Probe Frames
 Figure [[fig:yolo-levels]] plots median keypoint error (% of FP32 person box height) across all 45 YOLOv8-pose
@@ -246,7 +246,7 @@ families.
 #+NAME: fig:yolo-levels
 #+CAPTION: YOLOv8-pose median keypoint error versus FP32 (% of box height) across optimization levels =L0--L4= and 4-bit ratios {0.0, 0.3, 0.6}, annotated with median optimize time and device (notebook Fig. 4.5 F1/F2; catalog =f6c7e51646f97dfc=).
 #+ATTR_LATEX: :width 0.96\linewidth :placement [htbp]
-[[file:figures/yolo_levels.jpg]]
+[[file:figures/yolo_levels.png]]
 
 #+NAME: tab:probe-results
 #+CAPTION: Output SNR and median keypoint error against FP32 on the 32 held-out probe frames (DFC emulator).
@@ -306,7 +306,7 @@ and non-AVX host CPU tail overhead (Figure [[fig:host-share]] and Table [[tab:ed
 #+NAME: fig:host-share
 #+CAPTION: End-to-end =single= mode p50 latency split between the Hailo-8 chip and the non-AVX edge CPU host tail + decode, compared against the 33.3 ms (30 FPS) real-time budget (notebook Fig. 4.8; catalog =f6c7e51646f97dfc=).
 #+ATTR_LATEX: :width 0.92\linewidth :placement [htbp]
-[[file:figures/host_share.jpg]]
+[[file:figures/host_share.png]]
 
 #+NAME: tab:edge-bench
 #+CAPTION: Compilation contexts, binary footprint, edge proxy latency (=single= p50/p95), host CPU share, throughput (=pipelined= vs. chip-only), and chip energy per frame.
