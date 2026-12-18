@@ -1,6 +1,6 @@
 #+TITLE: Quantization and Compression Trade-offs for Real-Time Human Pose Estimation on an Embedded AI Accelerator
-#+SUBTITLE: A Dance Movement Case Study --- Capstone Report (CSC 300 / CSC 303)
-#+AUTHOR: Edgar Huamantla @@latex:\\[4pt]{\small Advisor: Tzer (Jordan) Hung Low}@@
+#+SUBTITLE: An emperical systems and benchmarking study within Dance Movement  --- Capstone Report (CSC 300)
+#+AUTHOR: Edgar Huamantla (Hofstra University) @@latex:\\[4pt]{\small Advisor: Tzer (Jordan) Hung Low}@@
 #+DATE: December 2026
 #+LANGUAGE: en
 #+OPTIONS: toc:t num:t H:3 ^:{} broken-links:mark
@@ -36,27 +36,26 @@ jitter, undermining movement feedback even when single-frame accuracy appears ac
 This project isolates and measures that trade-off across five pretrained 2D pose models: YOLOv8-pose (n, s, m),
 RTMPose-m (Halpe-26 with foot keypoints), and whole-body RTMW-l (133 keypoints). Because the vendor's compiler cannot
 natively map SimCC coordinate-classification heads or post-convolution decode graphs, each model is partitioned at an
-exact tensor boundary into a Hailo-8 backbone and a lightweight CPU tail verified numerically equivalent to the
-original ($\le 1.5 \times 10^{-6}$). YOLOv8-pose variants are swept across compiler optimization levels 0--4 and
-4-bit weight-compression ratios (0, 0.3, 0.6) using CPU post-training quantization and NVIDIA A100 GPU nodes. For
-the RTM models, where standard 8-bit quantization collapses keypoint localization due to depthwise-to-pointwise layer
+exact tensor boundary into a Hailo-8 backbone and a lightweight CPU tail verified numerically equivalent to the original
+($\le 1.5 \times 10^{-6}$). YOLOv8-pose variants are swept across compiler optimization levels 0--4 and 4-bit
+weight-compression ratios (0, 0.3, 0.6) using CPU post-training quantization and NVIDIA A100 GPU nodes. For the RTM
+models, where standard 8-bit quantization collapses keypoint localization due to depthwise-to-pointwise layer
 sensitivity, a mixed-precision configuration (16-bit depthwise convolutions with bias correction) restores frontal
 placement to within a few pixels of full precision at the cost of additional on-chip execution contexts. To prevent
-silent configuration drift across multi-host sweeps, we built a lightweight, ledger-backed provenance engine
-(=pipekit=) that records every graph cut, calibration set, and compiled binary as an immutable, SHA-256--verified
-transaction. Evaluation uses a purpose-recorded corpus of solo Bachata movement (basics, turns, and grapevines)
-captured with dual Luxonis OAK-D S2 PoE cameras under fixed, flicker-verified lighting, measuring 2D pixel error,
-end-still RMS ankle jitter, viewpoint sensitivity, latency (p50/p95), throughput, host CPU share, and chip energy per
-frame on an ISA-matched x86 edge proxy.
+silent configuration drift across multi-host sweeps, we built a lightweight, ledger-backed provenance engine (=pipekit=)
+that records every graph cut, calibration set, and compiled binary as an immutable, SHA-256--verified
+transaction. Evaluation uses a purpose-recorded corpus of solo Bachata movement (basic step, turns, and grapevines with
+level change) captured with dual Luxonis OAK-D S2 PoE cameras under fixed, flicker-verified lighting, measuring 2D pixel
+error, end-still Root Mean Square (RMS) ankle jitter, viewpoint sensitivity, latency (p50/p95), throughput, host CPU share, and chip energy
+per frame on an ISA-matched x86 edge proxy.
 #+end_abstract
 
 * Introduction
-Real-time human pose estimation on continuous movement --- rather than on still images --- is the condition under which
-a compressed model's weaknesses become visible. Accurate pose networks are designed for server-class GPUs running
-32-bit floating-point arithmetic (FP32). Streaming live video of a person's body to the cloud adds latency, depends on
-bandwidth, and exposes privacy. Edge deployment removes those liabilities, but fixed-function accelerators such as the
-Hailo-8 execute integer arithmetic exclusively, requiring lossy conversion into a quantized, hardware-scheduled binary
-(a =.hef=).
+Real-time human pose estimation on continuous movement is the stress condition we are looking to observe a compressed
+model's behavior. Pose networks are designed for GPUs running 32-bit floating-point arithmetic (FP32). Streaming live
+video of a person's body for remote processing adds latency, relies on network availability, and introduces privacy
+concerns. Edge deployment alleviates those liabilities, but fixed-function accelerators such as the Hailo-8 execute integer
+arithmetic exclusively, requiring lossy conversion into a quantized, hardware-scheduled binary (a =.hef=).
 
 Rather than proposing a new neural architecture, this project isolates and measures four distinct failure modes
 introduced when compressing pretrained 2D pose models onto integer silicon:
@@ -64,7 +63,7 @@ introduced when compressing pretrained 2D pose models onto integer silicon:
    single-frame accuracy on static datasets. The architectures under study are single-frame spatial estimators---they
    have amnesia between consecutive frames and carry no temporal memory. During real dance, some movement is expected,
    but excessive frame-to-frame oscillation during stationary holds is quantization-induced *temporal jitter*.
-2. *Architectural and Layer-Sensitivity Collapse:* Standard 17-keypoint models (YOLOv8-pose) terminate at the ankles,
+v2. *Architectural and Layer-Sensitivity Collapse:* Standard 17-keypoint models (YOLOv8-pose) terminate at the ankles,
    omitting the heel and toe landmarks needed for dance footwork feedback. Top-down models that include explicit foot
    keypoints (RTMPose-m Halpe-26 and RTMW-l) rely on CSPNeXt depthwise-separable backbones and SimCC
    coordinate-classification heads that neither compile natively onto the Hailo-8 nor survive standard 8-bit
