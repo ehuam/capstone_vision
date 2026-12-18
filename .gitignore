@@ -227,8 +227,12 @@ corpus/
 setup/container/*.whl
 final_proposal/*.html
 final_proposal/*.pdf
+final_proposal/final_report/*.html
+final_proposal/final_report/*.pdf
+final_proposal/final_report/figures/
 documentation/*.html
 proposal/figures/*.pdf
+
 
 # --- LaTeX / latexmk build artifacts ---
 *.aux
@@ -244,6 +248,7 @@ proposal/figures/*.pdf
 *.nav
 *.snm
 *.vrb
+*.tex
 
 # --- biblatex / biber ---
 *.bbl
