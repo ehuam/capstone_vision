@@ -249,6 +249,7 @@ proposal/figures/*.pdf
 *.snm
 *.vrb
 *.tex
+*.bbl-SAVE-ERROR
 
 # --- biblatex / biber ---
 *.bbl
