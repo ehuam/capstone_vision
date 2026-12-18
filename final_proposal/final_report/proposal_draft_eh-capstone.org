@@ -15,7 +15,11 @@
 #+LATEX_HEADER: \hypersetup{hidelinks}
 #+LATEX_HEADER: \usepackage{lmodern}
 #+LATEX_HEADER: \usepackage{microtype}
+#+LATEX_HEADER: \usepackage{float}
 #+LATEX_HEADER: \sisetup{detect-all}
+#+LATEX_HEADER: \makeatletter
+#+LATEX_HEADER: \setlength{\@fptop}{0pt}
+#+LATEX_HEADER: \makeatother
 
 #+BIBLIOGRAPHY: refs.bib
 #+CITE_EXPORT: biblatex apa
@@ -412,7 +416,7 @@ through the DFC's configurable parameters. Table [[tab:debug-compare]] maps each
 
 #+NAME: tab:debug-compare
 #+CAPTION: The PTQ debugging workflow of Nagel et al. compared with the diagnosis performed in this study.
-#+ATTR_LATEX: :environment tabularx :width \textwidth :font \footnotesize :align >{\raggedright\arraybackslash}p{1.1in} >{\raggedright\arraybackslash}p{1.6in} >{\raggedright\arraybackslash}X :booktabs t
+#+ATTR_LATEX: :placement [htb] :environment tabularx :width \textwidth :font \footnotesize :align >{\raggedright\arraybackslash}p{1.1in} >{\raggedright\arraybackslash}p{1.6in} >{\raggedright\arraybackslash}X :booktabs t
 | Workflow Step | Our Counterpart | Outcome in This Study |
 |---------------+-----------------+-----------------------|
 | FP32 sanity check | Split equivalence gate (=tail.onnx= vs. original, $\le 1.5 \times 10^{-6}$) and =emulation= gate against the FP32 ONNX Runtime reference | Passed for all five models. The gate also exposed a sanity-check failure caused by the simulator's host math rather than the model (A100 TF32, $4.0 \times 10^{-3}$ error). |
