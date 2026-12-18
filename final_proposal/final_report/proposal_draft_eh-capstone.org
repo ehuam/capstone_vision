@@ -77,20 +77,24 @@ introduced when compressing pretrained 2D pose models onto integer silicon:
 * Background and Related Context
 ** Model Compression and Hardware-Aware Optimization
 Deploying deep neural networks onto resource-constrained edge silicon relies on reducing model storage footprint and
-arithmetic bit-width without sacrificing task accuracy. Foundational compression pipelines
-combine pruning, quantization, and entropy coding to shrink memory bandwidth demands,
-while large-scale empirical audits argue that compression methods must be evaluated across consistent
-efficiency-versus-accuracy frontiers rather than isolated single-point metrics.
+arithmetic bit-width without sacrificing task accuracy [cite:@gholami2021survey]. Foundational compression pipelines
+combine network pruning, weight quantization, and entropy coding to shrink memory bandwidth demands
+[cite:@han2016deepcompression], while large-scale empirical audits demonstrate that compression methods must be
+evaluated across consistent efficiency-versus-accuracy frontiers rather than isolated single-point metrics
+[cite:@blalock2020pruning].
 
 For fixed-function neural accelerators, integer-arithmetic-only quantization maps floating-point weights and
 activations onto uniform integer grids ($r = S(q - Z)$) with 32-bit integer accumulators, eliminating floating-point
-hardware overhead during inference. Comprehensive post-training quantization (PTQ)
-analyses show that while uniform 8-bit quantization preserves accuracy on dense convolutions, architectures with wide
-per-channel dynamic range disparities --- notably depthwise-separable convolutions --- suffer sharp degradation
-unless mitigated via equalization, iterative bias correction, adaptive rounding (AdaRound), or selective mixed
-precision. Moreover, execution latency on parallel accelerators such as the Hailo-8
-follows discrete hardware step functions governed by channel alignment, memory tiling, and context partitioning rather
-than smooth FLOP reductions.
+hardware overhead during inference [cite:@jacob2018quantization]. Comprehensive post-training quantization (PTQ)
+analyses establish that while uniform 8-bit quantization preserves accuracy on standard dense convolutions,
+architectures with severe per-channel dynamic range disparities --- notably depthwise-separable convolutions --- suffer
+sharp degradation unless mitigated via weight equalization, iterative bias correction, adaptive rounding (AdaRound), or
+selective mixed-precision bit-width allocation [cite:@nagel2021whitepaper].
+
+Furthermore, compression effectiveness is governed by target hardware alignment rather than theoretical operation counts
+(FLOPs) alone [cite:@lechner2025hardware]. Hardware-aware optimization studies demonstrate that execution latency on
+parallel edge accelerators --- including the Hailo-8 NPU --- follows discrete hardware step functions dictated by
+channel alignment, memory tiling, and multi-context partitioning.
 
 ** Positioning Against Two Disconnected Trends
 Existing literature largely splits into two non-overlapping tracks:
