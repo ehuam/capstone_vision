@@ -1,0 +1,75 @@
+#+Title: Proxmox VM 102 - Hailo DFC & Edge AI Compilation Workspace
+#+Author: Edgar Huamantla
+#+Date: <2026-09-03 Thu>
+#+Property: header-arg :eval no
+
+* VM Metadata
+|---------------+------------------------------------------|
+| Attribute     | Value                                    |
+|---------------+------------------------------------------|
+| VM ID         | 102 (Planned)                            |
+| VM Name       | DFC-Compiler-Node                        |
+| OS Target     | Ubuntu 22.04 LTS (x86_64)                |
+| Primary Role  | Hailo Dataflow Compiler (DFC) + CUDA PTQ |
+| Parent Host   | prod-node1 (Minisforum MS-01)            |
+| Link Interface| 40Gbps USB4 / Thunderbolt 4 (Rear Type-C)|
+|---------------+------------------------------------------|
+
+* Host Hardware & Bus Configuration (Minisforum MS-01)
+
+** Physical Enclosure & GPU
+- Enclosure: Razer Core X V2 (Vendor ID: =0x1532=, Device ID: =0x0f51=)
+- Power Supply: Corsair RM750e (Dedicated 12V-2x6 connection)
+- Graphics Card: ZOTAC Gaming GeForce RTX 4070 Ti SUPER (16GB VRAM, AD103)
+- Host CPU: Intel Core i9-13900H / 12900H (Golden Cove / Raptor Lake)
+
+** Thunderbolt / USB4 Controller Diagnostics
+- Sysfs Path: =/sys/bus/thunderbolt/devices/0-1/=
+- Authorization State: Toggled from =0= -> =1= via sysfs:
+  #+begin_src bash
+  echo 1 > /sys/bus/thunderbolt/devices/0-1/authorized
+  #+end_src
+- Persistence Rule: Added udev trigger to =/etc/udev/rules.d/99-thunderbolt.rules=:
+  #+begin_src text
+  ACTION=="add", SUBSYSTEM=="thunderbolt", ATTR{authorized}=="0", ATTR{authorized}="1"
+  #+end_src
+
+** PCIe Link Negotiation (lspci)
+- Bus ID: =05:00.0= (VGA Controller) & =05:00.1= (Audio Controller)
+- Link Capability (=LnkCap=): Speed 16GT/s (Gen 4), Width x16
+- Link Status (=LnkSta=): Speed 16GT/s (Gen 4), Width x4 (downgraded per USB4 specification)
+- Verified Throughput: Full ~32-40 Gbps payload across the 40Gbps physical tunnel.
+
+** IOMMU Grouping & Isolation
+- IOMMU Group: Group 23 (Isolated)
+- Identified Endpoints:
+  - =/sys/kernel/iommu_groups/23/devices/0000:05:00.0= (NVIDIA AD103 [GeForce RTX 4070 Ti SUPER])
+  - =/sys/kernel/iommu_groups/23/devices/0000:05:00.1= (NVIDIA AD103 Audio)
+- Isolation Assessment: Clean group. No host boot drives, onboard Intel Iris Xe, or Intel I226/X710 NICs present in Group 23.
+
+* Provisioning & Passthrough Architecture (Option 4 Target)
+
+** Host VFIO Driver Isolation (Proxmox Host)
+- Target Vendor/Device IDs: =10de:2705= (GPU), =10de:22bb= (Audio)
+- Module Config: =/etc/modprobe.d/vfio.conf=
+  #+begin_src text
+  options vfio-pci ids=10de:2705,10de:22bb disable_vga=1
+  #+end_src
+- Required Kernel Modules (=/etc/modules=):
+  - =vfio=
+  - =vfio_iommu_type1=
+  - =vfio_pci=
+
+** Planned Guest VM Configuration (QEMU / KVM)
+- Machine: =q35=
+- BIOS: =OVMF (UEFI)=
+- Host PCI Passthrough Device: =0000:05:00=
+  - Flags: All Functions = Enabled, Primary GPU = Enabled, PCI-Express = Enabled, ROM-Bar = Enabled
+- Virtual Disks: Stored on secondary internal M.2 NVMe storage pool.
+
+* Change Log
+- [2026-09-03]: Physical link established between MS-01 rear USB4 port and Razer Core X V2.
+- [2026-09-03]: Diagnosed unauthorized Thunderbolt state in =dmesg=; authorized tunnel via sysfs.
+- [2026-09-03]: Verified PCI bus enumeration at =05:00.0= negotiating Gen 4 x4 (16GT/s).
+- [2026-09-03]: Audited IOMMU isolation table; confirmed clean isolation in Group 23.
+- [2026-09-03]: Selected Option 4 (KVM passthrough to Ubuntu 22.04 LTS) for Hailo DFC workspace.

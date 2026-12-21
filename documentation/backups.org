@@ -1,0 +1,186 @@
+#+TITLE: Backups — prod-node1 Guests and Capstone Database
+#+AUTHOR: Edgar Huamantla
+#+DATE: <2026-11-11 Wed>
+#+STARTUP: overview
+#+PROPERTY: header-args :eval no
+
+Backup layers for the guests on prod-node1 and the capstone results database (VM 104).
+Host build of VM 104: [[file:vm104_db_host_setup.org]]. Database dump job and restore
+drill: [[file:capstone_db_setup.org]]. Firewall rules referenced here: [[file:firewall.org]].
+
+Times are given in both America/New_York (prod-node1, TrueNAS) and UTC (VM 104, records).
+
+* Overview
+** Layers
+| Layer               | What                                  | Where it lands                  | Protects against                             |
+|---------------------+---------------------------------------+---------------------------------+----------------------------------------------|
+| ZFS snapshots (PVE) | =qm snapshot= of a VM, both disks     | =local-zfs= on prod-node1        | Bad change during a build; not a backup      |
+| PBS image           | Whole-VM backup via vzdump            | =proxmox-backup= (PBS on TrueNAS) | Host or disk loss; whole-VM rollback         |
+| Logical dump        | =pg_dump -Fc= + globals + SHA256SUMS  | VM 104 =/var/backups/pg=         | DB corruption; version-portable restore      |
+| Dump pull           | TrueNAS pulls dumps over SSH (rrsync) | =tank/capstone/pgdump=           | Loss of VM 104 and its PBS images together   |
+| Dataset snapshots   | ZFS snapshots of the pulled dumps     | =tank/capstone/pgdump@auto-*=    | Accidental deletion/overwrite on the NAS     |
+
+Note: a PVE snapshot covers *all* disks of a VM. Rolling VM 104 back to =os-ready= or
+=pg-ready= also rolls back the database disk (scsi1); restore from the latest dump after.
+
+** Backup flow
+#+begin_src dot :file figures/backup_flow.pdf
+digraph backups {
+  graph [rankdir=LR, fontname="Helvetica", fontsize=10, nodesep=0.3, ranksep=0.5];
+  node  [shape=box, style="rounded,filled", fillcolor="#F4F6F8", color="#4A5568",
+         fontname="Helvetica", fontsize=9, margin="0.12,0.06"];
+  edge  [color="#4A5568", fontname="Helvetica", fontsize=8, arrowsize=0.6];
+
+  pve  [label=<<B>prod-node1</B><BR/>vzdump jobs<BR/>VLAN 70>];
+  db   [label=<<B>VM 104 capstone-db</B><BR/>/var/backups/pg<BR/>VLAN 86>];
+  pbs  [label=<<B>TrueNAS</B><BR/>PBS datastore<BR/>VLAN 60>];
+  pull [label=<<B>TrueNAS</B><BR/>tank/capstone/pgdump<BR/>daily snapshots>];
+
+  pve -> pbs  [label=" 8007 (VAULT_COMP rule)"];
+  pve -> db   [label=" image source", style=dashed];
+  pull -> db  [label=" pull 22 (NAS_ONE rule)"];
+}
+#+end_src
+
+* Schedule
+| ET    | UTC   | Job                                         | Runs on    | Defined in                   |
+|-------+-------+---------------------------------------------+------------+------------------------------|
+| 01:30 | 06:30 | PBS image, VM 101 (daily)                   | prod-node1 | PVE job =atx-production=     |
+| 21:00 | 02:00 | =pg_dump= capstone → =/var/backups/pg=      | VM 104     | =pg-dump-capstone.timer=     |
+| 02:30 | 07:30 | PBS image, VM 104 (daily)                   | prod-node1 | PVE job =capstone-db=        |
+| 03:00 | 08:00 | rsync pull of dumps                         | TrueNAS    | Rsync Task (Pull)            |
+| 04:00 | 09:00 | ZFS snapshot =tank/capstone/pgdump=         | TrueNAS    | Periodic Snapshot Task       |
+| Sun 03:30 | Sun 08:30 | PBS image, VM 103 (weekly)          | prod-node1 | PVE job =capstone-edgesim=   |
+(UTC column is for EST; add/subtract one hour during EDT.)
+
+- The VM 104 dump timer has =Persistent=true=: if VM 104 is off at 21:00 ET, the dump runs
+  at its next boot.
+- A stopped VM is backed up in stop mode automatically; jobs use =--mode snapshot= so a
+  running VM is never shut down by a backup.
+- If VM 104 is off at 03:00 ET, the TrueNAS pull fails harmlessly; PBS still holds the
+  previous image with dumps inside.
+
+* PBS jobs (prod-node1)
+** Current jobs
+| Comment            | VMID | Schedule    | Mode     | Retention                                   |
+|--------------------+------+-------------+----------+---------------------------------------------|
+| =atx-production=   |  101 | =01:30=     | snapshot | keep-daily=14, keep-weekly=8, keep-monthly=12 |
+| =capstone-db=      |  104 | =02:30=     | snapshot | keep-daily=14, keep-weekly=8                 |
+| =capstone-edgesim= |  103 | =sun 03:30= | snapshot | keep-weekly=8                                |
+| —                  |  102 | none        | —        | not backed up (see Open Items)               |
+
+Storage: =proxmox-backup= (type pbs). Path: prod-node1 192.168.70.10 → TrueNAS
+192.168.60.10:8007, allowed by VAULT_COMP rule =PROXMOX_PBS=.
+
+** Creating the jobs
+Calendar events use systemd-style syntax: ='02:30'= means daily at 02:30;
+='daily 02:30'= is invalid.
+#+begin_src bash
+pvesh create /cluster/backup --schedule '01:30' --vmid 101 \
+  --storage proxmox-backup --mode snapshot --enabled 1 \
+  --prune-backups keep-daily=14,keep-weekly=8,keep-monthly=12 --comment 'atx-production'
+#+end_src
+#+begin_src bash
+pvesh create /cluster/backup --schedule '02:30' --vmid 104 \
+  --storage proxmox-backup --mode snapshot --enabled 1 \
+  --prune-backups keep-daily=14,keep-weekly=8 --comment 'capstone-db'
+#+end_src
+#+begin_src bash
+pvesh create /cluster/backup --schedule 'sun 03:30' --vmid 103 \
+  --storage proxmox-backup --mode snapshot --enabled 1 \
+  --prune-backups keep-weekly=8 --comment 'capstone-edgesim'
+#+end_src
+
+** Checking
+#+begin_src bash
+pvesh get /cluster/backup --output-format yaml | grep -E 'comment:|schedule:|vmid:'
+pvesh get /cluster/backup-info/not-backed-up --output-format yaml
+pvesh get /cluster/jobs/schedule-analyze --schedule '02:30' --iterations 2
+pvesm list proxmox-backup | awk 'NR==1 || /vm\/10[1-4]/'
+#+end_src
+
+** Manual backup
+#+begin_src bash
+vzdump <VMID> --storage proxmox-backup --mode snapshot
+#+end_src
+VM 104 uses the guest agent: =fs-freeze= / =fs-thaw= appear in the log, so PostgreSQL files
+are consistent in the image. Local PVE snapshots are not included in PBS images.
+
+* VM 104 dump pull (TrueNAS)
+** VM 104 side
+- =/var/backups/pg= on the OS disk, mode =2750 postgres:nasbackup= (setgid: new files get
+  group =nasbackup=). Dump service runs with =UMask=0027= → files =0640=.
+- User =nasbackup= (uid 1001), =~/.ssh/authorized_keys= holds one line:
+  =command="/usr/bin/rrsync -ro /var/backups/pg",restrict ssh-rsa ... root@truenas=
+  (key =capstone-db-pull=, fingerprint =SHA256:hzoHNcg4Q70gTUVccC9FD0iFh8FkR42MQWYBCo/uUvQ=).
+- nftables allows TCP 22 from 192.168.60.10.
+
+** Network
+- SG-5100 NAS_ONE (igb1): Pass TCP =TrueNas= → 192.168.86.40:22,
+  =CAPSTONE_DB_DUMP_PULL=. Vault initiates; VM 104 has no path to the NAS.
+
+** TrueNAS side
+- SSH Keypair =capstone-db-pull= (RSA 3072, generated in keychain).
+- SSH Connection =capstone-db=: 192.168.86.40:22, user =nasbackup=, host key discovered
+  and matched against =/etc/ssh/ssh_host_*_key.pub= on VM 104.
+- Datasets =tank/capstone=, =tank/capstone/pgdump= (Generic preset), owner =root:root=, =0700=.
+- Rsync Task: Pull, SSH connection =capstone-db=, remote path =/=, validate path *off*,
+  local path =/mnt/tank/capstone/pgdump=, user =root=, daily 03:00.
+  | Option                       | Setting | Why                                                      |
+  |------------------------------+---------+----------------------------------------------------------|
+  | Recursive, Times, Compress   | on      | Times lets rsync skip unchanged dumps                    |
+  | Archive                      | *off*   | =-a= copied VM 104 uid 104 → TrueNAS =messagebus=        |
+  | Preserve Permissions / xattrs | *off*  | Same reason; NAS copy is root-only                       |
+  | Delete                       | *off*   | NAS keeps dumps that VM 104 pruned after 14 days         |
+- Periodic Snapshot Task: =tank/capstone/pgdump=, daily 04:00, lifetime 8 weeks,
+  schema =auto-%Y-%m-%d_%H-%M=, no empty snapshots.
+
+** Checking a pull
+TrueNAS:
+#+begin_src bash
+sudo ls -lan /mnt/tank/capstone/pgdump/
+#+end_src
+VM 104:
+#+begin_src bash
+sudo journalctl -u ssh --since -1d --no-pager | grep 'Accepted publickey for nasbackup' | tail -3
+#+end_src
+
+* Time sync (prerequisite for schedules and retention)
+- SG-5100 ntpd serves 192.168.60.1, 192.168.70.1, 192.168.86.1 (Services → NTP → Interfaces
+  includes the vault interface as of 2026-11-11).
+- TrueNAS: NTP server 192.168.60.1 (iburst, prefer); defaults removed. Was free-running
+  (~200 s slow, no sources) until 2026-11-11. Timezone set to America/New_York (was
+  America/Los_Angeles).
+- VM 104: chrony → 192.168.86.1 only.
+
+* Restore procedures
+** Whole VM from PBS (to a scratch VMID)
+A restored copy keeps the original IP/MAC; isolate it before first boot.
+#+begin_src bash
+pvesm list proxmox-backup | grep 'vm/104/'
+qmrestore proxmox-backup:backup/vm/104/<TIMESTAMP> 9104 --unique --storage local-zfs
+qm set 9104 --net0 virtio,bridge=vmbr1,tag=86,link_down=1 --onboot 0
+#+end_src
+Check with =qm terminal 9104=, then =qm destroy 9104 --purge=.
+
+** Single file from PBS
+#+begin_src bash
+proxmox-file-restore list proxmox-backup:backup/vm/104/<TIMESTAMP> drive-scsi0.img.fidx
+#+end_src
+
+** Database from a dump
+See Step 8 (restore drill) in [[file:capstone_db_setup.org]]. Verify =SHA256SUMS_*= first.
+
+* Open Items
+- [ ] VM 101 manual backup taken (last image before 2026-11-11 was 2026-08-21).
+- [ ] VM 102: no job and never backed up — decide (job, or rebuild-from-docs accepted).
+- [ ] VM 101: confirm QEMU guest agent / VSS so running backups are application-consistent.
+- [ ] PBS datastore on TrueNAS: confirm prune and garbage-collection schedules free space.
+- [ ] PBS restore test of VM 104 to scratch VMID 9104.
+- [ ] Turn off logging on NAS_ONE rule =CAPSTONE_DB_DUMP_PULL= once validated.
+- [ ] Remove =pull-test*.txt= from VM 104 and TrueNAS.
+- [ ] Confirm first unattended run of each job (=atx-production=, =capstone-db=, rsync, snapshots).
+
+* Change Log
+- 2026-11-11: First scheduled jobs on prod-node1 (none existed). VM 104 PBS job, TrueNAS
+  pull and snapshot task, TrueNAS NTP and timezone fixed. Jobs added for VM 101 and VM 103.
